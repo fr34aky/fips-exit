@@ -567,6 +567,8 @@ async fn a_mint_is_tested_before_a_channel_is_taken_there() {
         test::home(&w.site, &desk, &mint).await;
     }
     assert_eq!((tested().unwrap().material, w.holds().await), (None, 1500));
+    // And nothing of it is counted as under way any more.
+    assert_eq!(mint.balance().await.unwrap(), (1500, 0));
     // Not made a second time for the same version; and a start finds what
     // was written down.
     test::due(&w.site).await;

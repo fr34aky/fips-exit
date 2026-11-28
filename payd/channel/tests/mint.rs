@@ -45,6 +45,7 @@ impl At {
         let keys = mint.get_mint_keyset(info.id).await.unwrap().keys;
         let keyset = Keyset {
             id: info.id,
+            unit: "sat".into(),
             fee_ppk,
             keys: keys.iter().map(|(amount, key)| (u64::from(*amount), *key)).collect(),
         };
@@ -67,11 +68,16 @@ impl At {
     /// what is locked.
     async fn open(&self, capacity: u64, seconds: u64) -> (Channel, SecretKey, SecretKey, Vec<Proof>) {
         let (sender, receiver) = (SecretKey::generate(), SecretKey::generate());
+        // The payer has ecash: before the channel is made, so that the
+        // channel's time runs from when it is locked, not from before a
+        // mint was asked for an invoice.
+        let funding = funding_for(&self.keyset, 0, capacity).unwrap();
+        let token = fips_exit_test_mint::new_token(&self.url, funding, true).await.unwrap();
         let params = Params {
             mint: self.url.clone(),
             unit: "sat".into(),
             capacity,
-            funding: funding_for(&self.keyset, 0, capacity).unwrap(),
+            funding,
             keyset: self.keyset.id,
             fee_ppk: self.keyset.fee_ppk,
             largest: 0,
@@ -82,8 +88,7 @@ impl At {
         };
         let channel = Channel::between(params, self.keyset.clone(), &sender).unwrap();
 
-        // The payer has ecash, and swaps it for what the channel locks.
-        let token = fips_exit_test_mint::new_token(&self.url, channel.params().funding, true).await.unwrap();
+        // It swaps that for what the channel locks.
         let inputs = Token::from_str(&token).unwrap().proofs(&self.keysets).unwrap();
         // What the token is worth beyond that stays the payer's, in outputs
         // of its own after the channel's.
@@ -242,7 +247,7 @@ async fn a_channel_at_a_mint_that_takes_fees() {
 #[tokio::test(flavor = "multi_thread")]
 async fn after_the_expiry_the_payer_takes_everything_back() {
     let at = At::mint(0).await;
-    let (channel, sender, receiver, funding) = at.open(64, 4).await;
+    let (channel, sender, receiver, funding) = at.open(64, 8).await;
     let theirs = Channel::between(channel.params().clone(), at.keyset.clone(), &receiver).unwrap();
     let signature = channel.sign(&funding, 40, &sender).unwrap();
     theirs.verify(&funding, 40, &signature).unwrap();
@@ -251,7 +256,7 @@ async fn after_the_expiry_the_payer_takes_everything_back() {
     let back = at.fresh(64);
     let refund = channel.refund(&funding, back.blinded_messages(), &sender).unwrap();
     assert!(at.mint.post_swap(refund.clone()).await.is_err(), "the mint gave everything back before the expiry");
-    tokio::time::sleep(Duration::from_secs(channel.params().expiry + 2 - now())).await;
+    tokio::time::sleep(Duration::from_secs((channel.params().expiry + 2).saturating_sub(now()))).await;
     let close = theirs.close(&funding, 40, &signature, &receiver, at.keyset.id).unwrap();
     assert!(at.mint.post_swap(with_one_signature(&close, 0)).await.is_err());
 
@@ -274,7 +279,7 @@ async fn a_payee_that_closes_late_is_in_a_race_it_may_still_win() {
     let (channel, sender, receiver, funding) = at.open(64, 3).await;
     let theirs = Channel::between(channel.params().clone(), at.keyset.clone(), &receiver).unwrap();
     let signature = channel.sign(&funding, 40, &sender).unwrap();
-    tokio::time::sleep(Duration::from_secs(channel.params().expiry + 2 - now())).await;
+    tokio::time::sleep(Duration::from_secs((channel.params().expiry + 2).saturating_sub(now()))).await;
     let close = theirs.close(&funding, 40, &signature, &receiver, at.keyset.id).unwrap();
     let signed = at.mint.post_swap(close).await.unwrap();
     let closed = theirs.closed(40, &signed.signatures, &at.keyset).unwrap();

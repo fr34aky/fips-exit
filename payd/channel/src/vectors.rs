@@ -62,7 +62,7 @@ fn unhex(text: &str) -> Vec<u8> {
 
 fn keyset(fee_ppk: u64) -> Keyset {
     let keys = KEYS.iter().enumerate().map(|(power, key)| (1u64 << power, PublicKey::from_hex(key).unwrap())).collect();
-    Keyset { id: Id::from_str(KEYSET).unwrap(), fee_ppk, keys }
+    Keyset { id: Id::from_str(KEYSET).unwrap(), unit: "sat".into(), fee_ppk, keys }
 }
 
 /// The channel of the draft's vectors: 100 sat, no fee, no output above 64.
@@ -97,7 +97,7 @@ impl Mint {
     fn new(fee_ppk: u64) -> Mint {
         let secrets: BTreeMap<u64, SecretKey> = (0..20).map(|power| (1u64 << power, SecretKey::generate())).collect();
         let keys = secrets.iter().map(|(amount, secret)| (*amount, secret.public_key())).collect();
-        Mint { keyset: Keyset { id: Id::from_str(KEYSET).unwrap(), fee_ppk, keys }, secrets }
+        Mint { keyset: Keyset { id: Id::from_str(KEYSET).unwrap(), unit: "sat".into(), fee_ppk, keys }, secrets }
     }
 
     fn sign(&self, messages: &[BlindedMessage]) -> Vec<BlindSignature> {
@@ -156,9 +156,10 @@ fn the_channels_name() {
     assert_eq!(Channel::new(slashed, keyset(0), unhex(SECRET).try_into().unwrap()).unwrap().id(), ID);
     // Everything else is.
     let secret: [u8; 32] = unhex(SECRET).try_into().unwrap();
+    let msat = Keyset { unit: "msat".into(), ..keyset(0) };
+    assert_ne!(Channel::new(Params { unit: "msat".into(), ..params() }, msat, secret).unwrap().id(), ID);
     let others = [
         Params { mint: "https://vector-mint.example:443".into(), ..params() },
-        Params { unit: "msat".into(), ..params() },
         Params { capacity: 99, ..params() },
         Params { funding: 101, ..params() },
         Params { largest: 32, ..params() },
@@ -534,6 +535,13 @@ fn the_payer_pays_the_fees() {
     assert_eq!(before_fees(&costly, 0, 6).unwrap(), 8);
     assert_eq!(before_fees(&costly, 0, 0).unwrap(), 0);
     assert_eq!(before_fees(&keyset(0), 0, 6).unwrap(), 6);
+    // A keyset that cannot make up every amount: 7 is none of its, and 8
+    // is worth 7.
+    let key = PublicKey::from_hex(KEYS[0]).unwrap();
+    let evens = Keyset { keys: [2, 4, 8, 16].into_iter().map(|amount| (amount, key)).collect(), ..keyset(100) };
+    assert_eq!(before_fees(&evens, 0, 6).unwrap(), 8);
+    // Nothing near 600 is made up of 128 outputs of 4 at the largest.
+    assert!(before_fees(&evens, 4, 600).is_err());
     // Whatever the capacity and the fee, what is locked covers it, and one
     // less would not.
     for fee_ppk in [0, 100, 400, 1000, 2500] {
@@ -589,13 +597,38 @@ fn parameters_that_do_not_hold_together_are_no_channel() {
         Params { receiver: secret_key(1).public_key(), ..params() },
         Params { mint: "/".into(), ..params() },
         Params { unit: String::new(), ..params() },
+        // A keyset of another unit than the channel says: a thousand of
+        // one is not a thousand of the other.
+        Params { unit: "msat".into(), ..params() },
         // More outputs than anyone is to be asked to compute.
         Params { largest: 1, capacity: 1000, funding: 1000, ..params() },
+        // And what is locked in few enough, of which a share is not: 127
+        // of 64 lock it, and all but one of it is 126 of them and six
+        // smaller.
+        Params { capacity: 8128, funding: 8128, ..params() },
     ];
     for params in refused {
         assert!(Channel::new(params.clone(), keyset(0), secret).is_err(), "{params:?}");
     }
     Channel::new(params(), keyset(0), secret).unwrap();
+
+    // Whatever is a channel can be signed at every balance: here the most
+    // that outputs of 64 at the largest allow.
+    let most = Params { capacity: 7871, funding: 7871, ..params() };
+    let channel = Channel::new(most, keyset(0), secret).unwrap();
+    for balance in [0, 1, 63, 64, 65, 4000, 7807, 7808, 7870, 7871] {
+        let commitment = channel.commitment(balance).unwrap();
+        assert!(commitment.receiver.len() <= OUTPUTS && commitment.sender.len() <= OUTPUTS, "{balance}");
+    }
+    assert!(Channel::new(Params { capacity: 7872, funding: 7872, ..params() }, keyset(0), secret).is_err());
+    // A mint that takes more for an input than a channel is opened for.
+    let costly = keyset(FEE_PPK + 1);
+    assert!(
+        Channel::new(Params { fee_ppk: FEE_PPK + 1, funding: 100_000, ..params() }, costly.clone(), secret).is_err()
+    );
+    assert!(before_fees(&costly, 0, 1).is_err() && funding_for(&costly, 0, 100).is_err());
+    assert!(before_fees(&keyset(u64::MAX), 0, 1).is_err());
+    funding_for(&keyset(FEE_PPK), 0, 100).unwrap();
 }
 
 #[test]

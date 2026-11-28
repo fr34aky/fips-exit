@@ -524,7 +524,9 @@ something open: a key whose point is odd is negated before it is hidden, as
 a BIP-340 signature does, and a fee of a whole unit or more for an input,
 at which the draft's least funding can be too little, is not something
 upstream takes at all; here the next amount that covers the capacity is
-locked.
+locked, up to a fee of ten units for an input, beyond which no channel is
+opened. A channel is also refused where a share of what is locked could
+need more than 128 outputs: there would be balances nobody could sign.
 
 What that mint says, as of the Cashu library 0.18.3: before the expiry it
 lets neither end spend what is locked alone, nor the payer's key for

@@ -54,6 +54,13 @@ pub const DRAFT: &str = "0b8830630f61949f9bd7a50f6e5ab1b0983f5254";
 /// only small outputs, could ask for millions, of whoever checks it.
 pub const OUTPUTS: usize = 128;
 
+/// The most a mint may take for an input, in thousandths of the unit, for
+/// a channel to be opened there: ten units. Most take none, or a fraction
+/// of one. What a balance needs locked is looked for one unit at a time
+/// across the fee of [`OUTPUTS`] inputs, so a fee without bound would be
+/// work without bound, for whoever checks an update.
+pub const FEE_PPK: u64 = 10_000;
+
 /// Why something of a channel is not as it must be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wrong(pub String);
@@ -70,11 +77,15 @@ fn wrong<T>(why: impl Into<String>) -> Result<T, Wrong> {
     Err(Wrong(why.into()))
 }
 
-/// A keyset of the mint's, as a channel needs it: its name, what the mint
-/// takes for an input of it, and its key for each amount.
+/// A keyset of the mint's, as a channel needs it: its name, the unit its
+/// amounts are of, what the mint takes for an input of it, and its key for
+/// each amount. All of it is the mint's word, and whoever makes a channel
+/// vouches that the mint said it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keyset {
     pub id: Id,
+    /// What its amounts are of: `sat`, at most mints.
+    pub unit: String,
     /// The fee for one input, in thousandths of the unit.
     pub fee_ppk: u64,
     pub keys: BTreeMap<u64, PublicKey>,
@@ -373,6 +384,21 @@ fn amounts(keyset: &Keyset, largest: u64, target: u64) -> Result<Vec<u64>, Wrong
     }
 }
 
+/// The most outputs any amount up to `total` is made up of, in this
+/// keyset: the largest amount as often as it fits, and of each smaller one
+/// what fits below the next.
+fn most_outputs(keyset: &Keyset, largest: u64, total: u64) -> u64 {
+    let usable: Vec<u64> = keyset
+        .keys
+        .keys()
+        .copied()
+        .filter(|amount| *amount != 0 && *amount <= total && (largest == 0 || *amount <= largest))
+        .collect();
+    let Some(top) = usable.last() else { return 0 };
+    let below: u64 = usable.windows(2).map(|pair| (pair[1] - 1) / pair[0]).sum();
+    (total / top).saturating_add(below)
+}
+
 /// What `x` in the channel's outputs is worth once they are spent: less
 /// the mint's fee for that many inputs.
 pub fn after_fees(keyset: &Keyset, largest: u64, x: u64) -> Result<u64, Wrong> {
@@ -383,15 +409,20 @@ pub fn after_fees(keyset: &Keyset, largest: u64, x: u64) -> Result<u64, Wrong> {
 
 /// The least that is worth `y` or more once it is spent.
 pub fn before_fees(keyset: &Keyset, largest: u64, y: u64) -> Result<u64, Wrong> {
-    if y == 0 || keyset.fee_ppk == 0 {
-        return Ok(y);
+    if y == 0 {
+        return Ok(0);
+    }
+    if keyset.fee_ppk > FEE_PPK {
+        return wrong(format!("the mint takes more than {FEE_PPK} thousandths for an input"));
     }
     // The fee of what is at most OUTPUTS outputs is the most that has to
-    // be added.
-    let Some(most) = keyset.fee_ppk.checked_mul(OUTPUTS as u64) else { return wrong("the fee is beyond counting") };
-    let Some(end) = y.checked_add(most.div_ceil(1000)) else { return wrong("the amount is beyond counting") };
+    // be added. An amount on the way that the keyset cannot make up, or
+    // only in more outputs than that, is passed over.
+    let Some(end) = y.checked_add((keyset.fee_ppk * OUTPUTS as u64).div_ceil(1000)) else {
+        return wrong("the amount is beyond counting");
+    };
     for x in y..=end {
-        if after_fees(keyset, largest, x)? >= y {
+        if after_fees(keyset, largest, x).is_ok_and(|worth| worth >= y) {
             return Ok(x);
         }
     }
@@ -407,8 +438,10 @@ pub fn funding_for(keyset: &Keyset, largest: u64, capacity: u64) -> Result<u64, 
     // an input, a little more locked can be worth less, and that least can
     // be too little: then the next that covers the capacity.
     let least = before_fees(keyset, largest, before_fees(keyset, largest, capacity)?)?;
-    let Some(most) = keyset.fee_ppk.checked_mul(2 * OUTPUTS as u64) else { return wrong("the fee is beyond counting") };
-    let Some(end) = least.checked_add(most.div_ceil(1000)) else { return wrong("the amount is beyond counting") };
+    // The fee is within FEE_PPK here: before_fees refused it otherwise.
+    let Some(end) = least.checked_add((keyset.fee_ppk * 2 * OUTPUTS as u64).div_ceil(1000)) else {
+        return wrong("the amount is beyond counting");
+    };
     for funding in least..=end {
         if capacity_of(keyset, largest, funding).is_ok_and(|covered| covered >= capacity) {
             return Ok(funding);
@@ -467,8 +500,17 @@ impl Channel {
     /// wanted is not asked here.
     pub fn new(mut params: Params, keyset: Keyset, secret: [u8; 32]) -> Result<Channel, Wrong> {
         params.mint = params.mint.trim_end_matches('/').to_string();
-        if params.keyset != keyset.id || params.fee_ppk != keyset.fee_ppk {
-            return wrong("the channel names another keyset, or another fee, than the mint has");
+        if params.keyset != keyset.id || params.fee_ppk != keyset.fee_ppk || params.unit != keyset.unit {
+            return wrong("the channel names another keyset, another unit or another fee than the mint has");
+        }
+        if keyset.fee_ppk > FEE_PPK {
+            return wrong(format!("the mint takes more than {FEE_PPK} thousandths for an input"));
+        }
+        // Whatever the balance, each end's share is some amount up to what
+        // is locked: none of them may need more outputs than one side of
+        // a swap has, or there would be balances nobody could sign.
+        if most_outputs(&keyset, params.largest, params.funding) > OUTPUTS as u64 {
+            return wrong(format!("the channel can need more than {OUTPUTS} outputs for one end's share"));
         }
         if params.mint.is_empty() || params.unit.is_empty() {
             return wrong("the channel names no mint, or no unit");
@@ -696,6 +738,12 @@ impl Channel {
     /// the payer's signature for that balance and the payee's own. Its
     /// outputs are asked of the keyset `signed_by`. Sent to the mint, it
     /// spends what is locked: once, whatever the balance.
+    ///
+    /// Each end's share was sized for the fee of the channel's own keyset.
+    /// Signed by another, it is spent at that one's fee: where that is
+    /// more, each end has a little less than the balance says, the payee
+    /// too. No signature can mend that; a payee asks for another keyset
+    /// only when the mint signs with the channel's no longer.
     pub fn close(
         &self,
         funding: &[Proof],

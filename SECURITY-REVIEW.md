@@ -41,6 +41,18 @@ root:
   service over the mesh, as its user, and keeps the orders it made and the
   key of the package it bought in a file of that user's. It holds no
   money and runs with no privilege. Its adversary is the exit it talks to.
+- `fips-exit-channel` (`payd/channel`, a library): what the two ends of a
+  Cashu Spilman payment channel compute, by one revision of a draft
+  (`docs/paid-exit.md`, *Channels*). **Built into no program yet**: nothing
+  that is installed links it. It opens no connection, keeps nothing and
+  holds no key of its own. When the payment service takes payment by
+  channel, what it is given here will be a stranger's: a channel's
+  parameters as JSON, proofs said to be locked, a number and a signature.
+  The crate answers whether those hold together and whether the keys it is
+  handed signed them, with the Cashu library's arithmetic; it does not
+  know which mint, unit, amount or expiry is wanted, nor whether a keyset
+  it is handed is the mint's. Those are its caller's to decide and to
+  vouch for.
 
 Clients are fips2go phones and other fips nodes. The wire contract is shared
 with fips2go (`shim/src/exit.rs`) and its exit container
@@ -439,6 +451,19 @@ IPv4 address derived from the client's fips address.
   state file that another user can read; a key of a package replaced at
   the exit, or dropped from the state file, without the user having asked
   for that; and a command that waits for an exit without end.
+
+- **In the channel crate, once something links it:** a channel taken for
+  funded whose proofs the mint's keys did not sign, or that are locked
+  otherwise than the channel locks (a secret, a tag or an order that
+  differs by a byte), or of another unit or keyset than its parameters
+  say; a balance taken for signed that the payer did not sign, or signed
+  for other proofs; two ends that compute a different name, output or
+  key from the same parameters (the draft's vectors are the tests for
+  that); a share paid out taken without the proof that the mint's key
+  signed it; parameters, of a stranger's choosing, that make whoever
+  checks them compute without bound (outputs by the million, a fee that
+  is searched across) or panic; and the secret the two ends share written
+  to a log.
 
 ## Known gaps — real, not yet fixed
 

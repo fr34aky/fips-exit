@@ -69,6 +69,11 @@ jobs:
           # which no install does unless it is asked to.
           cargo test --locked --manifest-path payd/Cargo.toml -p fips-exit-payd --features channels
           cargo clippy --locked --manifest-path payd/Cargo.toml -p fips-exit-payd --features channels --all-targets -- -D warnings
+          # And the client's command line as it is built to pay by one: its
+          # own tests, against the mint; the service's tests above ran it
+          # against the service.
+          cargo test --locked --manifest-path payd/Cargo.toml -p fips-exit-pay --features channels
+          cargo clippy --locked --manifest-path payd/Cargo.toml -p fips-exit-pay --features channels --all-targets -- -D warnings
           cargo fmt --manifest-path payd/Cargo.toml -p fips-exit-payd -p fips-exit-pay -p fips-exit-channel -p fips-exit-test-mint --check
           cargo build --release --locked --manifest-path payd/Cargo.toml -p fips-exit-payd
           # The same mint as a program, for test/netns.sh. Not built for release: it is not installed.

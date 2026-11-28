@@ -41,6 +41,13 @@ root:
   service over the mesh, as its user, and keeps the orders it made and the
   key of the package it bought in a file of that user's. It holds no
   money and runs with no privilege. Its adversary is the exit it talks to.
+  **Built with `--features channels`** (`./install.sh client channels`),
+  which no install does unless it is asked to, it is another program in
+  two ways: it holds money (the key of a payment channel, the proofs of
+  what is locked in it, and the tokens that came home, all in that same
+  file), and it opens connections that do not go over the mesh, to a
+  mint, over HTTPS (`ureq` with `rustls`, and the Cashu library's types).
+  Its adversaries are then the exit, the mint, and whoever reads the file.
 - `fips-exit-channel` (`payd/channel`, a library): what the two ends of a
   Cashu Spilman payment channel compute, by one revision of a draft
   (`docs/paid-exit.md`, *Channels*). **In the payment service only when it
@@ -234,6 +241,29 @@ IPv4 address derived from the client's fips address.
     for a channel every 100 ms at the most, and only from the address that
     opened it. A channel's name goes into a query only if it is 64 hex
     digits. What a client reads back is its own channel and nobody else's.
+
+16. **What a mint and an exit answer a payer** (`fips-exit-pay` built with
+    channels: `payd/client/src/mint.rs`, `payer.rs`, `channel.rs`). The
+    mint is the token's own, and only if the exit's terms name it for
+    channels; its address is `https://` and a host, or plain HTTP to this
+    machine only. No redirect is followed. An answer is read with a
+    deadline, 1 MiB at the most, and is JSON of the shape the Cashu
+    library reads or it is nothing; a keyset is taken only if its name is
+    the hash of its keys. A refusal counts as one (nothing was done) only
+    with a status in the 400s and a code a NUT gives a refusal; anything
+    else leaves it open, and the mint is asked what it signed and what is
+    spent before anything is decided. What the mint says in refusing
+    reaches the terminal through the one function that makes plain words
+    of it. From the exit the payer takes: the terms (the draft's revision,
+    the exit's key, the mints, the bounds), each checked before anything
+    is locked; a view of the channel, shown as plain words and numbers;
+    and, once the channel is closed, what the exit says the mint signed,
+    which is used only where each signature proves that the mint's key
+    made it (NUT-12) on the outputs that balance has. The payer's key for
+    a channel is made for it, is in the state file and nowhere else, and
+    is never sent or printed; a token that came home is written to a file
+    of mode 0600 and to the state file, and is not printed, with `--json`
+    either.
 
 ## Things that would be serious in this codebase
 
@@ -504,6 +534,21 @@ IPv4 address derived from the client's fips address.
   payer back what is locked before the expiry, or did not after it; a
   test that could not be made taken for one that passed; the wallet's
   ecash that a test locked not taken home, beyond what `Known gaps` says.
+- **A payer's ecash lost by the payer's own program.** Anything sent to a
+  mint or an exit before what brings it back was written down (the key
+  before the swap that locks; a balance before its signature leaves); a
+  channel's key thrown away while something of it may be locked, or may
+  yet be (a refusal taken for "nothing was done" where the mint did not
+  say so; a swap that was sent and not answered; a record written over by
+  another channel's; a channel set aside and later dropped from the
+  file); a token that came home dropped
+  with the channel before it was written; a signature for a higher
+  balance than the user asked for, or for a channel to another key than
+  the exit's own terms name; a channel locked that the terms already say
+  the exit will refuse (another revision, another mint, a life or an
+  amount out of its bounds); a key, proofs or a token on the terminal,
+  in `--json`, or in a file another user can read; and a mint reached
+  without TLS anywhere but on this machine.
 
 ## Known gaps — real, not yet fixed
 
@@ -526,6 +571,35 @@ IPv4 address derived from the client's fips address.
   test's and the wallet having taken the result in, a stop of the service
   is put right at the next look; a wallet file that is then put back from
   an older copy is not.
+- **A payer's state file is its money.** `fips-exit-pay` built with
+  channels keeps a channel's key and proofs, and the tokens that came
+  home, in the clear in the file of what it keeps for the exit. Whoever
+  reads the file takes what came home, and with the key takes back what
+  is locked once it has expired; if the file is lost while a channel is
+  under way, what the channel locked is lost. There is no backup and no
+  seed: a key is made for each channel.
+- **A payer cannot check the mint, and locks before the exit agrees.**
+  That the mint keeps a channel's locks is the exit's word (it says it
+  tested the mint) and the mint's. And the exit sees a channel only once
+  it is locked: one it then refuses, though its terms did not say so (it
+  takes two for an address, and none while its daemon is down), stays
+  locked until it expires. The command says so and takes it back then.
+- **`channel keep` pays by the exit's count.** It pays when the exit says
+  the package has little left. That each payment buys what the exit's
+  price says is checked, and paying stops where it does not; that the
+  bytes were used is the exit's word, as for any package. An exit that
+  lies about it is paid twice what was to be paid ahead every few
+  seconds, until the channel is used up: `--sat` at `open` is the limit.
+- **A payer's mint sees the payer.** The mint is asked from the node's own
+  address, at locking and at the end. Nothing goes through the exit or
+  the mesh.
+- **What a payer finds again depends on the mint answering NUT-09 with its
+  proofs.** After a lost answer the payer asks the mint what it signed,
+  and takes what was locked or came back only with the signatures'
+  proofs (NUT-12). A mint that restores signatures without them leaves a
+  channel whose locking answer was lost to be found by hand, with the key
+  in the state file. The mint of the wallet library the exit uses does
+  restore them.
 - **An update's cost is the caller's to impose.** Checking one is a few
   milliseconds of computing for anyone who has opened a channel, ten times
   a second for each channel; opening one needs ecash locked at a mint, and

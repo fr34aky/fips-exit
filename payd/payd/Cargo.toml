@@ -14,7 +14,7 @@ path = "src/main.rs"
 # Payment by Cashu Spilman channel: pay as you go. Off unless it is asked
 # for: a channel rests on a draft (docs/paid-exit.md, *Channels*), and an
 # exit built without this takes none and says so.
-channels = ["dep:fips-exit-channel"]
+channels = ["dep:fips-exit-channel", "fips-exit-pay/channels"]
 
 [dependencies]
 fips-exit-proto = { path = "../proto" }

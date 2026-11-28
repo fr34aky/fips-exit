@@ -338,6 +338,9 @@ pub struct Mint {
     /// One thing at a time at a mint: a token taken, an invoice asked for
     /// or minted, or what was interrupted put right, never two at once.
     pub turn: tokio::sync::Mutex<()>,
+    /// What the mint called itself and its version when it was last
+    /// reached: what it does with a channel was found for that version.
+    version: std::sync::Mutex<String>,
 }
 
 impl Mint {
@@ -363,6 +366,8 @@ impl Mint {
                 return Err("it has no keys for sat".to_string());
             }
             // Whether it gives invoices, as it says itself (NUT-04).
+            let version = info.version.as_ref().map(|v| format!("{} {}", v.name, v.version)).unwrap_or_default();
+            *self.version.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = version;
             *self.lightning.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Lightning::of(&info);
             *self.chain.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Chain::of(&info);
             if self.count_first.load(Ordering::Relaxed) || self.look_ahead.load(Ordering::Relaxed) {
@@ -947,6 +952,14 @@ impl Mint {
     }
 }
 
+/// What a payment channel asks of a mint and of the wallet, in a build
+/// that takes channels.
+#[cfg(feature = "channels")]
+#[path = "wallet_channels.rs"]
+mod channels;
+#[cfg(feature = "channels")]
+pub use channels::NotSwapped;
+
 /// The wallets, one for each accepted mint.
 pub struct Wallets {
     pub mints: Vec<Arc<Mint>>,
@@ -1038,6 +1051,7 @@ impl Wallets {
                 cap: AtomicU64::new(0),
                 out: std::sync::Mutex::new(Vec::new()),
                 turn: tokio::sync::Mutex::new(()),
+                version: std::sync::Mutex::new(String::new()),
             }));
         }
         Ok(Wallets { mints: opened, again })

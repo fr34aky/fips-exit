@@ -151,6 +151,69 @@ const SCHEMA: &[&str] = &[
     ALTER TABLE withdrawals ADD COLUMN token TEXT;
     ALTER TABLE withdrawals ADD COLUMN ys TEXT;
 ",
+    "
+    -- A payment channel a client opened to this exit: ecash locked at a
+    -- mint, of which the client signs the exit a growing share. The tables
+    -- are here whether or not the service is built to take channels: a
+    -- store is one store, whichever build opens it.
+    CREATE TABLE channels (
+        -- The channel's name: 64 hex digits that follow from its
+        -- parameters and the secret its two ends share.
+        id TEXT PRIMARY KEY,
+        created INTEGER NOT NULL,
+        -- The address that opened it, and is carried for it.
+        buyer TEXT NOT NULL,
+        mint TEXT NOT NULL,
+        -- Its parameters, and the proofs of what is locked, as JSON: all
+        -- that is needed to check an update and to close it.
+        params TEXT NOT NULL,
+        funding TEXT NOT NULL,
+        capacity INTEGER NOT NULL,
+        -- From when its payer can take everything back alone.
+        expiry INTEGER NOT NULL,
+        -- When the exit takes it to the mint, at the latest.
+        closes INTEGER NOT NULL,
+        -- The share that is the exit's by the last update, in sat, and the
+        -- payer's signature for it: what the channel is closed with.
+        balance INTEGER NOT NULL DEFAULT 0,
+        signature TEXT,
+        -- The bytes granted for it in all.
+        bytes INTEGER NOT NULL DEFAULT 0,
+        -- The package to add to, or NULL for one of its own; and the
+        -- package it pays into, once it has paid anything.
+        target TEXT,
+        package TEXT,
+        -- 'open'; 'closing', the closing swap written down (request) and
+        -- not known to be signed; 'closed', the mint's signatures kept and
+        -- the exit's share not yet in the wallet; 'collected'; 'empty',
+        -- ended with nothing to collect; 'lost', what was locked spent by
+        -- another swap than the exit's.
+        state TEXT NOT NULL DEFAULT 'open',
+        -- Its payer asked for it to be closed.
+        asked INTEGER NOT NULL DEFAULT 0,
+        -- The closing swap exactly as it is sent, written before it is; the
+        -- keyset its outputs are asked of; and what the mint signed.
+        request TEXT,
+        signed_by TEXT,
+        signatures TEXT,
+        -- What arrived in the wallet of it, in sat.
+        arrived INTEGER NOT NULL DEFAULT 0,
+        ended INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX channels_by_state ON channels(state);
+    -- Whether a mint does with a channel what a channel rests on, as this
+    -- exit found it for that version of the mint: 'running', with what is
+    -- needed to take back what the test locked (material); 'passed'; or
+    -- 'failed', and why.
+    CREATE TABLE channel_tests (
+        mint TEXT PRIMARY KEY,
+        version TEXT NOT NULL,
+        state TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        said TEXT NOT NULL DEFAULT '',
+        material TEXT
+    );
+",
 ];
 
 /// The most a package may be granted: what the daemon takes.
@@ -380,6 +443,11 @@ pub enum Refused {
     Over,
     /// No order with that id.
     NoOrder,
+    /// No channel with that name; or one that is open no more.
+    #[cfg(feature = "channels")]
+    NoChannel,
+    #[cfg(feature = "channels")]
+    ChannelClosed,
     /// The database said no.
     Store(String),
 }
@@ -393,6 +461,10 @@ impl std::fmt::Display for Refused {
             Refused::TooMuch => f.write_str("too-much"),
             Refused::Over => f.write_str("over (its time has ended: give it days too)"),
             Refused::NoOrder => f.write_str("no-order"),
+            #[cfg(feature = "channels")]
+            Refused::NoChannel => f.write_str("no-channel"),
+            #[cfg(feature = "channels")]
+            Refused::ChannelClosed => f.write_str("channel-closed"),
             Refused::Store(e) => write!(f, "store {e}"),
         }
     }
@@ -432,6 +504,14 @@ pub struct Store {
     db: Mutex<Connection>,
 }
 
+/// The channels, in a build that takes them. Their tables are in the
+/// schema above in every build.
+#[cfg(feature = "channels")]
+#[path = "store_channels.rs"]
+mod channels;
+#[cfg(feature = "channels")]
+pub use channels::*;
+
 impl Store {
     /// The store at `path`, made if it is not there, and brought to the
     /// current schema.
@@ -468,6 +548,15 @@ impl Store {
     #[cfg(test)]
     pub fn change(&self, sql: &str) {
         self.db().execute(sql, []).unwrap();
+    }
+
+    /// How many payment channels are kept that are not ended. In every
+    /// build: one that takes no channels says so when there are any.
+    #[cfg(not(feature = "channels"))]
+    pub fn channels_left(&self) -> usize {
+        let left: rusqlite::Result<i64> =
+            self.db().query_row("SELECT COUNT(*) FROM channels WHERE ended = 0", [], |row| row.get(0));
+        usize::try_from(left.unwrap_or(0)).unwrap_or(0)
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {

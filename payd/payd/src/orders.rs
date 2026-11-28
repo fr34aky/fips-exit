@@ -352,6 +352,9 @@ pub struct Desk {
     pub invoices: crate::invoices::Waiting,
     /// And of sending the wallet on.
     pub sweeping: crate::payouts::Sweeping,
+    /// And of the payment channels, in a build that takes them.
+    #[cfg(feature = "channels")]
+    pub channels: crate::channels::Channels,
 }
 
 /// An order being worked on by a request, until this is dropped.
@@ -382,6 +385,8 @@ impl Desk {
             give_up: GIVE_UP,
             invoices: crate::invoices::Waiting::default(),
             sweeping: crate::payouts::Sweeping::default(),
+            #[cfg(feature = "channels")]
+            channels: crate::channels::Channels::default(),
         }
     }
 
@@ -413,7 +418,7 @@ impl Desk {
     /// Can `caller` be sold a package of its own? The daemon says what the
     /// address is to it. For a package that is only added to, the exit has
     /// to be running, and that is all.
-    async fn can_serve(&self, caller: Ipv6Addr, of_its_own: bool) -> Result<(), Fault> {
+    pub(crate) async fn can_serve(&self, caller: Ipv6Addr, of_its_own: bool) -> Result<(), Fault> {
         let _one = self.asking.lock().await;
         let seat = tokio::time::timeout(Duration::from_secs(5), seat_of(&self.control, caller))
             .await
@@ -1147,8 +1152,11 @@ pub mod testing {
         let proxy = fips_exit_test_mint::proxy(&mint).await.unwrap();
         let config = Config::from_settings(&settings(&format!(
             "ACCESS=paid\nPRICE_MSAT_PER_GB=2000000\nPACKAGES=\"small:10MB:64:1 big:1GB:1500:30{more}\"\nMINTS={}\n\
-             {settings_too}",
-            proxy.url
+             {}",
+            proxy.url,
+            // A setting that names the exit's mint, which has no address
+            // before it is started.
+            settings_too.replace("@mint", &proxy.url)
         )))
         .unwrap()
         .unwrap();

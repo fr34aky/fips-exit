@@ -483,6 +483,86 @@ sudo fips-exit revoke <package>                       # taken back
   commands go to the service's own socket, `/run/fips-exit-payd/admin.sock`,
   which only root and the service can open.
 
+### Paying as it goes: channels
+
+A payment channel lets a client pay for what it uses while it uses it,
+without a package's price up front. The client locks ecash at a mint, for
+this exit and itself together, and from then on a payment is a number and
+a signature: so many sat of it are the exit's now. The exit checks each
+without asking the mint, and what it adds buys bytes at
+`PRICE_MSAT_PER_GB`. If the exit disappears, the client takes everything
+back when the channel has expired.
+
+**It is off unless you build it in, and it rests on a draft**
+(`docs/paid-exit.md`, *Channels*): the two ends compute a channel by one
+revision of a proposal for Cashu that has changed before and will again.
+A client of another revision opens no channel here, and is told which
+this exit has.
+
+```sh
+./install.sh channels                       # the payment service, built to take channels
+# in /etc/fips-exit/config:
+CHANNEL_MINTS="https://mint.example.org"    # of the mints in MINTS, those that are not your own
+fips-exit channels                          # what was found of each mint, and the channels
+```
+
+- **Name only mints you do not run.** A channel protects its payer because
+  the mint lets nobody spend what is locked alone before the expiry. At
+  your own mint you could, and a client has no reason to believe otherwise.
+  Nothing here can check whose a mint is: it is your word, in the config.
+- **The exit tests each mint itself before it takes a channel there.** It
+  opens two channels of a few sat with itself, from its own wallet, and
+  tries what must not work (spending what is locked with one signature,
+  taking it back early) and what must (closing with both signatures,
+  taking it back after the expiry). That takes two to three minutes, costs
+  what the mint takes in fees, and needs the wallet to hold 64 sat at that
+  mint: until it does, `fips-exit channels` says so and no channel is
+  taken. Only what the mint itself says counts: a test during which the
+  mint was not heard, or that took too long, is not made, and made again
+  within the hour. A mint that passed is tested again when it calls itself
+  another version; one that failed, a day later. The exit's advert and its terms
+  say `channel` only where a mint has passed.
+- **A channel lasts two hours at the least and a week at the most**, by
+  its payer's choice. The exit takes it to the mint at half its life,
+  twelve hours after it was opened at the most, when it is used up, or
+  when its payer asks. Only then is the money in the wallet, and only then
+  does `fips-exit wallet` count it as sold; until then `fips-exit channels`
+  says how much is the exit's in channels at each mint.
+- **Nothing is carried that is not paid for.** A client pays ahead, as
+  little at a time as it likes; what is paid buys bytes for a package as
+  anything else that is paid does: the client's own, with a key that is
+  said once, or the package whose key it sent. The package lasts as long
+  as the channel at the least.
+- **What it costs this machine:** an update is a few milliseconds of
+  computing and no request to the mint. One address has two channels at
+  the most, and all together 256.
+- **What can be lost:** a channel that could not be closed before its
+  payer took everything back after the expiry (the mint was away for
+  hours, or this machine was) is written to the journal as `LOST`, with
+  what was the exit's share. The bytes it bought were carried.
+- **Channels that are open are money, whatever the config says now.**
+  Taking a mint out of `CHANNEL_MINTS` opens no new channel there, and
+  those that are open are still taken to the mint. A payment service
+  installed without channels (`./install.sh`) cannot do that: it says so
+  in capitals when it starts and finds any, and what is the exit's in them
+  is lost at their expiry unless the build that takes channels is put
+  back.
+
+A client talks to it with JSON, from the address it is carried at:
+
+```text
+GET  /v1/terms          "methods" names "channel", and "channel" says the revision of the draft, the
+                        key a channel is opened to, the mints, and how long and how large one may be
+POST /v1/channel        {"params", "funding", "balance", "signature", "key"?}    open one
+                        {"channel", "balance", "signature"}                      pay more
+                        {"channel", "close": true}                               ask for it to be closed
+GET  /v1/channel/<id>   what it is now; once it is closed, what the mint signed, of which the payer
+                        makes its own share
+```
+
+No client in this repository opens a channel yet: `fips-exit-pay` learns
+to in the next step.
+
 ### Buying from a Linux node
 
 `fips-exit-pay` is the other side of the payment service: a command for a
@@ -706,10 +786,11 @@ packages, pay-as-you-go) are designed in
 accounts and `ACCESS=paid`, the advert, the payment service, packages and
 their keys, packages sold for Cashu tokens, for Lightning invoices and for
 bitcoin on the chain, paying out of the wallet with a limit on what it
-holds, and a command line for a Linux node that buys, all above. To come:
-pay-as-you-go channels. Their first step is here and built into no program
-yet: `payd/channel`, what the two ends of a Cashu Spilman channel compute,
-by one revision of its draft.
+holds, and a command line for a Linux node that buys, all above. Of the
+tenth, pay-as-you-go channels, two steps of three are here: what the two
+ends of a Cashu Spilman channel compute (`payd/channel`), and an exit that
+takes payment by one, in a build that asks for it (*Paying as it goes*,
+above). To come: a client that pays by one.
 
 ## Test
 
@@ -778,7 +859,13 @@ are of, and against that mint, which is asked what it says to each of a
 channel's swaps: that it lets nobody spend alone what is locked before the
 expiry, takes the closing swap with both signatures once, gives each end
 its share for that end's key only, and gives the payer everything back
-after the expiry.
+after the expiry. The payment service's own tests of channels run only in
+a build that takes them (`cargo test --manifest-path payd/Cargo.toml -p
+fips-exit-payd --features channels`): a payer locks a channel at that mint
+and opens it, pays into it, and has it closed; what is not this exit's to
+take is refused; a closing swap whose answer is lost is asked about; and
+the exit's own test of a mint is made, with everything it locked back in
+the wallet afterwards.
 
 The fourth is the script's side of the advert: the signature against the
 vectors of BIP-340, the tags against the same file of cases, and the

@@ -1,0 +1,621 @@
+//! A payer at the other end of the service: it locks ecash at the tests'
+//! mint as any client would, and sends what the service is to take.
+
+use std::str::FromStr;
+
+use cdk::Amount;
+use cdk::amount::SplitTarget;
+use cdk::mint_url::MintUrl;
+use cdk::nuts::{PreMintSecrets, SecretKey, Token};
+use cdk::wallet::{HttpClient, MintConnector};
+use fips_exit_channel::{Keyset, funding_for, sign_payout};
+
+use super::*;
+use crate::orders::testing::{World, world_with};
+use crate::store::Standing;
+
+const PAYER: &str = "fd77::7";
+
+async fn world(fee_ppk: u64) -> World {
+    world_with(fee_ppk, Duration::from_secs(600), 3600, "", "CHANNEL_MINTS=@mint\n").await
+}
+
+/// The exit's mint, as tested for channels without the test being made.
+fn tested(w: &World) {
+    let mint = w.the_mint();
+    w.site.desk.as_ref().unwrap().channels.passed(&mint.name, &mint.version());
+}
+
+fn caller() -> Ipv6Addr {
+    PAYER.parse().unwrap()
+}
+
+/// A channel a payer made and locked at the exit's mint.
+struct Payer {
+    key: SecretKey,
+    channel: Channel,
+    funding: Vec<Proof>,
+    keyset: Keyset,
+    mint: HttpClient,
+}
+
+impl Payer {
+    /// Lock a channel of `capacity` to the exit's key, changed as `change`
+    /// says before it is made.
+    async fn locks_with(w: &World, capacity: u64, change: impl FnOnce(&mut Params)) -> Payer {
+        let keyset = w.the_mint().channel_keyset(None).await.unwrap();
+        let key = SecretKey::generate();
+        let funding = funding_for(&keyset, 0, capacity).unwrap();
+        let token = fips_exit_test_mint::new_token(&w.mint, funding, true).await.unwrap();
+        let now = unix_now();
+        let mut params = Params {
+            mint: w.mint.clone(),
+            unit: "sat".into(),
+            capacity,
+            funding,
+            keyset: keyset.id,
+            fee_ppk: keyset.fee_ppk,
+            largest: 0,
+            sender: key.public_key(),
+            receiver: w.the_mint().channel_key().public_key(),
+            setup: now,
+            expiry: now + 6 * 3600,
+        };
+        change(&mut params);
+        let channel = Channel::between(params, keyset.clone(), &key).unwrap();
+        let mint = HttpClient::new(MintUrl::from_str(&w.mint).unwrap(), None);
+        let keysets = mint.get_mint_keysets().await.unwrap().keysets;
+        let inputs = Token::from_str(&token).unwrap().proofs(&keysets).unwrap();
+        let brought: u64 = inputs.iter().map(|proof| proof.amount.to_u64()).sum();
+        let fee = (keyset.fee_ppk * inputs.len() as u64).div_ceil(1000);
+        let mut outputs = channel.funding_messages().unwrap();
+        let locked = outputs.len();
+        outputs.extend(fresh(&keyset, brought - fee - channel.params().funding).blinded_messages());
+        let signed = mint.post_swap(SwapRequest::new(inputs, outputs)).await.unwrap();
+        let funding = channel.funded(&signed.signatures[..locked]).unwrap();
+        Payer { key, channel, funding, keyset, mint }
+    }
+
+    async fn locks(w: &World, capacity: u64) -> Payer {
+        Payer::locks_with(w, capacity, |_| {}).await
+    }
+
+    fn id(&self) -> String {
+        self.channel.id().to_string()
+    }
+
+    fn signs(&self, balance: u64) -> String {
+        self.channel.sign(&self.funding, balance, &self.key).unwrap()
+    }
+
+    /// What the payer sends to open the channel at `balance`.
+    fn opening(&self, balance: u64) -> Value {
+        json!({
+            "params": self.channel.params().to_json(),
+            "funding": self.funding,
+            "balance": balance,
+            "signature": self.signs(balance),
+        })
+    }
+
+    async fn opens(&self, w: &World, balance: u64) -> Result<Value, Fault> {
+        post(&w.site, caller(), &self.opening(balance)).await
+    }
+
+    /// Pay up to `balance`. Not sooner after the last than the service
+    /// takes one.
+    async fn pays(&self, w: &World, balance: u64) -> Result<Value, Fault> {
+        tokio::time::sleep(APART).await;
+        let asked = json!({ "channel": self.id(), "balance": balance, "signature": self.signs(balance) });
+        post(&w.site, caller(), &asked).await
+    }
+
+    /// The payer's share of the closed channel, from what the exit says the
+    /// mint signed, swapped at the mint for ecash like any other. In sat.
+    async fn takes_its_share(&self, view: &Value) -> u64 {
+        let balance = view["closed"]["balance"].as_u64().unwrap();
+        let signatures: Vec<BlindSignature> = serde_json::from_value(view["closed"]["signatures"].clone()).unwrap();
+        let closed = self.channel.closed(balance, &signatures, &self.keyset).unwrap();
+        let worth: u64 = closed.sender.iter().map(|proof| proof.amount.to_u64()).sum();
+        let after = worth - (self.keyset.fee_ppk * closed.sender.len() as u64).div_ceil(1000);
+        if after > 0 {
+            let signed = sign_payout(&self.key, &closed.sender).unwrap();
+            self.mint.post_swap(SwapRequest::new(signed, fresh(&self.keyset, after).blinded_messages())).await.unwrap();
+        }
+        after
+    }
+}
+
+fn fresh(keyset: &Keyset, amount: u64) -> PreMintSecrets {
+    let amounts = (keyset.fee_ppk, keyset.keys.keys().copied().collect::<Vec<_>>()).into();
+    PreMintSecrets::random(keyset.id, Amount::from(amount), &SplitTarget::None, &amounts).unwrap()
+}
+
+fn kept(w: &World, payer: &Payer) -> store::Channel {
+    w.site.store.channel(&payer.id()).unwrap().unwrap()
+}
+
+/// Look at the channels until none is on its way through the mint.
+async fn through(w: &World) {
+    for _ in 0..10 {
+        if round(&w.site).await == 0 {
+            return;
+        }
+    }
+    panic!("a channel did not get through the mint");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_opened_paid_into_and_collected() {
+    let w = world(0).await;
+    // Not before the mint was found to do what a channel rests on.
+    assert_eq!(terms(&w.site), None);
+    assert!(!w.site.methods().contains(&"channel".to_string()));
+    let payer = Payer::locks(&w, 100).await;
+    assert_eq!(payer.opens(&w, 0).await, Err(Fault::NotOffered));
+    tested(&w);
+    let said = terms(&w.site).unwrap();
+    assert_eq!((said.draft, said.unit, said.mints.clone()), (fips_exit_channel::DRAFT, "sat", vec![w.mint.clone()]));
+    assert_eq!(said.pubkey, w.the_mint().channel_key().public_key().to_hex());
+    assert!(w.site.methods().contains(&"channel".to_string()));
+
+    // Opened with nothing paid: nothing is carried for it yet.
+    let opened = payer.opens(&w, 0).await.unwrap();
+    assert_eq!(opened["channel"], payer.id());
+    assert_eq!(
+        (opened["state"].as_str(), opened["balance"].as_u64(), opened["capacity"].as_u64()),
+        (Some("open"), Some(0), Some(100))
+    );
+    assert!(opened["package"].is_null() && opened.get("key").is_none() && opened.get("closed").is_none());
+    assert!(w.site.store.package_of(caller()).unwrap().is_none());
+
+    // The first that is paid makes a package with the payer in it, and its
+    // key is said once: 2 sat at 2000 sat a GB are a megabyte.
+    let paid = payer.pays(&w, 2).await.unwrap();
+    assert_eq!(
+        (paid["balance"].as_u64(), paid["bytes"].as_u64(), paid["left"].as_u64()),
+        (Some(2), Some(1_000_000), Some(1_000_000))
+    );
+    let key = paid["key"].as_str().unwrap().to_string();
+    let package = w.site.store.package_with_key(&key).unwrap().unwrap();
+    assert_eq!(paid["package"], package.id);
+    assert_eq!((package.members.clone(), package.standing(unix_now())), (vec![caller()], Standing::Live));
+    assert_eq!(package.until, payer.channel.params().expiry);
+
+    // More adds to it, and says no key again.
+    let more = payer.pays(&w, 5).await.unwrap();
+    assert_eq!((more["balance"].as_u64(), more["bytes"].as_u64()), (Some(5), Some(2_500_000)));
+    assert!(more.get("key").is_none());
+    // The same again, and less, change nothing: nothing is granted twice
+    // and nothing is taken back.
+    for balance in [5, 3, 0] {
+        let again = payer.pays(&w, balance).await.unwrap();
+        assert_eq!((again["balance"].as_u64(), again["bytes"].as_u64()), (Some(5), Some(2_500_000)), "{balance}");
+    }
+    // A balance nobody signed, more than the channel has, and somebody
+    // else's channel.
+    tokio::time::sleep(APART).await;
+    let forged = json!({ "channel": payer.id(), "balance": 9, "signature": payer.signs(8) });
+    assert!(matches!(post(&w.site, caller(), &forged).await, Err(Fault::Wrong(_))));
+    tokio::time::sleep(APART).await;
+    let beyond = json!({ "channel": payer.id(), "balance": 101, "signature": payer.signs(100) });
+    assert!(matches!(post(&w.site, caller(), &beyond).await, Err(Fault::Wrong(_))));
+    let stranger: Ipv6Addr = "fd77::8".parse().unwrap();
+    let theirs = json!({ "channel": payer.id(), "balance": 9, "signature": payer.signs(9) });
+    assert_eq!(post(&w.site, stranger, &theirs).await, Err(Fault::NoChannel));
+    assert_eq!(post(&w.site, stranger, &json!({ "channel": payer.id(), "close": true })).await, Err(Fault::NoChannel));
+    assert_eq!(kept(&w, &payer).balance, 5);
+    // Paid too fast: refused, and nothing is lost by sending it again.
+    let fast = json!({ "channel": payer.id(), "balance": 6, "signature": payer.signs(6) });
+    let first = post(&w.site, caller(), &fast).await;
+    let second =
+        post(&w.site, caller(), &json!({ "channel": payer.id(), "balance": 7, "signature": payer.signs(7) })).await;
+    assert!(first.is_ok() && second == Err(Fault::Busy));
+
+    // Nothing is in the wallet yet: the money is locked at the mint.
+    assert_eq!((w.holds().await, w.site.store.sold(&w.mint).unwrap()), (0, 0));
+    assert_eq!(w.site.store.channels_owed(&w.mint).unwrap(), 6);
+    assert_eq!(round(&w.site).await, 0, "a channel that is not due is left alone");
+    assert_eq!(kept(&w, &payer).state, store::OPEN);
+
+    // A closing swap is written down only for the balance the channel has:
+    // one made for a balance before an update that came meanwhile would
+    // leave that update unpaid, and is not written.
+    assert!(!w.site.store.channel_closing(&payer.id(), 5, "{}", "00").unwrap());
+    assert_eq!(kept(&w, &payer).state, store::OPEN);
+
+    // The payer asks for it to be closed: the exit takes it to the mint,
+    // and its share into the wallet. Asked once: again changes nothing.
+    let asked = post(&w.site, caller(), &json!({ "channel": payer.id(), "close": true })).await.unwrap();
+    assert_eq!(asked["state"], "open");
+    assert!(!w.site.store.channel_ask(&payer.id()).unwrap());
+    through(&w).await;
+    let closed = kept(&w, &payer);
+    assert_eq!((closed.state.as_str(), closed.arrived), (store::COLLECTED, 6));
+    assert_eq!((w.holds().await, w.site.store.sold(&w.mint).unwrap()), (6, 6));
+    assert_eq!(w.site.store.channels_owed(&w.mint).unwrap(), 0);
+    // No more is paid into it, and the package stays as it is.
+    assert_eq!(payer.pays(&w, 20).await, Err(Fault::Closed));
+    assert_eq!(w.site.store.package(&package.id).unwrap().unwrap().granted, 3_000_000);
+    // The payer finds its share in what the exit says the mint signed.
+    let view = view(&w.site, &kept(&w, &payer), None);
+    assert_eq!((view["state"].as_str(), view["closed"]["balance"].as_u64()), (Some("collected"), Some(6)));
+    assert_eq!(payer.takes_its_share(&view).await, 94);
+    // And the operator sees it.
+    let listed = crate::admin::of_the_site(&w.site, "channels").await.unwrap();
+    assert!(listed.contains(&format!("channel-mint {} 0 ", w.mint)), "{listed}");
+    assert!(listed.contains(&format!("channel {} collected ", payer.id())) && listed.ends_with("ok 1\n"), "{listed}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_channel_this_exit_takes_is_opened() {
+    let w = world(0).await;
+    tested(&w);
+    let now = unix_now();
+    let other_key = SecretKey::generate().public_key();
+    type Change = Box<dyn FnOnce(&mut Params)>;
+    let not_taken: [(&str, Change); 6] = [
+        ("another mint", Box::new(|p| p.mint = "https://another.example".into())),
+        ("another key", Box::new(move |p| p.receiver = other_key)),
+        ("too soon to expire", Box::new(move |p| p.expiry = now + LEAST_LIFE - 60)),
+        ("too late to expire", Box::new(move |p| p.expiry = now + MOST_LIFE + 600)),
+        ("a limit on outputs", Box::new(|p| p.largest = 64)),
+        ("too much", Box::new(|p| p.capacity = MOST_CAPACITY + 1)),
+    ];
+    let good = Payer::locks(&w, 64).await;
+    for (what, change) in not_taken {
+        // The parameters alone are refused: nothing was locked for them.
+        let mut params = good.channel.params().clone();
+        change(&mut params);
+        let asked =
+            json!({ "params": params.to_json(), "funding": good.funding, "balance": 0, "signature": good.signs(0) });
+        assert!(matches!(post(&w.site, caller(), &asked).await, Err(Fault::NotTaken(_))), "{what}");
+    }
+    // What is locked is another channel's, or not all of it, or nothing.
+    let other = Payer::locks(&w, 64).await;
+    for (what, funding) in [
+        ("another channel's", json!(other.funding)),
+        ("a part", json!(good.funding[1..])),
+        ("nothing", json!([])),
+        ("too many", json!(vec![good.funding[0].clone(); MOST_PROOFS + 1])),
+    ] {
+        let mut asked = good.opening(0);
+        asked["funding"] = funding;
+        assert!(matches!(post(&w.site, caller(), &asked).await, Err(Fault::Wrong(_))), "{what}");
+    }
+    // A first balance nobody signed, or beyond the channel.
+    let mut asked = good.opening(0);
+    asked["balance"] = json!(3);
+    assert!(matches!(post(&w.site, caller(), &asked).await, Err(Fault::Wrong(_))));
+    asked["balance"] = json!(65);
+    assert!(matches!(post(&w.site, caller(), &asked).await, Err(Fault::Wrong(_))));
+    // What is no request at all.
+    for bad in [json!([]), json!({ "params": 7 }), json!({ "channel": "../x", "balance": 1, "signature": "" })] {
+        assert!(matches!(post(&w.site, caller(), &bad).await, Err(Fault::Bad(_) | Fault::NoChannel)), "{bad}");
+    }
+    // A package key that opens nothing.
+    let mut asked = good.opening(0);
+    asked["key"] = json!("ab".repeat(32));
+    assert_eq!(post(&w.site, caller(), &asked).await, Err(Fault::NoKey));
+    assert!(w.site.store.channels_live().unwrap().is_empty(), "nothing of all that was kept");
+
+    // An address the exit cannot serve by a package of its own.
+    w.seats.lock().unwrap().insert(caller(), "static".into());
+    assert!(matches!(good.opens(&w, 0).await, Err(Fault::Order(orders::Fault::Listed))));
+    w.seats.lock().unwrap().clear();
+    // Two for one address, and no third.
+    good.opens(&w, 0).await.unwrap();
+    other.opens(&w, 0).await.unwrap();
+    let third = Payer::locks(&w, 64).await;
+    assert_eq!(third.opens(&w, 0).await, Err(Fault::TooMany));
+    // Counted where it is kept, too: requests at once do not each find room.
+    let new = NewChannel {
+        id: &third.id(),
+        buyer: caller(),
+        mint: &w.mint,
+        params: "{}",
+        funding: "[]",
+        capacity: 64,
+        expiry: 0,
+        closes: 0,
+        target: None,
+        signature: None,
+    };
+    assert!(!w.site.store.channel_open(&new, FOR_ONE, IN_ALL, 0).unwrap());
+    assert!(
+        !w.site.store.channel_open(&NewChannel { buyer: "fd77::8".parse().unwrap(), ..new }, FOR_ONE, 2, 0).unwrap()
+    );
+    // The same sent again is the same channel, to its payer alone.
+    assert_eq!(good.opens(&w, 0).await.unwrap()["channel"], good.id());
+    assert_eq!(post(&w.site, "fd77::8".parse().unwrap(), &good.opening(0)).await, Err(Fault::NoChannel));
+    assert_eq!(w.site.store.channels_live().unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_pays_into_a_package_by_its_key() {
+    let w = world(0).await;
+    tested(&w);
+    let bought = w.buy("fd77::9", "small", &w.token(64).await, None).await.unwrap();
+    let key = bought.settled.key.unwrap();
+    let before = bought.settled.package;
+    let payer = Payer::locks(&w, 64).await;
+    let mut asked = payer.opening(4);
+    asked["key"] = json!(key);
+    let opened = post(&w.site, caller(), &asked).await.unwrap();
+    // Added to that package: its payer is not put into it, and no key is said.
+    assert_eq!(opened["package"], before.id);
+    assert!(opened.get("key").is_none());
+    let after = w.site.store.package(&before.id).unwrap().unwrap();
+    assert_eq!(after.granted, before.granted + 2_000_000);
+    assert_eq!(after.members, before.members);
+    // It lasts as long as the channel at the least.
+    assert_eq!(after.until, before.until.max(payer.channel.params().expiry));
+
+    // A package that is taken back meanwhile: what is paid then is not
+    // paid for nothing, and makes one of the payer's own.
+    w.site.store.revoke(&before.id).unwrap();
+    let paid = payer.pays(&w, 6).await.unwrap();
+    assert_ne!(paid["package"], before.id);
+    assert!(paid["key"].is_string());
+    assert_eq!(w.site.store.package_of(caller()).unwrap().unwrap().granted, 1_000_000);
+    // Sent again as it was opened, a channel that made its own package
+    // says a new key, and the one before opens nothing.
+    let first = paid["key"].as_str().unwrap().to_string();
+    let again = post(&w.site, caller(), &asked).await.unwrap();
+    let second = again["key"].as_str().unwrap().to_string();
+    assert_ne!(first, second);
+    assert!(w.site.store.package_with_key(&first).unwrap().is_none());
+    assert!(w.site.store.package_with_key(&second).unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_taken_to_the_mint_when_it_is_time() {
+    let w = world(0).await;
+    tested(&w);
+    // Used up: at once.
+    let used_up = Payer::locks(&w, 8).await;
+    used_up.opens(&w, 8).await.unwrap();
+    through(&w).await;
+    assert_eq!((kept(&w, &used_up).state.as_str(), w.holds().await), (store::COLLECTED, 8));
+
+    // At half its life, or twelve hours, and never close to its expiry.
+    assert_eq!(closes(1000, 1000 + 7200), 1000 + 3600);
+    assert_eq!(closes(1000, 1000 + 7 * 86_400), 1000 + 12 * 3600);
+    assert_eq!(closes(1000, 1000 + 2000), 1000 + 200);
+    let aging = Payer::locks(&w, 64).await;
+    aging.opens(&w, 3).await.unwrap();
+    assert_eq!(round(&w.site).await, 0);
+    assert_eq!(kept(&w, &aging).state, store::OPEN);
+    w.site.store.change("UPDATE channels SET closes = 1 WHERE state = 'open'");
+    through(&w).await;
+    assert_eq!((kept(&w, &aging).state.as_str(), w.holds().await), (store::COLLECTED, 11));
+
+    // One that paid nothing is left to expire when its time comes: the
+    // mint is not asked, and its payer takes everything back afterwards.
+    let idle = Payer::locks(&w, 64).await;
+    idle.opens(&w, 0).await.unwrap();
+    w.site.store.change("UPDATE channels SET closes = 1 WHERE state = 'open'");
+    through(&w).await;
+    let ended = kept(&w, &idle);
+    assert_eq!((ended.state.as_str(), ended.signatures), (store::EMPTY, None));
+    assert_eq!(w.the_mint().spent(&idle.funding).await.unwrap(), 0);
+    assert_eq!(idle.pays(&w, 1).await, Err(Fault::Closed));
+
+    // One that paid nothing and whose payer asks: closed at the mint, so
+    // that the payer has everything back now and not at the expiry.
+    let leaving = Payer::locks(&w, 64).await;
+    leaving.opens(&w, 0).await.unwrap();
+    post(&w.site, caller(), &json!({ "channel": leaving.id(), "close": true })).await.unwrap();
+    through(&w).await;
+    let ended = kept(&w, &leaving);
+    assert_eq!((ended.state.as_str(), ended.arrived), (store::EMPTY, 0));
+    assert_eq!(leaving.takes_its_share(&view(&w.site, &ended, None)).await, 64);
+    assert_eq!(w.holds().await, 11);
+    // Nothing is kept at hand of a channel that ended, however it ended.
+    round(&w.site).await;
+    assert!(w.site.desk.as_ref().unwrap().channels.known().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closing_swap_whose_answer_is_lost_is_asked_about() {
+    let w = world(0).await;
+    tested(&w);
+    let payer = Payer::locks(&w, 64).await;
+    payer.opens(&w, 5).await.unwrap();
+    post(&w.site, caller(), &json!({ "channel": payer.id(), "close": true })).await.unwrap();
+
+    // The mint takes the swap and its answer never arrives: written down,
+    // and nothing concluded.
+    w.proxy.lose_swap_answers();
+    assert_eq!(round(&w.site).await, 1);
+    let closing = kept(&w, &payer);
+    assert_eq!(closing.state, store::CLOSING);
+    assert!(closing.request.is_some() && closing.signatures.is_none());
+    assert_eq!(payer.pays(&w, 9).await, Err(Fault::Closed));
+    assert_eq!(w.holds().await, 0);
+    // Asked again while the mint cannot be heard: still nothing concluded.
+    w.proxy.go_away();
+    assert_eq!(round(&w.site).await, 1);
+    assert_eq!(kept(&w, &payer).state, store::CLOSING);
+    // The mint says what was locked is spent, and what it signed for it.
+    w.proxy.pass();
+    through(&w).await;
+    assert_eq!((kept(&w, &payer).state.as_str(), w.holds().await), (store::COLLECTED, 5));
+    assert_eq!(payer.takes_its_share(&view(&w.site, &kept(&w, &payer), None)).await, 59);
+
+    // A mint that refuses the swap: tried again, and taken when it is.
+    let second = Payer::locks(&w, 64).await;
+    second.opens(&w, 7).await.unwrap();
+    post(&w.site, caller(), &json!({ "channel": second.id(), "close": true })).await.unwrap();
+    w.proxy.refuse_swaps();
+    assert_eq!(round(&w.site).await, 1);
+    assert_eq!(round(&w.site).await, 1);
+    assert_eq!(kept(&w, &second).state, store::CLOSING);
+    w.proxy.pass();
+    through(&w).await;
+    assert_eq!((kept(&w, &second).state.as_str(), w.holds().await), (store::COLLECTED, 12));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_locked_and_is_spent_otherwise_is_lost_and_said() {
+    let w = world(0).await;
+    tested(&w);
+    let payer = Payer::locks(&w, 64).await;
+    payer.opens(&w, 5).await.unwrap();
+    // What is locked is spent by another swap than the one the exit will
+    // write down: here one at an earlier balance, which only a mint that
+    // does not hold a channel, or the payer after the expiry, could bring
+    // about.
+    let earlier = payer.channel.sign(&payer.funding, 1, &payer.key).unwrap();
+    let theirs = Channel::between(payer.channel.params().clone(), payer.keyset.clone(), &w.the_mint().channel_key());
+    let other =
+        theirs.unwrap().close(&payer.funding, 1, &earlier, &w.the_mint().channel_key(), payer.keyset.id).unwrap();
+    payer.mint.post_swap(other).await.unwrap();
+
+    post(&w.site, caller(), &json!({ "channel": payer.id(), "close": true })).await.unwrap();
+    through(&w).await;
+    let lost = kept(&w, &payer);
+    assert_eq!((lost.state.as_str(), lost.arrived), (store::LOST, 0));
+    assert_eq!((w.holds().await, w.site.store.sold(&w.mint).unwrap()), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_at_a_mint_that_takes_fees() {
+    let w = world(400).await;
+    tested(&w);
+    let payer = Payer::locks(&w, 500).await;
+    payer.opens(&w, 61).await.unwrap();
+    post(&w.site, caller(), &json!({ "channel": payer.id(), "close": true })).await.unwrap();
+    through(&w).await;
+    // The exit has the balance, or a little more, after the fee of taking
+    // it into the wallet; and the payer the rest, after its own.
+    let closed = kept(&w, &payer);
+    assert_eq!(closed.state, store::COLLECTED);
+    assert!((61..=64).contains(&closed.arrived), "{}", closed.arrived);
+    assert_eq!(w.holds().await, closed.arrived);
+    let rest = payer.takes_its_share(&view(&w.site, &closed, None)).await;
+    assert!(rest >= 500 - 64 - 3, "{rest}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mint_is_tested_before_a_channel_is_taken_there() {
+    let mut w = world(0).await;
+    // The test's two channels, with lives a test can wait for.
+    {
+        let site = std::sync::Arc::get_mut(&mut w.site).unwrap();
+        let desk = std::sync::Arc::get_mut(site.desk.as_mut().unwrap()).unwrap();
+        desk.channels.test_lives = (20, 3);
+    }
+    let desk = w.site.desk.as_ref().unwrap().clone();
+    let mint = w.the_mint().clone();
+    let tested = || w.site.store.channel_test(&w.mint).unwrap();
+    let finished = || async {
+        for _ in 0..200 {
+            if !desk.channels.is_testing(&mint.name) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the test did not end");
+    };
+
+    // An empty wallet cannot make it: said, and no channel is taken.
+    test::due(&w.site).await;
+    assert!(!desk.channels.is_testing(&mint.name) && tested().is_none());
+    assert!(test::line(&w.site, &desk, &mint).contains("the wallet holds 0 sat"));
+    assert_eq!(terms(&w.site), None);
+
+    // With enough in it, but a mint that cannot be asked: not made, which
+    // says nothing of the mint; and the ecash that left the wallet for it
+    // is back.
+    w.buy("fd77::9", "big", &w.token(1500).await, None).await.unwrap();
+    assert_eq!(w.holds().await, 1500);
+    w.proxy.refuse_swaps();
+    test::due(&w.site).await;
+    finished().await;
+    let not_made = tested().unwrap();
+    assert_eq!(not_made.state, "failed");
+    assert!(not_made.said.contains("could not be made"), "{}", not_made.said);
+    assert_eq!(terms(&w.site), None);
+    w.proxy.pass();
+    for _ in 0..5 {
+        w.site.store.change("UPDATE channel_tests SET at = 0");
+        test::home(&w.site, &desk, &mint).await;
+        if tested().unwrap().material.is_none() {
+            break;
+        }
+    }
+    assert_eq!((tested().unwrap().material, w.holds().await), (None, 1500));
+
+    // Made: both channels, one closed and one left to expire, and
+    // everything back in the wallet (this mint takes no fee).
+    w.site.store.change("UPDATE channel_tests SET at = 0");
+    test::due(&w.site).await;
+    assert!(desk.channels.is_testing(&mint.name));
+    finished().await;
+    let passed = tested().unwrap();
+    assert_eq!((passed.state.as_str(), passed.said.as_str(), passed.version.clone()), ("passed", "", mint.version()));
+    assert!(terms(&w.site).is_some() && w.site.methods().contains(&"channel".to_string()));
+    assert!(test::line(&w.site, &desk, &mint).contains("channels are taken"));
+    // The channel that was closed pays both its shares back at once; the
+    // rest of what the test locked is home after the longer expiry.
+    for _ in 0..40 {
+        if tested().unwrap().material.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        test::home(&w.site, &desk, &mint).await;
+    }
+    assert_eq!((tested().unwrap().material, w.holds().await), (None, 1500));
+    // And nothing of it is counted as under way any more.
+    assert_eq!(mint.balance().await.unwrap(), (1500, 0));
+    // Not made a second time for the same version; and a start finds what
+    // was written down.
+    test::due(&w.site).await;
+    assert!(!desk.channels.is_testing(&mint.name));
+    let restarted = w.as_exit("npub1exit", |_| {});
+    assert_eq!(terms(&restarted), None);
+    test::due(&restarted).await;
+    assert!(terms(&restarted).is_some());
+}
+
+#[test]
+fn a_request_for_a_channel_is_json_from_here() {
+    let config = crate::config::Config::from_settings(&crate::config::settings(
+        "ACCESS=paid\nPRICE_MSAT_PER_GB=2000000\nPACKAGES=1gb:1GB:1500:30\n",
+    ));
+    let exit = crate::terms::Exit {
+        npub: "npub1exit".into(),
+        address: "fd00::e".parse().unwrap(),
+        name: String::new(),
+        about: String::new(),
+        country: None,
+    };
+    let store = Arc::new(crate::store::Store::in_memory());
+    let site = Site::new(config.unwrap().unwrap(), exit, store, crate::sync::Seats::default(), Arc::default());
+    let request = |method: &str, path: &str| {
+        Request::builder().method(method).uri(path).header("host", "npub1exit.fips:5170").body(()).unwrap()
+    };
+    let status = |answer: Answer| match answer {
+        Answer::Now(response) => response.status(),
+        _ => StatusCode::OK,
+    };
+    let caller = caller();
+    assert_eq!(status(route(&site, caller, &request("GET", "/v1/channel"), true, b"")), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(status(route(&site, caller, &request("POST", "/v1/channel"), false, b"{}")), StatusCode::FORBIDDEN);
+    assert_eq!(
+        status(route(&site, caller, &request("POST", "/v1/channel"), true, b"not json")),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(matches!(route(&site, caller, &request("POST", "/v1/channel"), true, b"{}"), Answer::Channel(_)));
+    let id = "ab".repeat(32);
+    assert_eq!(
+        status(route(&site, caller, &request("GET", &format!("/v1/channel/{id}")), true, b"")),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(status(route(&site, caller, &request("GET", "/v1/channel/../terms"), true, b"")), StatusCode::NOT_FOUND);
+    assert_eq!(
+        status(route(&site, caller, &request("POST", &format!("/v1/channel/{id}")), true, b"")),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+}

@@ -76,6 +76,12 @@ pub struct Terms {
     /// chain, while one takes that. A client buys nothing while this is
     /// empty.
     pub methods: Vec<String>,
+    /// What a payment channel is opened by here, while `methods` names
+    /// `channel`: in a build that takes channels, at a mint that was
+    /// tested for them.
+    #[cfg(feature = "channels")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<crate::channels::Terms>,
     pub you: You,
 }
 
@@ -94,6 +100,8 @@ pub fn terms(
         packages: config.packages.iter().map(offered).collect(),
         mints: config.mints.clone(),
         methods,
+        #[cfg(feature = "channels")]
+        channel: None,
         you: You { address: caller, package },
     }
 }
@@ -364,6 +372,7 @@ mod tests {
             wallet_cap: 0,
             sweep_to: None,
             sweep_above: 0,
+            channel_mints: Vec::new(),
         }
     }
 

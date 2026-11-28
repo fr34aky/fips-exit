@@ -3,6 +3,9 @@
 #   ./install.sh            (asks sudo for the install step)
 #   ./install.sh client     on a node that only uses exits: fips-exit-pay,
 #                           to buy and manage packages there, and nothing else
+#   ./install.sh channels   the same as none, with a payment service that
+#                           takes payment channels too (docs/paid-exit.md,
+#                           *Channels*: they rest on a draft)
 set -eu
 cd "$(dirname "$0")"
 if [ "${1:-}" = client ]; then
@@ -11,9 +14,16 @@ if [ "${1:-}" = client ]; then
   echo "installed. What an exit costs: fips-exit-pay terms <the exit's npub>"
   exit 0
 fi
-[ $# = 0 ] || { echo "usage: ./install.sh [client]" >&2; exit 2; }
+features=""
+case "${1:-}" in
+  "") ;;
+  channels) features="--features channels" ;;
+  *) echo "usage: ./install.sh [client|channels]" >&2; exit 2 ;;
+esac
+[ $# -le 1 ] || { echo "usage: ./install.sh [client|channels]" >&2; exit 2; }
 cargo build --release
-cargo build --release --manifest-path payd/Cargo.toml -p fips-exit-payd
+# shellcheck disable=SC2086  # one flag and its value, or nothing
+cargo build --release --manifest-path payd/Cargo.toml -p fips-exit-payd $features
 # The group the payment service is in, to which the daemon opens its socket.
 getent group fips-exit >/dev/null || sudo groupadd --system fips-exit
 sudo install -m 755 target/release/fips-exitd /usr/local/sbin/fips-exitd
@@ -29,3 +39,4 @@ echo "To be found on Nostr: ADVERT_RELAYS in /etc/fips-exit/config, then"
 echo "  sudo systemctl enable --now fips-exit-advert.timer"
 echo "To sell access (ACCESS=paid and PRICE_MSAT_PER_GB in the config):"
 echo "  sudo systemctl enable --now fips-exit-payd"
+[ -z "$features" ] || echo "Payment channels are taken at the mints in CHANNEL_MINTS, once each was tested: fips-exit channels"

@@ -10,8 +10,17 @@ description = "The payment service of a paid fips exit: its terms, over the mesh
 name = "fips-exit-payd"
 path = "src/main.rs"
 
+[features]
+# Payment by Cashu Spilman channel: pay as you go. Off unless it is asked
+# for: a channel rests on a draft (docs/paid-exit.md, *Channels*), and an
+# exit built without this takes none and says so.
+channels = ["dep:fips-exit-channel"]
+
 [dependencies]
 fips-exit-proto = { path = "../proto" }
+# What the two ends of a payment channel compute alike. In no build that
+# does not ask for channels.
+fips-exit-channel = { path = "../channel", optional = true }
 # An HTTP server over the mesh, and nothing above it: three routes are a
 # match, not a framework. tokio because the Cashu wallet library this
 # service is to use needs it.

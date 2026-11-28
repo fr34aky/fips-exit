@@ -43,10 +43,11 @@ root:
   money and runs with no privilege. Its adversary is the exit it talks to.
 - `fips-exit-channel` (`payd/channel`, a library): what the two ends of a
   Cashu Spilman payment channel compute, by one revision of a draft
-  (`docs/paid-exit.md`, *Channels*). **Built into no program yet**: nothing
-  that is installed links it. It opens no connection, keeps nothing and
-  holds no key of its own. When the payment service takes payment by
-  channel, what it is given here will be a stranger's: a channel's
+  (`docs/paid-exit.md`, *Channels*). **In the payment service only when it
+  is built with `--features channels`** (`./install.sh channels`), which no
+  install does unless it is asked to; in nothing else. It opens no
+  connection, keeps nothing and holds no key of its own. What the payment
+  service gives it is a stranger's: a channel's
   parameters as JSON, proofs said to be locked, a number and a signature.
   The crate answers whether those hold together and whether the keys it is
   handed signed them, with the Cashu library's arithmetic; it does not
@@ -216,6 +217,23 @@ IPv4 address derived from the client's fips address.
     before. The state file is written whole, under a lock, to a new file
     of mode 0600 in a directory of mode 0700, and renamed; one that is
     there and is not this program's is not written over.
+
+15. **`/v1/channel`, in a build that takes channels.** From any node of
+    the mesh, like the rest of the service, and JSON only. To open one a
+    stranger sends parameters, up to 32 proofs and a signature, in a body
+    of 32 KiB at the most. Before anything is computed the parameters are
+    held to what this exit takes (a mint named in `CHANNEL_MINTS` that
+    passed the exit's own test, sat, the exit's key, no limit on outputs,
+    an expiry two hours to a week away by this machine's clock, a capacity
+    within the wallet's limit); then the channel crate says whether the
+    proofs are the channel's and the mint's keys signed them, and whether
+    the first balance is signed. Only then is anything kept or asked of
+    the mint, from the same budget as a token (ten at once, one every six
+    seconds), with two channels for an address and 256 in all. An update
+    is checked without the mint and costs a few milliseconds: one is taken
+    for a channel every 100 ms at the most, and only from the address that
+    opened it. A channel's name goes into a query only if it is 64 hex
+    digits. What a client reads back is its own channel and nobody else's.
 
 ## Things that would be serious in this codebase
 
@@ -465,8 +483,53 @@ IPv4 address derived from the client's fips address.
   is searched across) or panic; and the secret the two ends share written
   to a log.
 
+- **Bytes for a channel that is not money.** An update taken that the
+  channel's payer did not sign, or for a channel whose proofs are not
+  locked as the exit believes (other keys, another expiry, another mint
+  or unit, proofs the mint's keys did not sign, or proofs already spent);
+  a channel taken at a mint that was not tested, or that is not named for
+  channels; bytes granted twice for one balance, or a balance taken back;
+  a channel opened twice under one name; a channel's row forgotten before
+  its expiry, so that it could be opened again; one address reading or
+  paying into another's channel.
+- **A channel the exit does not collect.** One left open past its time
+  (the exit closes at half its life, twelve hours at the most, and well
+  before the expiry); a closing swap sent that was not written down
+  first; an answer that was lost taken for a refusal, or for a success,
+  where the mint was not asked what it signed; the exit's share counted
+  as sold before it is in the wallet, or twice; the exit's key for
+  channels, which follows from the wallet's seed, written anywhere.
+- **The exit's test of a mint saying more than it found.** A mint written
+  down as passed that took a closing swap with one signature, or gave a
+  payer back what is locked before the expiry, or did not after it; a
+  test that could not be made taken for one that passed; the wallet's
+  ecash that a test locked not taken home, beyond what `Known gaps` says.
+
 ## Known gaps — real, not yet fixed
 
+- **Channels rest on a draft, and on the mint.** The revision is pinned and
+  said in the terms, and the exit tests a mint before it takes a channel
+  there, for the version the mint calls itself: a mint that changes what
+  it does without calling itself another version is not tested again. A
+  mint that says no version is tested once.
+- **A channel can be lost to its payer's expiry.** If the mint or this
+  machine is away from the time the exit would close until the expiry, the
+  payer takes everything back, and what the channel bought was carried.
+  The exit closes at half the channel's life to make that hours of being
+  away; it is said in the journal as `LOST`.
+- **Whose a mint is cannot be checked.** `CHANNEL_MINTS` is the operator's
+  word that those mints are not the operator's own. At one that is, a
+  channel protects its payer from nothing.
+- **A few sat of a mint's test can be stranded.** Everything a test locks
+  is found again from the wallet's seed and a number written down first,
+  and taken home when it can be. Between the mint signing a swap of the
+  test's and the wallet having taken the result in, a stop of the service
+  is put right at the next look; a wallet file that is then put back from
+  an older copy is not.
+- **An update's cost is the caller's to impose.** Checking one is a few
+  milliseconds of computing for anyone who has opened a channel, ten times
+  a second for each channel; opening one needs ecash locked at a mint, and
+  an address has two.
 - **The uplink's own public address is not blocked** when the exit is
   behind a NAT router. From inside, that address is the router: its admin
   page and, through NAT loopback, every port it forwards. fips2go's exit

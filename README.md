@@ -671,8 +671,13 @@ fips-exit-pay channel npub1… close                     # end it: what is left 
 - **`pay` signs over that much more** of the channel to the exit, and the
   exit gives bytes for it at its price. Nothing goes to the mint. `keep`
   does the same by itself: whenever the package has less left than is to
-  be paid ahead (50 MB, or `--ahead <MB>`), it pays up to twice that, and
-  it ends when the channel is used up or the exit has closed it.
+  be paid ahead (50 MB, or `--ahead <MB>`), or has run out of time, it
+  pays up to twice that, once every few seconds at the most, and it ends
+  when the channel is used up or the exit has closed it. What is left is
+  the exit's count, as with any package: `keep` checks that each payment
+  bought what the exit's price says and stops where it did not, but an
+  exit that counts more used than was used is paid for it, a step at a
+  time.
 - **`close` brings home what was not paid.** It asks the exit to take the
   channel to the mint, waits for that, and swaps this node's share for
   ecash like any other: a token, in a file beside what is kept
@@ -681,9 +686,10 @@ fips-exit-pay channel npub1… close                     # end it: what is left 
   when the channel expires; after that it takes back all of it without
   the exit.
 - **This build holds money.** The channel's key and the proofs of what is
-  locked are in the file of what is kept for the exit, and so is every
-  token that came home, for the last eight channels. Whoever reads that
-  file has them; if it is lost while a channel is under way, what the
+  locked are in the file of what is kept for the exit, and so is the
+  token that came home of each of the last eight channels (one whose
+  token is in no file of its own is never dropped from there). Whoever
+  reads that file has them; if it is lost while a channel is under way, what the
   channel had locked is lost with it. Everything is written there before
   anything is sent, and everything that is not kept follows from the key:
   when an answer of the mint's is lost, the same command again asks the
@@ -707,7 +713,10 @@ fips-exit-pay channel npub1… close                     # end it: what is left 
   the exit says and cannot prove is asked of the mint instead.
 - `channel forget` sets aside what is kept of a channel that cannot be
   ended (a token that turns out to be spent elsewhere, say), so that
-  another can be opened. It deletes nothing.
+  another can be opened. It deletes nothing: the channel's key and proofs
+  stay in the file, under `channels`, however many channels end after it.
+  The command sets a channel aside by itself, in the same way, when the
+  mint says that nothing of it was ever locked.
 
 ### Accounts
 

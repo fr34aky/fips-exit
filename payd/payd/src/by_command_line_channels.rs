@@ -126,6 +126,23 @@ async fn a_channel_from_the_command_line_pays_as_it_goes_and_what_is_left_comes_
     let (ended, out, _) = shop.run("channel pay 10", "").await;
     assert!(ended == DONE && out.contains("paid: 40 of 200 sat, which bought 20 MB"), "{out}");
     assert!(!out.contains("its key"), "a key is given once: {out}");
+    // Had the answer that carried the key been lost, nothing would be
+    // kept of it: the channel is then offered again, which the exit
+    // answers with a new key for the package.
+    let file = shop.state.join(format!("{NPUB}.json"));
+    let mut kept = shop.kept();
+    kept.as_object_mut().unwrap().retain(|field, _| field == "channel");
+    std::fs::write(&file, kept.to_string()).unwrap();
+    let (ended, out, err) = shop.run("channel", "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+    let (again, new) = shop.kept_key();
+    assert!(again == package && new != key && key_in(&out) == new, "{out}");
+    assert_eq!(shop.site.store.package_with_key(&new).unwrap().unwrap().id, package);
+    let (_, out, _) = shop.run("channel", "").await;
+    assert!(!out.contains("its key"), "and is not asked for again: {out}");
+    // What a channel pays into is said when it is made, and not later.
+    let (ended, _, err) = shop.run("channel open --add", "").await;
+    assert!(ended == FAILED && err.contains("was made without --add"), "{err}");
     let (ended, _, err) = shop.run("channel pay 161", "").await;
     assert!(ended == FAILED && err.contains("has 160 sat left to pay"), "{err}");
     let (ended, out, _) = shop.run("channel", "").await;
@@ -159,6 +176,7 @@ async fn a_channel_from_the_command_line_pays_as_it_goes_and_what_is_left_comes_
     let (ended, out, err) = shop.run(&format!("channel open --add --token-file {}", file.display()), "").await;
     assert_eq!(ended, DONE, "{out}{err}");
     assert!(out.contains("a channel that can pay 160 sat"), "{out}");
+    assert_eq!(shop.kept_channel()["add"], shop.kept_key().1.as_str(), "kept, for an offer that is made again");
     let second = shop.kept_channel()["channel"].as_str().unwrap().to_string();
     assert_ne!(second, id);
     let (ended, out, err) = shop.run("channel keep --ahead 500", "").await;
@@ -290,4 +308,24 @@ async fn a_channel_the_exit_does_not_take_is_not_lost() {
     let kept = shop.kept();
     let aside = kept["channels"].as_array().unwrap();
     assert!(aside.len() == 2 && aside.iter().all(|kept| kept["how"] == "forgotten" && kept["key"].is_string()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_the_exit_took_without_its_answer_arriving_is_closed_all_the_same() {
+    let shop = shop(0).await;
+    let token = shop.token_file(64, "token").await;
+    let (ended, out, err) = shop.run(&format!("channel open --token-file {}", token.display()), "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+    // As it is kept when the exit's answer to the opening never came.
+    let file = shop.state.join(format!("{NPUB}.json"));
+    let mut kept = shop.kept();
+    kept["channel"]["state"] = "locked".into();
+    std::fs::write(&file, kept.to_string()).unwrap();
+    let (ended, _, err) = shop.run("channel pay 1", "").await;
+    assert!(ended == FAILED && err.contains("is not open there yet"), "{err}");
+    // The exit is asked all the same: it has the channel, and closes it.
+    let (ended, out, err) = shop.run("channel close", "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+    assert!(out.contains("the exit closed it at 0 of 64 sat") && out.contains("64 sat came home"), "{out}");
+    assert_eq!(shop.home().0, 64);
 }

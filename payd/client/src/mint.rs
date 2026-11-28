@@ -139,8 +139,13 @@ impl Mint {
 
     fn asked<T: serde::de::DeserializeOwned>(&self, path: &str, body: Option<String>) -> Result<T, Not> {
         let said = self.ask(path, body)?;
+        // What it is not is said in the mint's own bytes: as plain words.
         serde_json::from_value(said).map_err(|e| {
-            Not::Unknown(format!("the mint {} answered with what is no answer to that: {e:.200}", self.url))
+            Not::Unknown(format!(
+                "the mint {} answered with what is no answer to that: {}",
+                self.url,
+                plain(&e.to_string(), 200)
+            ))
         })
     }
 
@@ -223,6 +228,12 @@ impl Mint {
 
     /// Whether each of `proofs` is spent at the mint, or on its way to be.
     pub fn spent(&self, proofs: &[Proof]) -> Result<Vec<bool>, String> {
+        Ok(self.states(proofs)?.into_iter().map(|state| state != State::Unspent).collect())
+    }
+
+    /// What the mint says each of `proofs` is: unspent, spent, or in a swap
+    /// that is under way.
+    pub fn states(&self, proofs: &[Proof]) -> Result<Vec<State>, String> {
         let mut spent = Vec::new();
         for some in proofs.chunks(AT_ONCE) {
             let ys: Vec<_> = some.iter().map(|proof| proof.y()).collect::<Result<_, _>>().map_err(|e| e.to_string())?;
@@ -235,7 +246,7 @@ impl Mint {
                     .iter()
                     .find(|state| state.y == *y)
                     .ok_or_else(|| format!("the mint {} did not say whether a proof is spent", self.url))?;
-                spent.push(state.state != State::Unspent);
+                spent.push(state.state);
             }
         }
         Ok(spent)
@@ -304,5 +315,50 @@ mod tests {
             assert!(name(url).is_err(), "{url}");
         }
         assert!(name(&format!("https://{}.example", "a".repeat(NAME))).is_err());
+    }
+
+    #[test]
+    fn what_a_mint_answers_is_a_refusal_only_where_it_says_so_and_plain_words_always() {
+        use crate::http::testing::{json, service};
+        let answers = vec![
+            // Refused, as a mint refuses: nothing was done.
+            json("400 Bad Request", "{\"detail\":\"Token already spent\\u001b[2J\",\"code\":11001}"),
+            // Something went wrong inside it: that says nothing of what it did.
+            json("400 Bad Request", "{\"detail\":\"Internal Error\",\"code\":50000}"),
+            json("400 Bad Request", "{\"detail\":\"no code\"}"),
+            json("500 Internal Server Error", "{\"detail\":\"down\",\"code\":11001}"),
+            json("200 OK", "{\"signatures\":[]}"),
+            b"HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/\r\ncontent-length: 0\r\n\r\n".to_vec(),
+            // What is no answer to the question, in bytes of its choosing.
+            json("200 OK", "{\"states\":[{\"Y\":\"02\",\"state\":\"\\u001b]52;c;x\\u0007\\u001b[2J\"}]}"),
+        ];
+        let (exit, served) = service(answers);
+        let mint = Mint::at(&format!("http://{}", exit.at)).unwrap();
+        let output = BlindedMessage::new(
+            cashu::Amount::from(1),
+            "00ad268c4d1f5826".parse().unwrap(),
+            cashu::nuts::SecretKey::generate().public_key(),
+        );
+        let swap = SwapRequest::new(Vec::new(), vec![output]);
+        let refused = mint.swap(&swap).unwrap_err();
+        assert!(
+            matches!(&refused, Not::Refused(why) if why.starts_with("Token already spent") && why.ends_with("(code 11001)"))
+        );
+        for _ in 0..5 {
+            let unknown = mint.swap(&swap).unwrap_err();
+            assert!(matches!(unknown, Not::Unknown(_)), "{unknown:?}");
+        }
+        let proof = Proof::new(
+            cashu::Amount::from(1),
+            "00ad268c4d1f5826".parse().unwrap(),
+            cashu::secret::Secret::new("s"),
+            cashu::nuts::SecretKey::generate().public_key(),
+        );
+        let odd = mint.spent(&[proof]).unwrap_err();
+        assert!(odd.contains("no answer to that"), "{odd}");
+        for said in [refused.said(), &odd] {
+            assert!(!said.contains('\u{1b}') && !said.contains('\u{7}') && said.len() < 400, "{said:?}");
+        }
+        assert_eq!(served.join().unwrap().len(), 7);
     }
 }

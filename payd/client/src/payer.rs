@@ -13,6 +13,7 @@
 use std::str::FromStr;
 
 use cashu::dhke::{blind_message, construct_proofs};
+use cashu::nuts::State as Spent;
 use cashu::nuts::{
     BlindSignature, BlindedMessage, CurrencyUnit, Id, Keys, Proof, PublicKey, SecretKey, SwapRequest, Token,
 };
@@ -76,6 +77,10 @@ pub struct Record {
     /// that was: the exit closes the channel at one of them.
     pub balance: u64,
     pub signed: Vec<u64>,
+    /// The key of the package what it pays is added to, where it was
+    /// opened for one: the exit is told with every offer, since it fixes
+    /// that when it takes the channel.
+    pub add: Option<String>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -116,6 +121,7 @@ impl Record {
             "change": self.change,
             "balance": self.balance,
             "signed": self.signed,
+            "add": self.add,
         })
     }
 
@@ -141,6 +147,11 @@ impl Record {
             state,
             balance: of["balance"].as_u64().ok_or_else(|| odd("balance"))?,
             signed: serde_json::from_value(of["signed"].clone()).map_err(|_| odd("balances"))?,
+            add: match &of["add"] {
+                Value::Null => None,
+                Value::String(key) => Some(key.clone()),
+                _ => return Err(odd("package's key")),
+            },
         };
         let channel = record.channel()?;
         if of["channel"].as_str() != Some(channel.id()) {
@@ -331,6 +342,7 @@ pub fn plan(mint: &Mint, text: &str, wanted: &Wanted) -> Result<Record, String> 
         state: State::Locking,
         balance: 0,
         signed: vec![0],
+        add: None,
     };
     // Refused here, where it would be refused by the exit: before
     // anything is locked.
@@ -343,33 +355,52 @@ pub fn plan(mint: &Mint, text: &str, wanted: &Wanted) -> Result<Record, String> 
 /// which gives back what the token is worth beyond. Sent again after an
 /// answer that was lost, the mint is first asked whether it signed.
 ///
-/// [`Not::Refused`] is the mint's refusal of the swap, now: whether an
-/// earlier one locked the channel is for whoever sent it to know.
-pub fn lock(mint: &Mint, record: &mut Record) -> Result<(), Not> {
+/// [`NotLocked::Refused`] is the mint's refusal of the swap, now: whether
+/// an earlier one locked the channel is for whoever sent it to know.
+pub fn lock(mint: &Mint, record: &mut Record) -> Result<(), NotLocked> {
     if record.state != State::Locking {
         return Ok(());
     }
-    let here = |why: String| Not::Unknown(why);
-    let channel = record.channel().map_err(here)?;
-    let mut asked = channel.funding_messages().map_err(|e| here(e.to_string()))?;
+    let before = |why: String| NotLocked::NotSent(why);
+    let after = |why: String| NotLocked::Unknown(why);
+    let channel = record.channel().map_err(before)?;
+    let mut asked = channel.funding_messages().map_err(|e| before(e.to_string()))?;
     let locked = asked.len();
-    let change = record.outputs("change", &record.keyset, record.over).map_err(here)?;
+    let change = record.outputs("change", &record.keyset, record.over).map_err(before)?;
     asked.extend(change.messages.iter().cloned());
-    let signatures = match mint.signed_all(&asked).map_err(here)? {
+    let signatures = match mint.signed_all(&asked).map_err(before)? {
         Some(signatures) => signatures,
-        None => mint.swap(&SwapRequest::new(token_proofs(mint, &record.token).map_err(here)?, asked))?,
+        None => {
+            let inputs = token_proofs(mint, &record.token).map_err(before)?;
+            mint.swap(&SwapRequest::new(inputs, asked)).map_err(|not| match not {
+                Not::Refused(why) => NotLocked::Refused(why),
+                Not::Unknown(why) => NotLocked::Unknown(why),
+            })?
+        }
     };
-    let funding = channel.funded(&signatures[..locked]).map_err(|e| here(format!("what the mint signed: {e}")))?;
+    let funding = channel.funded(&signatures[..locked]).map_err(|e| after(format!("what the mint signed: {e}")))?;
     // What the exit will ask of it, asked here first.
-    channel.check_funding(&funding).map_err(|e| here(format!("what the mint signed: {e}")))?;
-    record.change = change.proofs(mint, &signatures[locked..]).map_err(here)?;
+    channel.check_funding(&funding).map_err(|e| after(format!("what the mint signed: {e}")))?;
+    record.change = change.proofs(mint, &signatures[locked..]).map_err(after)?;
     record.funding = funding;
     record.state = State::Locked;
     Ok(())
 }
 
+/// Why a channel is not locked by this call.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotLocked {
+    /// The swap was not sent: something before it failed. Nothing new is
+    /// at the mint.
+    NotSent(String),
+    /// The mint answered the swap, and refused it.
+    Refused(String),
+    /// The swap was sent, and what became of it is not known.
+    Unknown(String),
+}
+
 /// Is the token `record` was made of still whole at the mint: none of it
-/// spent?
+/// spent, or in a swap that is under way?
 pub fn token_whole(mint: &Mint, record: &Record) -> Result<bool, String> {
     Ok(!mint.spent(&token_proofs(mint, &record.token)?)?.contains(&true))
 }
@@ -390,8 +421,14 @@ pub enum Back {
     Home(Vec<Proof>, How),
     /// Locked still: the exit has not closed it, and it has not expired.
     Locked,
-    /// Nothing was ever locked: the token is as it was brought.
+    /// Nothing is locked, by what the mint says now: it signed nothing of
+    /// the channel, and the token is whole. A swap that was sent and has
+    /// not reached the mint yet could still lock it: the channel's key is
+    /// not to be thrown away for this.
     Untouched,
+    /// A swap of the channel's is under way at the mint: the same again,
+    /// in a moment, says more.
+    UnderWay,
 }
 
 /// What the exit says the mint signed when it closed the channel: the
@@ -419,8 +456,14 @@ pub fn back(mint: &Mint, record: &mut Record, said: Option<&Said>, now: u64) -> 
                 record.change = change.proofs(mint, &signatures[locked..])?;
                 record.state = State::Locked;
             }
-            None if token_whole(mint, record)? => return Ok(Back::Untouched),
             None => {
+                let token = mint.states(&token_proofs(mint, &record.token)?)?;
+                if token.contains(&Spent::Pending) {
+                    return Ok(Back::UnderWay);
+                }
+                if token.iter().all(|state| *state == Spent::Unspent) {
+                    return Ok(Back::Untouched);
+                }
                 return Err("the token is spent at the mint, and the mint says it signed nothing of this channel: \
                             nothing of it is found"
                     .into());
@@ -428,7 +471,11 @@ pub fn back(mint: &Mint, record: &mut Record, said: Option<&Said>, now: u64) -> 
         }
     }
     let funding = record.funding.clone();
-    let spent = mint.spent(&funding)?.contains(&true);
+    let locked = mint.states(&funding)?;
+    if locked.contains(&Spent::Pending) {
+        return Ok(Back::UnderWay);
+    }
+    let spent = locked.iter().any(|state| *state != Spent::Unspent);
     let own = mint.active()?;
     // Everything back, to the payer alone: what is locked, less the fee
     // of spending it.

@@ -31,8 +31,8 @@ use cashu::nuts::{BlindSignature, Proof, PublicKey};
 use fips_exit_channel::DRAFT;
 
 use super::*;
-use crate::mint::{self, Mint, Not};
-use crate::payer::{self, AFTER, Back, How, Record, Said, State, Wanted};
+use crate::mint::{self, Mint};
+use crate::payer::{self, AFTER, Back, How, NotLocked, Record, Said, State, Wanted};
 
 /// How long a channel lasts where nothing else is said, in hours. The exit
 /// closes one at half its life, twelve hours at the most: a day is the
@@ -169,7 +169,7 @@ impl Run {
 
     /// A channel of `token`, as the exit's terms and the token's mint
     /// allow one: written down, and nothing sent yet.
-    fn channel_planned(&self, around: &mut Around, token: &str) -> Result<(Record, Mint), Stop> {
+    fn channel_planned(&self, around: &mut Around, token: &str, add: Option<String>) -> Result<(Record, Mint), Stop> {
         let failed = |why: String| Stop::Failed(why);
         let terms = self.terms_of()?;
         let offer = &terms["channel"];
@@ -232,7 +232,9 @@ impl Run {
         }
         let mint = Mint::at(&of).map_err(failed)?;
         let now = now();
-        let record = payer::plan(&mint, token, &Wanted { receiver, most, now, expiry: now + life }).map_err(failed)?;
+        let mut record =
+            payer::plan(&mint, token, &Wanted { receiver, most, now, expiry: now + life }).map_err(failed)?;
+        record.add = add;
         // Written down before anything is sent: the key is what brings
         // back what is locked.
         self.kept
@@ -277,12 +279,21 @@ impl Run {
                 )));
             }
             (Some(record), _) => {
+                // What it pays into was said when it was made, and the exit
+                // is told the same each time: not something else now.
+                if key.is_some() && key != record.add {
+                    return Err(Stop::Failed(format!(
+                        "the channel under way at this exit was made {}: `channel {} open` goes on with it as it is",
+                        if record.add.is_some() { "to add to another package" } else { "without --add" },
+                        self.exit.npub
+                    )));
+                }
                 let mint = Mint::at(&record.params.mint).map_err(Stop::Failed)?;
                 (record, mint, false)
             }
             (None, None) => return Err(Stop::Usage("channel open: of which token? --token-file <file>".into())),
             (None, Some(token)) => {
-                let (record, mint) = self.channel_planned(around, &token)?;
+                let (record, mint) = self.channel_planned(around, &token, key)?;
                 (record, mint, true)
             }
         };
@@ -291,7 +302,7 @@ impl Run {
         }
         let view = match record.state {
             State::Open => self.channel_asked(&record)?,
-            _ => self.channel_offered(&mut record, key.as_deref())?,
+            _ => self.channel_offered(&mut record)?,
         };
         self.channel_said(around, &record, &view);
         Ok(DONE)
@@ -308,13 +319,33 @@ impl Run {
                 }
                 Ok(())
             }
-            Err(Not::Refused(why)) => {
-                // Refused, and never sent before or the token whole:
-                // nothing is locked, and the channel's key opens nothing.
-                if fresh || payer::token_whole(mint, record).unwrap_or(false) {
-                    self.kept.channel_over(&self.exit.npub, &record.id(), None).map_err(Stop::Failed)?;
+            // Nothing of this channel was ever sent to the mint, by this
+            // run or one before: its key opens nothing, and is not kept.
+            Err(NotLocked::NotSent(why)) if fresh => {
+                self.kept.channel_over(&self.exit.npub, &record.id(), None).map_err(Stop::Failed)?;
+                Err(Stop::Failed(format!("{why}. Nothing was sent to the mint, and nothing is kept of the channel")))
+            }
+            Err(NotLocked::Refused(why)) if fresh => {
+                self.kept.channel_over(&self.exit.npub, &record.id(), None).map_err(Stop::Failed)?;
+                Err(Stop::Failed(format!(
+                    "the mint did not take the token: {why}. Nothing is locked, and nothing is kept of the channel"
+                )))
+            }
+            Err(NotLocked::NotSent(why)) => Err(Stop::Waiting(format!(
+                "{why}. Nothing was sent to the mint this time: run the same again, or `channel {} close`, which asks \
+                 the mint what became of the channel",
+                self.exit.npub
+            ))),
+            // Refused now, after a run before this one sent the same and
+            // heard nothing: with the token whole nothing is locked, by
+            // what the mint says. The key is set aside all the same, and
+            // not thrown away: what was sent then may not have arrived yet.
+            Err(NotLocked::Refused(why)) => {
+                if payer::token_whole(mint, record).unwrap_or(false) {
+                    self.channel_aside(record.written(), "not-locked")?;
                     return Err(Stop::Failed(format!(
-                        "the mint did not take the token: {why}. Nothing is locked, and nothing is kept of the channel"
+                        "the mint did not take the token: {why}. Nothing is locked; what was kept of the channel is set \
+                         aside"
                     )));
                 }
                 Err(Stop::Failed(format!(
@@ -323,7 +354,7 @@ impl Run {
                     self.exit.npub
                 )))
             }
-            Err(Not::Unknown(why)) => Err(Stop::Waiting(format!(
+            Err(NotLocked::Unknown(why)) => Err(Stop::Waiting(format!(
                 "{why}. Whether the token is locked is not known: run the same again, with the same token; or `channel \
                  {} close`, which asks the mint and ends it",
                 self.exit.npub
@@ -353,17 +384,32 @@ impl Run {
         Err(Stop::Waiting(format!("the exit did not say what became of it ({why})")))
     }
 
-    /// Offer the exit the channel that is locked. Its view of it.
-    fn channel_offered(&self, record: &mut Record, key: Option<&str>) -> Result<Value, Stop> {
+    /// What opens `record` at the exit: sent again, it is the same channel.
+    fn channel_opening(&self, record: &Record) -> Result<Value, Stop> {
         let mut opening = json!({
             "params": record.params.to_json(),
             "funding": record.funding,
             "balance": record.balance,
             "signature": record.sign(record.balance).map_err(Stop::Failed)?,
         });
-        if let Some(key) = key {
+        if let Some(key) = &record.add {
             opening["key"] = json!(key);
         }
+        Ok(opening)
+    }
+
+    /// Set aside what is kept of a channel: it is under way no more, and
+    /// its key and its proofs stay, among the channels that are over.
+    fn channel_aside(&self, mut kept: Value, how: &str) -> Result<std::path::PathBuf, Stop> {
+        let id = text(&kept, "channel", 64);
+        kept["how"] = json!(how);
+        kept["ended"] = json!(now());
+        self.kept.channel_over(&self.exit.npub, &id, Some(kept)).map_err(Stop::Failed)
+    }
+
+    /// Offer the exit the channel that is locked. Its view of it.
+    fn channel_offered(&self, record: &mut Record) -> Result<Value, Stop> {
+        let opening = self.channel_opening(record)?;
         let again = format!("`channel {} open` offers it again", self.exit.npub);
         match self.channel_sent(&opening) {
             Ok(Ok(view)) => {
@@ -478,9 +524,31 @@ impl Run {
                 _ => say!(around, "  `channel {} close` brings home what is left of it", self.exit.npub),
             }
         }
-        let package = view["package"].as_str().filter(|id| show::is_package_id(id));
-        if let (Some(package), Some(key)) = (package, view["key"].as_str().filter(|key| show::is_key(key))) {
-            self.key_shown(around, package, key);
+        self.channel_key(around, record, view);
+    }
+
+    /// Keep the key of the package `view` says the channel pays into. The
+    /// exit gives the key of a package the channel made with the first
+    /// payment, once: where that answer was lost, the opening is sent
+    /// again, which the exit answers with a new key for that package.
+    fn channel_key(&self, around: &mut Around, record: &Record, view: &Value) {
+        let Some(package) = view["package"].as_str().filter(|id| show::is_package_id(id)) else { return };
+        if let Some(key) = view["key"].as_str().filter(|key| show::is_key(key)) {
+            return self.key_shown(around, package, key);
+        }
+        if self.kept.key_of(&self.exit.npub, package).is_some() || view["state"] != "open" {
+            return;
+        }
+        let again = self.channel_opening(record).and_then(|opening| self.channel_sent(&opening));
+        let Ok(Ok(again)) = again else { return };
+        match (again["key"].as_str().filter(|key| show::is_key(key)), &record.add) {
+            (Some(key), _) if again["package"] == package => self.key_shown(around, package, key),
+            // No package of the channel's own: the one it was opened to
+            // add to, whose key was given then.
+            (None, Some(key)) => {
+                let _ = self.kept.keep_key(&self.exit.npub, package, key);
+            }
+            _ => {}
         }
     }
 
@@ -537,8 +605,13 @@ impl Run {
     }
 
     /// Pay as the package is used: whenever less is left than is to be
-    /// paid ahead, up to twice that. Until the channel is used up, or the
-    /// exit closes it.
+    /// paid ahead, up to twice that, and once in a while at the most. Until
+    /// the channel is used up, or the exit closes it.
+    ///
+    /// What is left is the exit's count, as it is for any package: an exit
+    /// that counts wrongly is paid for what was not used, a step at a
+    /// time. What a step buys is checked against the exit's own price, and
+    /// paying stops where it buys less.
     fn channel_keep(&self, around: &mut Around) -> Result<u8, Stop> {
         let megabytes = self.asked.value("--ahead").and_then(|ahead| ahead.parse::<u64>().ok()).unwrap_or(AHEAD);
         let ahead = megabytes.saturating_mul(1_000_000);
@@ -556,7 +629,10 @@ impl Run {
                         return Ok(DONE);
                     }
                     let left = view["left"].as_u64().unwrap_or(0);
-                    if left < ahead {
+                    // A package that has bytes and is past its end is no
+                    // use: a payment gives it the channel's time.
+                    let live = view["standing"] == "live";
+                    if left < ahead || !live {
                         let room = record.params.capacity.saturating_sub(record.balance);
                         if room == 0 {
                             self.channel_said(around, &record, &view);
@@ -565,26 +641,40 @@ impl Run {
                         }
                         // What brings it to twice that: bytes at the exit's
                         // price, a sat at the least.
-                        let wanted = u128::from(ahead.saturating_mul(2) - left) * u128::from(price);
+                        let wanted = u128::from(ahead.saturating_mul(2).saturating_sub(left)) * u128::from(price);
                         let sat = u64::try_from(wanted.div_ceil(1_000_000_000_000)).unwrap_or(u64::MAX).clamp(1, room);
-                        let view = self.channel_pay(&mut record, sat)?;
+                        let paid = self.channel_pay(&mut record, sat)?;
                         match self.json() {
-                            true => self.line(around, &view),
+                            true => self.line(around, &paid),
                             false => say!(
                                 around,
                                 "paid {sat} sat more ({} of {}): {} left",
                                 record.balance,
                                 record.params.capacity,
-                                bytes_shown(view["left"].as_u64().unwrap_or(0))
+                                bytes_shown(paid["left"].as_u64().unwrap_or(0))
                             ),
                         }
-                        let package = view["package"].as_str().filter(|id| show::is_package_id(id));
-                        if let (Some(package), Some(key)) =
-                            (package, view["key"].as_str().filter(|key| show::is_key(key)))
-                        {
-                            self.key_shown(around, package, key);
+                        self.channel_key(around, &record, &paid);
+                        // Did it buy what the exit's price says, within a
+                        // hundredth? And is the package live for it?
+                        let bought =
+                            paid["bytes"].as_u64().unwrap_or(0).saturating_sub(view["bytes"].as_u64().unwrap_or(0));
+                        let due =
+                            u64::try_from(u128::from(sat) * 1_000_000_000_000 / u128::from(price)).unwrap_or(u64::MAX);
+                        if bought < due - due / 100 {
+                            return Err(Stop::Failed(format!(
+                                "{sat} sat bought {} where the exit's price says {}: nothing more is paid. `terms` says \
+                                 what it asks now",
+                                bytes_shown(bought),
+                                bytes_shown(due)
+                            )));
                         }
-                        continue;
+                        if paid["standing"] != "live" {
+                            return Err(Stop::Failed(format!(
+                                "the package is not live after a payment ({}): nothing more is paid",
+                                text(&paid, "standing", 12)
+                            )));
+                        }
                     }
                 }
                 // The exit said nothing: asked again, and not for ever.
@@ -606,12 +696,15 @@ impl Run {
         };
         let mint = Mint::at(&record.params.mint).map_err(Stop::Failed)?;
         // The exit is asked to take it to the mint, and waited for: it
-        // does so within seconds, when it is there.
+        // does so within seconds, when it is there. One that is locked and
+        // not known to be open there is asked about too: the exit may have
+        // taken it, and its answer been lost.
         let mut said: Option<Said> = None;
-        if record.state == State::Open {
+        if record.state != State::Locking {
             let id = record.id();
             let mut view = match self.channel_sent(&json!({ "channel": id, "close": true })) {
                 Ok(Ok(view)) => Some(view),
+                Ok(Err(answer)) if record.state == State::Locked && answer.body["code"] == "no-such-channel" => None,
                 Ok(Err(answer)) => {
                     note!(around, "fips-exit-pay: the exit does not close the channel: {}", refusal(&answer));
                     None
@@ -622,6 +715,10 @@ impl Run {
                 }
                 Err(other) => return Err(other),
             };
+            if view.is_some() && record.state == State::Locked {
+                record.state = State::Open;
+                self.channel_keep_record(&record)?;
+            }
             for _ in 0..CLOSING {
                 let waits = view.as_ref().is_some_and(|view| {
                     ["open", "closing"].contains(&view["state"].as_str().unwrap_or_default())
@@ -650,16 +747,23 @@ impl Run {
         }
         match came.map_err(Stop::Failed)? {
             Back::Home(proofs, how) => self.channel_home(around, &record, proofs, how),
+            // Nothing is locked, the mint says. The key is set aside and
+            // not thrown away: a swap that was sent and never answered may
+            // not have reached the mint yet.
             Back::Untouched => {
-                self.kept.channel_over(&self.exit.npub, &record.id(), None).map_err(Stop::Failed)?;
+                self.channel_aside(record.written(), "not-locked")?;
                 if !self.json() {
                     say!(
                         around,
-                        "nothing was locked: the token is as it was brought, and nothing is kept of the channel"
+                        "nothing is locked: the mint has the token as it was brought. What was kept of the channel is \
+                         set aside"
                     );
                 }
                 Ok(DONE)
             }
+            Back::UnderWay => Err(Stop::Waiting(
+                "a swap of the channel's is under way at the mint: run the same again in a moment".into(),
+            )),
             Back::Locked => Err(Stop::Waiting(match record.state {
                 State::Open => format!(
                     "the exit has not closed the channel. Run the same again: when it has, what is left comes home; \
@@ -746,10 +850,7 @@ impl Run {
             return Err(Stop::Failed("no channel is under way at this exit".into()));
         };
         let id = text(&kept, "channel", 64);
-        let mut aside = kept.clone();
-        aside["how"] = json!("forgotten");
-        aside["ended"] = json!(now());
-        let file = self.kept.channel_over(&self.exit.npub, &id, Some(aside)).map_err(Stop::Failed)?;
+        let file = self.channel_aside(kept, "forgotten")?;
         note!(
             around,
             "fips-exit-pay: channel {}… is set aside: nothing asks about it any more. Its key and what it locked \

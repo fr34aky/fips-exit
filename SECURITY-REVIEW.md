@@ -537,9 +537,11 @@ IPv4 address derived from the client's fips address.
 - **A payer's ecash lost by the payer's own program.** Anything sent to a
   mint or an exit before what brings it back was written down (the key
   before the swap that locks; a balance before its signature leaves); a
-  channel's record dropped while something of it may be locked (a refusal
-  taken for "nothing was done" where the mint did not say so; a record
-  written over by another channel's); a token that came home dropped
+  channel's key thrown away while something of it may be locked, or may
+  yet be (a refusal taken for "nothing was done" where the mint did not
+  say so; a swap that was sent and not answered; a record written over by
+  another channel's; a channel set aside and later dropped from the
+  file); a token that came home dropped
   with the channel before it was written; a signature for a higher
   balance than the user asked for, or for a channel to another key than
   the exit's own terms name; a channel locked that the terms already say
@@ -582,6 +584,12 @@ IPv4 address derived from the client's fips address.
   it is locked: one it then refuses, though its terms did not say so (it
   takes two for an address, and none while its daemon is down), stays
   locked until it expires. The command says so and takes it back then.
+- **`channel keep` pays by the exit's count.** It pays when the exit says
+  the package has little left. That each payment buys what the exit's
+  price says is checked, and paying stops where it does not; that the
+  bytes were used is the exit's word, as for any package. An exit that
+  lies about it is paid twice what was to be paid ahead every few
+  seconds, until the channel is used up: `--sat` at `open` is the limit.
 - **A payer's mint sees the payer.** The mint is asked from the node's own
   address, at locking and at the end. Nothing goes through the exit or
   the mesh.

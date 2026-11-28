@@ -35,7 +35,9 @@ use crate::show::{is_key, is_order_id, is_package_id};
 const ORDERS: usize = 20;
 const KEYS: usize = 32;
 /// How many channels that are over are remembered, with what came home of
-/// each; and how many balances of one that is under way.
+/// each: those whose token is in a file of its own as well. One that was
+/// set aside with its key, or whose token is nowhere else, is not counted
+/// and is never dropped. And how many balances of one that is under way.
 #[cfg(feature = "channels")]
 const CHANNELS: usize = 8;
 #[cfg(feature = "channels")]
@@ -261,8 +263,16 @@ impl Kept {
             if let Some(end) = end {
                 let mut over: Vec<Value> = kept["channels"].as_array().cloned().unwrap_or_default();
                 over.push(end);
-                let from = over.len().saturating_sub(CHANNELS);
-                kept["channels"] = Value::Array(over.split_off(from));
+                // Dropped, the oldest first: only what is nobody's money.
+                let spare =
+                    |end: &Value| end["key"].is_null() && (end["token"].is_null() || end["token_file"].is_string());
+                let mut beyond = over.iter().filter(|end| spare(end)).count().saturating_sub(CHANNELS);
+                over.retain(|end| {
+                    let drop = beyond > 0 && spare(end);
+                    beyond -= usize::from(drop);
+                    !drop
+                });
+                kept["channels"] = Value::Array(over);
             }
         })
     }
@@ -347,6 +357,48 @@ mod tests {
         there.sort();
         assert_eq!(there, [".lock", "npub1x.json"]);
         let _ = scratch("kept");
+    }
+
+    #[cfg(feature = "channels")]
+    #[test]
+    fn a_channel_is_kept_until_it_is_over_and_what_is_money_is_never_dropped() {
+        let dir = scratch("channels");
+        let kept = Kept::at(Some(dir.to_str().unwrap()), &|_| None);
+        assert_eq!(kept.channel("npub1x"), None);
+        let record = |id: &str, balance: u64, signed: &[u64]| json!({ "channel": id, "state": "open", "key": "k", "balance": balance, "signed": signed });
+        kept.keep_channel("npub1x", &record("aa", 0, &[0])).unwrap();
+        // A balance is written down before it is signed over; and what a
+        // run that read the record earlier writes loses none.
+        kept.channel_signed("npub1x", "aa", 5).unwrap();
+        kept.channel_signed("npub1x", "aa", 9).unwrap();
+        assert!(kept.channel_signed("npub1x", "bb", 9).is_err(), "not the one kept");
+        kept.keep_channel("npub1x", &record("aa", 5, &[0, 5, 7])).unwrap();
+        let now = kept.channel("npub1x").unwrap();
+        assert_eq!((&now["balance"], &now["signed"]), (&json!(9), &json!([0, 5, 9, 7])));
+        // Another channel is not written over it.
+        assert!(kept.keep_channel("npub1x", &record("bb", 0, &[0])).unwrap_err().contains("another channel"));
+        assert_eq!(kept.channel("npub1x").unwrap()["channel"], "aa");
+        // Over: under way no more, and what came home is kept.
+        kept.channel_over("npub1x", "aa", Some(json!({ "channel": "aa", "token": "cashuBaa", "token_file": "/f" })))
+            .unwrap();
+        assert_eq!((kept.channel("npub1x"), kept.channels_over("npub1x").len()), (None, 1));
+        // One set aside with its key, and one whose token is in no file,
+        // stay however many end after them; of the rest, the newest.
+        kept.channel_over("npub1x", "k1", Some(json!({ "channel": "k1", "key": "k", "how": "forgotten" }))).unwrap();
+        kept.channel_over("npub1x", "t1", Some(json!({ "channel": "t1", "token": "cashuBt1" }))).unwrap();
+        for n in 0..12 {
+            let end = json!({ "channel": format!("c{n}"), "token": "cashuB", "token_file": "/f" });
+            kept.channel_over("npub1x", "none", Some(end)).unwrap();
+        }
+        let over: Vec<String> =
+            kept.channels_over("npub1x").iter().map(|end| end["channel"].as_str().unwrap().to_string()).collect();
+        assert_eq!(over, ["k1", "t1", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11"]);
+        // A token that came home, in a file of its owner's alone.
+        let file = kept.keep_token("npub1x", &"ab".repeat(32), "cashuBhome").unwrap();
+        assert_eq!(file, dir.join("npub1x.abababababababab.cashu"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "cashuBhome\n");
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

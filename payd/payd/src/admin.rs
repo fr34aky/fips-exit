@@ -218,7 +218,7 @@ fn left_line(id: &str, left: &Left) -> String {
 
 /// What is asked of the service as it runs, and not of its store alone:
 /// the wallet, and the terms. None for any other line.
-async fn of_the_site(site: &Site, line: &str) -> Option<String> {
+pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
     match line.split_whitespace().collect::<Vec<_>>()[..] {
         ["wallet"] => {
             let mut out = String::new();
@@ -345,6 +345,16 @@ async fn of_the_site(site: &Site, line: &str) -> Option<String> {
                 if mints.iter().any(|mint| mint.takes_onchain(None).is_some()) {
                     methods.push("onchain");
                 }
+                // A channel, where a mint named for them was found to do
+                // what a channel rests on: not before.
+                #[cfg(feature = "channels")]
+                if let Some(desk) = &site.desk
+                    && mints
+                        .iter()
+                        .any(|mint| site.config.channel_mints.contains(&mint.name) && desk.channels.is_tested(mint))
+                {
+                    methods.push("channel");
+                }
             }
             let packages: Vec<serde_json::Value> = site
                 .config
@@ -360,6 +370,41 @@ async fn of_the_site(site: &Site, line: &str) -> Option<String> {
                 "packages": packages,
             });
             Some(format!("terms {terms}\nok\n"))
+        }
+        // The payment channels: what is found of each mint named for
+        // them, what is locked for this exit there and not yet in the
+        // wallet, and the channels themselves.
+        #[cfg(feature = "channels")]
+        ["channels"] => {
+            let mut out = String::new();
+            let Some(desk) = &site.desk else { return Some("ok 0\n".into()) };
+            for mint in desk.wallets.mints.iter().filter(|mint| site.config.channel_mints.contains(&mint.name)) {
+                let owed = site.store.channels_owed(&mint.name).unwrap_or(0);
+                let found = one_line(&crate::channels::test::line(site, desk, mint));
+                out.push_str(&format!("channel-mint {} {owed} {found}\n", mint.name));
+            }
+            let channels = match site.store.channels(MAX_ORDERS) {
+                Ok(channels) => channels,
+                Err(e) => return Some(format!("err {e}\n")),
+            };
+            for c in &channels {
+                out.push_str(&format!(
+                    "channel {} {} {} {} {} {} {} {} {} {} {} {}\n",
+                    c.id,
+                    c.state,
+                    c.created,
+                    site.store.name_of(c.buyer),
+                    c.balance,
+                    c.capacity,
+                    c.bytes,
+                    c.expiry,
+                    c.closes,
+                    c.arrived,
+                    c.package.as_deref().unwrap_or("-"),
+                    c.mint
+                ));
+            }
+            Some(format!("{out}ok {}\n", channels.len()))
         }
         _ => None,
     }

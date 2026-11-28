@@ -24,6 +24,7 @@ arrives in a wallet of the service's own:
 
   fips-exit wallet                                       what the wallet holds at each mint, and what was sold
   fips-exit orders                                       what was paid, by whom, for what
+  fips-exit channels                                     the payment channels, where the service takes them
 
 What the wallet holds is taken out of it by these, and by nothing a buyer
 does. SWEEP_TO in the config (a Lightning address) sends it on by itself,
@@ -1405,6 +1406,12 @@ def cmd_status():
                               f"holds {shown(mint[3], 20)} sat{invoices}{full}")
                 if not mints:
                     print("  nothing is sold: no mint is named (MINTS), or the service says nothing of its wallet")
+                # Payment channels, where the service is built to take them and
+                # a mint is named for them (CHANNEL_MINTS).
+                for line in (payd("channels", fatal=False) or [])[:-1]:
+                    words = line.split(" ", 3)
+                    if words[0] == "channel-mint" and len(words) == 4:
+                        print(f"  channels at {shown(words[1], 256)}: {shown(words[3], 300)}")
 
 
 def payd(line, fatal=True, wait=10, pays=False):
@@ -1671,6 +1678,42 @@ def cmd_orders():
         print("(none)")
 
 
+def cmd_channels():
+    """The payment channels: what was found of each mint named for them, and
+    the newest channels."""
+    lines = payd("channels", fatal=False)
+    if lines is None:
+        die("the payment service takes no payment channels: it is built without them (./install.sh channels), "
+            "or it is not running")
+    mints = [line.split(" ", 3) for line in lines[:-1] if line.startswith("channel-mint ")]
+    for mint in mints:
+        if len(mint) != 4 or not mint[2].isdigit():
+            die(f"the payment service said something that is not a mint: {shown(' '.join(mint), 200)}")
+        print(f"{shown(mint[1], 256)}: {shown(mint[3], 300)}")
+        if int(mint[2]):
+            print(f"  {int(mint[2])} sat are this exit's in channels there, and not in the wallet yet")
+    if not mints:
+        print(f"(no mint is named for channels: CHANNEL_MINTS in {CONFIG}, of the mints in MINTS that are not "
+              "your own)")
+    print(f"{'channel':<14} {'state':<9} {'opened':<16} {'paid':>10} {'of':>10} {'arrived':>10} "
+          f"{'closes':<16} {'package':<18} payer")
+    rows = [line for line in lines[:-1] if line.startswith("channel ")]
+    for line in rows:
+        try:
+            (_, channel, state, created, payer, balance, capacity, _bytes, _expiry, closes, arrived, package,
+             _mint) = line.split()
+            opened = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(created)))
+            closes = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(closes)))
+            balance, capacity, arrived = int(balance), int(capacity), int(arrived)
+        except (ValueError, OverflowError, OSError):
+            die(f"the payment service said something that is not a channel: {shown(line, 200)}")
+        print(f"{shown(channel, 12):<14} {shown(state, 9):<9} {opened:<16} {f'{balance} sat':>10} "
+              f"{f'{capacity} sat':>10} {f'{arrived} sat':>10} {closes:<16} {shown(package, 18):<18} "
+              f"{shown(payer, 80)}")
+    if not rows:
+        print("(none)")
+
+
 def who_list(text):
     """Clients as the operator names them, npubs or fd addresses, checked
     here and passed on as named: the service keeps the npub a member was
@@ -1757,7 +1800,7 @@ def main(argv):
     commands = {"up": cmd_up, "down": cmd_down, "add": cmd_add, "remove": cmd_remove,
                 "list": cmd_list, "status": cmd_status, "accounts": cmd_accounts, "advert": cmd_advert,
                 "grant": cmd_grant, "packages": cmd_packages, "top-up": cmd_top_up, "members": cmd_members,
-                "revoke": cmd_revoke, "wallet": cmd_wallet, "orders": cmd_orders}
+                "revoke": cmd_revoke, "wallet": cmd_wallet, "orders": cmd_orders, "channels": cmd_channels}
     if len(argv) < 2 or argv[1] not in commands:
         sys.exit(__doc__)
     try:

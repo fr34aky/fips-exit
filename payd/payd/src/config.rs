@@ -55,6 +55,10 @@ pub struct Config {
     /// address of the operator's. And above how much at a mint, in sat.
     pub sweep_to: Option<String>,
     pub sweep_above: u64,
+    /// The mints, of those in `mints`, at which a payment channel is
+    /// taken: mints the operator does not run. Read in every build; only
+    /// one built to take channels does anything with it.
+    pub channel_mints: Vec<String>,
 }
 
 /// The most a number of sat in the config may be: all there will ever be.
@@ -227,6 +231,17 @@ impl Config {
                  sell nothing, before it is sent on"
             )));
         }
+        // A channel protects its payer only at a mint that is not the
+        // exit's own: which those are is the operator's to say.
+        let channel_mints: Vec<String> = get("CHANNEL_MINTS").split_whitespace().map(str::to_string).collect();
+        for (at, mint) in channel_mints.iter().enumerate() {
+            if !mints.contains(mint) {
+                return Err(Wrong(format!("CHANNEL_MINTS: {mint:.200} is not one of MINTS, as it is written there")));
+            }
+            if channel_mints[..at].contains(mint) {
+                return Err(Wrong(format!("CHANNEL_MINTS: {mint} twice")));
+            }
+        }
         Ok(Some(Config {
             port,
             mesh_if: match get("MESH_IF") {
@@ -242,6 +257,7 @@ impl Config {
             wallet_cap,
             sweep_to,
             sweep_above,
+            channel_mints,
         }))
     }
 }

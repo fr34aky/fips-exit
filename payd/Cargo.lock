@@ -1033,6 +1033,7 @@ dependencies = [
  "bytes",
  "cdk",
  "cdk-sqlite",
+ "fips-exit-channel",
  "fips-exit-pay",
  "fips-exit-proto",
  "fips-exit-test-mint",

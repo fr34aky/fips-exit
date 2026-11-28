@@ -328,7 +328,8 @@ unit and listens on the exit's mesh address only.
   key, which the buyer receives with the order: in the answer to a token,
   and for an invoice by asking for it once that is paid
   (`POST /v1/orders/{id}/key`).
-- Later, `POST /v1/channel`: open a channel, send an update, close it.
+- `POST /v1/channel`, in a build that takes channels: open a channel, send
+  an update, ask for it to be closed; `GET /v1/channel/<id>`: what it is.
 
 The same service renders the shop page: plain HTML made on the server, no
 JavaScript, no fonts or scripts from elsewhere, the invoice as a QR code
@@ -571,7 +572,7 @@ wallet in the phone.
 
 - **The buyer of a package** trusts the exit with what is not yet used.
   There is no refund. Small packages keep that small.
-- **The payer in a channel** risks the grace allowance, and has ecash locked
+- **The payer in a channel** risks what it has paid ahead, and has ecash locked
   until the expiry if the exit disappears. This holds with a mint that is not
   the operator's.
 - **The operator** trusts the mint with what is in the wallet, until it is
@@ -612,7 +613,7 @@ and `SECURITY-REVIEW.md`.
 | 7 | **Done.** Paying out and sweeping: a token or a paid invoice on the operator's word, the wallet sent on to the operator's Lightning address above a threshold, a cap from which nothing is sold, and everything that leaves written down first. |
 | 8 | **Done.** On-chain: an address of the mint's in an order that is its buyer's alone; what is confirmed there buys at the package's rate as it arrives, until the order's end, which the page shows beside the address. |
 | 9 | **Done.** `fips-exit-pay`, a command line for a Linux node that buys: the terms, a package by token, invoice or on the chain, its order and its key, and who is in it. It holds no money, keeps the orders it made and the key in a file of its user's, and shows nothing to be paid that the exit's own terms do not name. Not in it: finding exits, and the tunnel. |
-| 10 | Channels, in three steps. **Done:** what both ends of a channel compute (`payd/channel`), by the draft's vectors and against a real mint; it is built into no program yet. To come: the exit takes payment by channel, behind its build feature; then a Linux node pays by one. |
+| 10 | Channels, in three steps. **Done:** what both ends of a channel compute (`payd/channel`), by the draft's vectors and against a real mint. **Done:** the exit takes payment by channel, in a build that asks for it (`--features channels`): at the mints named in `CHANNEL_MINTS`, each after the exit's own test of it; an update is checked without the mint and buys bytes for a package; the channel is closed at half its life, and its request written down before it is sent. To come: a Linux node pays by one. |
 
 The tests for the payment phases run against a real Cashu mint started
 inside the test, with a Lightning backend that pays itself
@@ -623,8 +624,10 @@ lost. fips-exit-gate's fake mint is a stub a real wallet cannot talk to.
 
 Each has the answer this design assumes until someone says otherwise.
 
-- **A free allowance** before a client must pay, to try an exit: none. A
-  grace allowance in a channel: 256 KiB.
+- **A free allowance** before a client must pay, to try an exit: none. And
+  none in a channel either, where 256 KiB of grace were assumed at first:
+  the exit carries nothing that is not paid for, and a channel's payer
+  pays ahead, as little at a time as it likes. What it risks is that step.
 - **The mint for a phone.** A phone's wallet reaches the mint over the
   phone's own connection, so the mint sees the phone's address, and a phone
   with no other connection cannot pay. Assumed: the exit passes requests on

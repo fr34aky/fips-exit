@@ -1,0 +1,399 @@
+//! What the store keeps of payment channels: one row for a channel, from
+//! when it was checked and opened to when its money is in the wallet, and
+//! what was found of each mint's way with a channel.
+//!
+//! An update becomes bytes in one place, [`Store::channel_pay`], in one
+//! transaction with the channel's row; and a channel becomes money that
+//! was sold in one place, [`Store::channel_collected`], with a credit that
+//! can be there once.
+
+use std::net::Ipv6Addr;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::{MAX_BYTES, Package, Refused, Store, as_i64, as_u64, hex, key_hash, random};
+
+/// A payment channel as it is kept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Channel {
+    pub id: String,
+    pub created: u64,
+    pub buyer: Ipv6Addr,
+    pub mint: String,
+    /// Its parameters and the proofs of what is locked, as JSON.
+    pub params: String,
+    pub funding: String,
+    pub capacity: u64,
+    pub expiry: u64,
+    /// When the exit takes it to the mint, at the latest.
+    pub closes: u64,
+    /// The exit's share by the last update, and the signature for it.
+    pub balance: u64,
+    pub signature: Option<String>,
+    /// The bytes granted for it in all.
+    pub bytes: u64,
+    pub target: Option<String>,
+    pub package: Option<String>,
+    /// [`OPEN`], [`CLOSING`], [`CLOSED`], [`COLLECTED`], [`EMPTY`] or
+    /// [`LOST`].
+    pub state: String,
+    /// Its payer asked for it to be closed.
+    pub asked: bool,
+    pub request: Option<String>,
+    pub signed_by: Option<String>,
+    pub signatures: Option<String>,
+    pub arrived: u64,
+    pub ended: u64,
+}
+
+/// What a channel is, as it is kept.
+pub const OPEN: &str = "open";
+pub const CLOSING: &str = "closing";
+pub const CLOSED: &str = "closed";
+pub const COLLECTED: &str = "collected";
+pub const EMPTY: &str = "empty";
+pub const LOST: &str = "lost";
+
+/// A channel that was checked and is to be kept: opened by `buyer` at
+/// `mint`, to pay into package `target` or one of its own.
+#[derive(Debug, Clone)]
+pub struct NewChannel<'a> {
+    pub id: &'a str,
+    pub buyer: Ipv6Addr,
+    pub mint: &'a str,
+    pub params: &'a str,
+    pub funding: &'a str,
+    pub capacity: u64,
+    pub expiry: u64,
+    pub closes: u64,
+    pub target: Option<&'a str>,
+    /// The payer's signature for a balance of nothing, where the channel
+    /// is opened with that: what it can be closed with before it has paid.
+    pub signature: Option<&'a str>,
+}
+
+/// An update of a channel was taken: the channel after it, the package it
+/// paid into, that package's key if the update made it, and what the
+/// update added, in sat and in bytes.
+#[derive(Debug, PartialEq)]
+pub struct ChannelPaid {
+    pub channel: Channel,
+    pub package: Package,
+    pub key: Option<String>,
+    pub sat: u64,
+    pub bytes: u64,
+}
+
+/// What this exit found a mint to do with a channel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelTest {
+    pub mint: String,
+    /// The mint's version when it was tested, as the mint says it.
+    pub version: String,
+    /// `running`, `passed` or `failed`.
+    pub state: String,
+    pub at: u64,
+    pub said: String,
+    /// While it runs: what is needed to take back what it locked.
+    pub material: Option<String>,
+}
+
+impl Store {
+    const CHANNEL: &'static str = "SELECT id, created, buyer, mint, params, funding, capacity, expiry, closes, balance, \
+        signature, bytes, target, package, state, asked, request, signed_by, signatures, arrived, ended FROM channels";
+
+    fn channels_where(
+        db: &Connection,
+        condition: &str,
+        values: &[&dyn rusqlite::ToSql],
+    ) -> rusqlite::Result<Vec<Channel>> {
+        let mut query = db.prepare_cached(&format!("{} {condition}", Store::CHANNEL))?;
+        query
+            .query_map(values, |row| {
+                Ok(Channel {
+                    id: row.get(0)?,
+                    created: as_u64(row.get(1)?),
+                    buyer: row.get::<_, String>(2)?.parse().unwrap_or(Ipv6Addr::UNSPECIFIED),
+                    mint: row.get(3)?,
+                    params: row.get(4)?,
+                    funding: row.get(5)?,
+                    capacity: as_u64(row.get(6)?),
+                    expiry: as_u64(row.get(7)?),
+                    closes: as_u64(row.get(8)?),
+                    balance: as_u64(row.get(9)?),
+                    signature: row.get(10)?,
+                    bytes: as_u64(row.get(11)?),
+                    target: row.get(12)?,
+                    package: row.get(13)?,
+                    state: row.get(14)?,
+                    asked: row.get::<_, i64>(15)? != 0,
+                    request: row.get(16)?,
+                    signed_by: row.get(17)?,
+                    signatures: row.get(18)?,
+                    arrived: as_u64(row.get(19)?),
+                    ended: as_u64(row.get(20)?),
+                })
+            })?
+            .collect()
+    }
+
+    pub fn channel(&self, id: &str) -> Result<Option<Channel>, Refused> {
+        Ok(Store::channels_where(&self.db(), "WHERE id = ?1", &[&id])?.pop())
+    }
+
+    /// The channels that are not ended: open, or on their way through the
+    /// mint. The oldest first.
+    pub fn channels_live(&self) -> Result<Vec<Channel>, Refused> {
+        Ok(Store::channels_where(&self.db(), "WHERE ended = 0 ORDER BY created, id", &[])?)
+    }
+
+    /// The last `most` channels, the newest first.
+    pub fn channels(&self, most: usize) -> Result<Vec<Channel>, Refused> {
+        let most = i64::try_from(most).unwrap_or(i64::MAX);
+        Ok(Store::channels_where(&self.db(), "ORDER BY created DESC, id LIMIT ?1", &[&most])?)
+    }
+
+    /// How many channels are not ended: of `buyer`, and in all.
+    pub fn channels_counted(&self, buyer: Ipv6Addr) -> Result<(usize, usize), Refused> {
+        let db = self.db();
+        let count = |condition: &str, values: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<usize> {
+            let n: i64 =
+                db.query_row(&format!("SELECT COUNT(*) FROM channels WHERE ended = 0 {condition}"), values, |row| {
+                    row.get(0)
+                })?;
+            Ok(usize::try_from(n).unwrap_or(usize::MAX))
+        };
+        Ok((count("AND buyer = ?1", &[&buyer.to_string()])?, count("", &[])?))
+    }
+
+    /// What is locked in the channels that are not ended and not yet in
+    /// the wallet, at `mint`: the shares that are the exit's by their last
+    /// updates, in sat.
+    pub fn channels_owed(&self, mint: &str) -> Result<u64, Refused> {
+        let sat: i64 = self.db().query_row(
+            "SELECT COALESCE(SUM(balance), 0) FROM channels WHERE ended = 0 AND mint = ?1",
+            [mint],
+            |row| row.get(0),
+        )?;
+        Ok(as_u64(sat))
+    }
+
+    /// Keep a channel that was checked. Whether it is new: one of that name
+    /// that is there stays as it is, whatever is asked now.
+    pub fn channel_open(&self, new: &NewChannel<'_>, now: u64) -> Result<bool, Refused> {
+        let made = self.db().execute(
+            "INSERT OR IGNORE INTO channels
+                 (id, created, buyer, mint, params, funding, capacity, expiry, closes, target, signature)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                new.id,
+                as_i64(now),
+                new.buyer.to_string(),
+                new.mint,
+                new.params,
+                new.funding,
+                as_i64(new.capacity),
+                as_i64(new.expiry),
+                as_i64(new.closes),
+                new.target,
+                new.signature
+            ],
+        )?;
+        Ok(made == 1)
+    }
+
+    /// An update of channel `id` was checked: `balance` sat are the exit's
+    /// now, by `signature`. What it adds to the balance before buys bytes
+    /// at `price_msat_per_gb`, in one transaction with the channel's row:
+    /// for the package the channel pays into; or the one it was to be
+    /// added to; or, where that is gone or taken back, one of its own with
+    /// its payer in it, whose key is given here once. The package lasts
+    /// until the channel's expiry at the least. None for a balance that is
+    /// no more than the channel has: nothing is granted twice, and nothing
+    /// is taken back.
+    pub fn channel_pay(
+        &self,
+        id: &str,
+        balance: u64,
+        signature: &str,
+        price_msat_per_gb: u64,
+        now: u64,
+    ) -> Result<Option<ChannelPaid>, Refused> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let channel = Store::channels_where(&tx, "WHERE id = ?1", &[&id])?.pop().ok_or(Refused::NoChannel)?;
+        if channel.state != OPEN {
+            return Err(Refused::ChannelClosed);
+        }
+        if balance <= channel.balance {
+            return Ok(None);
+        }
+        // Of the whole balance, less what the balance before bought at this
+        // price: so that steps add up to what the whole buys, to the byte.
+        let bought = |sat: u64| -> u64 {
+            let bytes = u128::from(sat) * 1_000_000_000_000 / u128::from(price_msat_per_gb.max(1));
+            u64::try_from(bytes).unwrap_or(u64::MAX).min(MAX_BYTES)
+        };
+        let bytes = bought(balance) - bought(channel.balance);
+        let before = match channel.package.as_ref().or(channel.target.as_ref()) {
+            Some(package) => Store::package_in(&tx, package)?.filter(|package| !package.revoked),
+            None => None,
+        };
+        let (package, key) = match before {
+            Some(package) => {
+                let granted = package.granted.saturating_add(bytes).min(MAX_BYTES);
+                // One without an end keeps none.
+                let until = if package.until == 0 { 0 } else { package.until.max(channel.expiry) };
+                tx.execute(
+                    "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
+                    params![package.id, as_i64(granted), as_i64(until)],
+                )?;
+                (package.id, None)
+            }
+            None => {
+                let (package, key) = Store::grant_in(
+                    &tx,
+                    bytes.max(1),
+                    channel.expiry,
+                    &[channel.buyer],
+                    "paid as it goes: a channel",
+                    now,
+                    Some(channel.buyer),
+                )?;
+                (package, Some(key))
+            }
+        };
+        tx.execute(
+            "UPDATE channels SET balance = ?2, signature = ?3, bytes = bytes + ?4, package = ?5 WHERE id = ?1",
+            params![id, as_i64(balance), signature, as_i64(bytes), package],
+        )?;
+        let after = Store::channels_where(&tx, "WHERE id = ?1", &[&id])?.pop().ok_or(Refused::NoChannel)?;
+        let package = Store::package_in(&tx, &package)?.ok_or(Refused::NoPackage)?;
+        tx.commit()?;
+        Ok(Some(ChannelPaid { sat: balance - channel.balance, channel: after, package, key, bytes }))
+    }
+
+    /// The payer of channel `id` asks for it to be closed.
+    pub fn channel_ask(&self, id: &str) -> Result<(), Refused> {
+        self.db().execute("UPDATE channels SET asked = 1 WHERE id = ?1 AND state = 'open'", [id])?;
+        Ok(())
+    }
+
+    /// Channel `id` is about to be taken to the mint with `request`, whose
+    /// outputs are asked of keyset `signed_by`: written down before the
+    /// mint is asked, so that whatever happens then, it is known what was
+    /// sent. From here on no update is taken.
+    pub fn channel_closing(&self, id: &str, request: &str, signed_by: &str) -> Result<(), Refused> {
+        let changed = self.db().execute(
+            "UPDATE channels SET state = 'closing', request = ?2, signed_by = ?3
+             WHERE id = ?1 AND state IN ('open', 'closing')",
+            params![id, request, signed_by],
+        )?;
+        if changed == 1 { Ok(()) } else { Err(Refused::ChannelClosed) }
+    }
+
+    /// The mint signed the closing swap of channel `id`: what it signed,
+    /// kept, so that both ends' shares can be made of it.
+    pub fn channel_closed(&self, id: &str, signatures: &str) -> Result<(), Refused> {
+        let changed = self.db().execute(
+            "UPDATE channels SET state = 'closed', signatures = ?2 WHERE id = ?1 AND state = 'closing'",
+            params![id, signatures],
+        )?;
+        if changed == 1 { Ok(()) } else { Err(Refused::ChannelClosed) }
+    }
+
+    /// The exit's share of channel `id` is in the wallet: `arrived` sat.
+    /// The one place where a channel becomes money that was sold, with a
+    /// credit that can be there once.
+    pub fn channel_collected(&self, id: &str, arrived: u64, now: u64) -> Result<(), Refused> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let channel = Store::channels_where(&tx, "WHERE id = ?1", &[&id])?.pop().ok_or(Refused::NoChannel)?;
+        if channel.state == COLLECTED {
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO credits (key, at, sat, mint, of_order, package, bytes, days) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            params![
+                format!("channel:{id}"),
+                as_i64(now),
+                as_i64(arrived),
+                channel.mint,
+                id,
+                channel.package.unwrap_or_default(),
+                as_i64(channel.bytes)
+            ],
+        )?;
+        tx.execute(
+            "UPDATE channels SET state = 'collected', arrived = ?2, ended = ?3 WHERE id = ?1",
+            params![id, as_i64(arrived), as_i64(now)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Channel `id` ended with nothing for the wallet: `state` says how
+    /// ([`EMPTY`] or [`LOST`]).
+    pub fn channel_end(&self, id: &str, state: &str, now: u64) -> Result<(), Refused> {
+        self.db().execute(
+            "UPDATE channels SET state = ?2, ended = ?3 WHERE id = ?1 AND ended = 0",
+            params![id, state, as_i64(now)],
+        )?;
+        Ok(())
+    }
+
+    /// Forget the channels that ended before `before` and whose expiry has
+    /// passed by then too: until its expiry a channel that was closed is
+    /// kept, so that it is not opened a second time. How many.
+    pub fn channels_forget(&self, before: u64) -> Result<usize, Refused> {
+        Ok(self
+            .db()
+            .execute("DELETE FROM channels WHERE ended <> 0 AND ended < ?1 AND expiry < ?1", [as_i64(before)])?)
+    }
+
+    /// A new key for the package channel `id` made, for its payer who asks
+    /// again (the answer that carried the first may never have arrived).
+    /// None if the channel made no package of its own, or the package was
+    /// taken back.
+    pub fn channel_new_key(&self, id: &str) -> Result<Option<String>, Refused> {
+        let key = hex(&random(32).map_err(|e| Refused::Store(e.to_string()))?);
+        let changed = self.db().execute(
+            "UPDATE packages SET key_hash = ?2 WHERE revoked = 0 AND id =
+                 (SELECT package FROM channels WHERE id = ?1 AND package IS NOT NULL
+                                                 AND (target IS NULL OR target <> package))",
+            params![id, key_hash(&key)],
+        )?;
+        Ok((changed == 1).then_some(key))
+    }
+
+    /// What was found of `mint`'s way with a channel, if it was tested.
+    pub fn channel_test(&self, mint: &str) -> Result<Option<ChannelTest>, Refused> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT mint, version, state, at, said, material FROM channel_tests WHERE mint = ?1",
+                [mint],
+                |row| {
+                    Ok(ChannelTest {
+                        mint: row.get(0)?,
+                        version: row.get(1)?,
+                        state: row.get(2)?,
+                        at: as_u64(row.get(3)?),
+                        said: row.get(4)?,
+                        material: row.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Write down what is found of `mint`'s way with a channel, in place
+    /// of what was written before.
+    pub fn channel_test_put(&self, test: &ChannelTest) -> Result<(), Refused> {
+        self.db().execute(
+            "INSERT OR REPLACE INTO channel_tests (mint, version, state, at, said, material) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![test.mint, test.version, test.state, as_i64(test.at), test.said, test.material],
+        )?;
+        Ok(())
+    }
+}

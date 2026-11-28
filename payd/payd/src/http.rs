@@ -102,6 +102,10 @@ impl Site {
         if desk.wallets.chaining() {
             ways.push(ONCHAIN.to_string());
         }
+        #[cfg(feature = "channels")]
+        if crate::channels::terms(self).is_some() {
+            ways.push("channel".to_string());
+        }
         ways
     }
 
@@ -187,6 +191,10 @@ fn not_from_elsewhere<B>(site: &Site, request: &Request<B>) -> bool {
 pub enum Answer {
     Now(Response<Full<Bytes>>),
     Buy(orders::Asked, Kind),
+    /// Something asked of a payment channel, answered by
+    /// [`crate::channels::respond`].
+    #[cfg(feature = "channels")]
+    Channel(serde_json::Value),
 }
 
 /// One request, from `peer`, with its body: its answer, when that needs
@@ -196,6 +204,8 @@ pub fn respond<B>(site: &Site, peer: Ipv6Addr, request: &Request<B>, body: &[u8]
     match route(site, peer, request, body) {
         Answer::Now(response) => response,
         Answer::Buy(..) => plain(StatusCode::NOT_IMPLEMENTED, "a purchase: orders::respond answers it"),
+        #[cfg(feature = "channels")]
+        Answer::Channel(_) => plain(StatusCode::NOT_IMPLEMENTED, "a channel: channels::respond answers it"),
     }
 }
 
@@ -209,7 +219,19 @@ pub fn route<B>(site: &Site, peer: Ipv6Addr, request: &Request<B>, body: &[u8]) 
     let path = request.uri().path();
     let method = request.method();
     let reading = method == Method::GET || method == Method::HEAD;
-    let terms = || terms::terms(&site.config, &site.exit, peer, site.package_of(peer), site.methods());
+    let terms = || {
+        let terms = terms::terms(&site.config, &site.exit, peer, site.package_of(peer), site.methods());
+        #[cfg(feature = "channels")]
+        let terms = terms::Terms { channel: crate::channels::terms(site), ..terms };
+        terms
+    };
+    // A payment channel, in a build that takes them: JSON only, and a
+    // change only from a program or this exit's own page.
+    #[cfg(feature = "channels")]
+    if path == "/v1/channel" || path.starts_with("/v1/channel/") {
+        let json_from_here = media_type(request) == "application/json" && not_from_elsewhere(site, request);
+        return crate::channels::route(site, peer, request, json_from_here, body);
+    }
     let refused = |allow: &'static str| {
         let mut refused = plain(StatusCode::METHOD_NOT_ALLOWED, &format!("only {allow} here"));
         refused.headers_mut().insert(header::ALLOW, HeaderValue::from_static(allow));
@@ -381,6 +403,8 @@ pub async fn serve(listener: TcpListener, site: Arc<Site>, limits: Limits, admit
                         Some(body) => match route(&site, mesh_peer, &Request::from_parts(parts, ()), &body) {
                             Answer::Now(response) => response,
                             Answer::Buy(asked, kind) => orders::respond(&site, mesh_peer, &asked, kind, until).await,
+                            #[cfg(feature = "channels")]
+                            Answer::Channel(asked) => crate::channels::respond(&site, mesh_peer, &asked).await,
                         },
                         None => plain(StatusCode::PAYLOAD_TOO_LARGE, "a body too large, or too slow"),
                     };
@@ -560,6 +584,8 @@ mod tests {
         let buys = |request: Request<()>, body: &[u8]| match route(&site, peer, &request, body) {
             Answer::Buy(asked, kind) => Ok((asked.package, asked.token, asked.key, kind)),
             Answer::Now(response) => Err(response.status()),
+            #[cfg(feature = "channels")]
+            Answer::Channel(_) => Err(StatusCode::NOT_IMPLEMENTED),
         };
         let json = br#"{"package":"1gb","token":"cashuBabc"}"#;
         assert_eq!(
@@ -585,6 +611,8 @@ mod tests {
         let ways = |request: Request<()>, body: &[u8]| match route(&site, peer, &request, body) {
             Answer::Buy(asked, _) => Ok((asked.token, asked.method, asked.mint)),
             Answer::Now(response) => Err(response.status()),
+            #[cfg(feature = "channels")]
+            Answer::Channel(_) => Err(StatusCode::NOT_IMPLEMENTED),
         };
         assert_eq!(
             ways(post("/v1/orders", "application/json", &[]), br#"{"package":"1gb"}"#),

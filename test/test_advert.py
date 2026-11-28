@@ -575,6 +575,41 @@ class Command(unittest.TestCase):
         self.assertEqual(rows[3].split()[:3], ["o2123456789abcdef", "ended", "invoice"])
         self.assertEqual(rows[4].split()[:3], ["o3123456789abcdef", "more", "chain"])
 
+    def test_the_channels_are_shown_as_the_service_says_them(self):
+        channel = "ab" * 32
+        self.service({
+            "channels": "channel-mint https://mint.example.org 12 tested 2026-11-28: channels are taken\n"
+                        f"channel {channel} open 1800000000 npub1abc 12 1000 6000000 1800020000 1800010000 0 "
+                        "p0123456789abcdef https://mint.example.org\n"
+                        f"channel {'cd' * 32} collected 1700000000 fd77::7 40 64 20000000 1700020000 1700010000 40 - "
+                        "https://mint.example.org\nok 2\n"})
+        status, out = self.run_command(x.cmd_channels)
+        self.assertEqual(status, 0)
+        rows = out.splitlines()
+        self.assertEqual(rows[0], "https://mint.example.org: tested 2026-11-28: channels are taken")
+        self.assertIn("12 sat are this exit's in channels there", rows[1])
+        self.assertEqual(rows[3].split()[:2], ["abababababab", "open"])
+        self.assertEqual(rows[3].split()[4:10], ["12", "sat", "1000", "sat", "0", "sat"])
+        self.assertEqual(rows[3].split()[-2:], ["p0123456789abcdef", "npub1abc"])
+        self.assertEqual(rows[4].split()[:2] + rows[4].split()[-2:], ["cdcdcdcdcdcd", "collected", "-", "fd77::7"])
+
+    def test_what_is_not_a_channel_is_said(self):
+        self.service({"channels": "channel x open now npub1abc 1 2 3 4 5 6 - m\nok 1\n"})
+        status, _ = self.run_command(x.cmd_channels)
+        self.assertIn("not a channel", str(status))
+
+    def test_what_a_service_says_of_a_mints_channels_does_nothing_to_the_terminal(self):
+        self.service({"channels": "channel-mint https://m.example 0 not\x1b[2Jtested\nok 0\n"})
+        status, out = self.run_command(x.cmd_channels)
+        self.assertEqual(status, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("(none)", out)
+
+    def test_a_service_that_takes_no_channels_says_so(self):
+        self.service({"channels": "err command\n"})
+        status, _ = self.run_command(x.cmd_channels)
+        self.assertIn("takes no payment channels", str(status))
+
     def test_a_service_from_before_the_chain_is_still_read(self):
         # The script is installed before the service is started again: what
         # the older one says of a mint has no word about the chain.

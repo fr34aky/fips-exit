@@ -12,6 +12,15 @@
 //!   "keys":    [ { "package": "p…", "key": "…" } ],     a key for each package, the newest last
 //!   "orders":  [ { "order": "o…", "method", "package": <what was ordered>, "sat", "at" } ] }
 //! ```
+//!
+//! A build that pays by channel keeps more, and what it keeps then is
+//! money: the channel under way with its key and its proofs, and of those
+//! that are over what came home of each, as a token.
+//!
+//! ```text
+//!   "channel":  { "channel": "<its name>", "state", "key", "params", ... }   see `payer::Record`
+//!   "channels": [ { "channel", "mint", "how", "home_sat", "token", "ended" } ]   the newest last
+//! ```
 
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -25,6 +34,12 @@ use crate::show::{is_key, is_order_id, is_package_id};
 /// newest.
 const ORDERS: usize = 20;
 const KEYS: usize = 32;
+/// How many channels that are over are remembered, with what came home of
+/// each; and how many balances of one that is under way.
+#[cfg(feature = "channels")]
+const CHANNELS: usize = 8;
+#[cfg(feature = "channels")]
+const SIGNED: usize = 4096;
 
 /// Where things are kept, if anywhere.
 #[derive(Debug, Clone, PartialEq)]
@@ -162,6 +177,117 @@ impl Kept {
             let from = orders.len().saturating_sub(ORDERS);
             kept["orders"] = Value::Array(orders.split_off(from));
         })
+    }
+}
+
+/// What a build that pays by channel keeps beside.
+#[cfg(feature = "channels")]
+impl Kept {
+    /// The channel under way at `npub`, as it was kept.
+    pub fn channel(&self, npub: &str) -> Option<Value> {
+        self.read(npub).get("channel").filter(|kept| kept.is_object()).cloned()
+    }
+
+    /// The channels at `npub` that are over, the newest last.
+    pub fn channels_over(&self, npub: &str) -> Vec<Value> {
+        self.read(npub)["channels"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// Keep `record` as the channel under way at `npub`. Where it is the
+    /// one kept already, no balance that another run signed meanwhile is
+    /// lost by it. Refused where another channel is kept.
+    pub fn keep_channel(&self, npub: &str, record: &Value) -> Result<PathBuf, String> {
+        let mut other = false;
+        let file = self.change(npub, |kept| {
+            let mut record = record.clone();
+            match kept.get("channel").filter(|before| before.is_object()) {
+                Some(before) if before["channel"] == record["channel"] => {
+                    let mut signed: Vec<u64> =
+                        before["signed"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                    for balance in record["signed"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
+                        if !signed.contains(&balance) {
+                            signed.push(balance);
+                        }
+                    }
+                    let from = signed.len().saturating_sub(SIGNED);
+                    record["signed"] = json!(signed.split_off(from));
+                    record["balance"] = json!(before["balance"].as_u64().max(record["balance"].as_u64()));
+                }
+                Some(_) => {
+                    other = true;
+                    return;
+                }
+                None => {}
+            }
+            kept["channel"] = record;
+        })?;
+        match other {
+            true => Err("another channel is kept for this exit: nothing is written over it".into()),
+            false => Ok(file),
+        }
+    }
+
+    /// `balance` of the channel `id` at `npub` is about to be signed over:
+    /// written down first. Refused where that channel is not the one kept.
+    pub fn channel_signed(&self, npub: &str, id: &str, balance: u64) -> Result<(), String> {
+        let mut found = false;
+        self.change(npub, |kept| {
+            let Some(record) = kept.get_mut("channel").filter(|record| record["channel"] == id) else { return };
+            found = true;
+            let mut signed: Vec<u64> =
+                record["signed"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+            signed.retain(|before| *before != balance);
+            signed.push(balance);
+            let from = signed.len().saturating_sub(SIGNED);
+            record["signed"] = json!(signed.split_off(from));
+            record["balance"] = json!(record["balance"].as_u64().unwrap_or(0).max(balance));
+        })?;
+        match found {
+            true => Ok(()),
+            false => Err("the channel is not the one kept for this exit".into()),
+        }
+    }
+
+    /// The channel `id` at `npub` is over: it is under way no more, and
+    /// `end` is kept of it, if anything is. In one write: what came home
+    /// is kept before the channel's key is not.
+    pub fn channel_over(&self, npub: &str, id: &str, end: Option<Value>) -> Result<PathBuf, String> {
+        self.change(npub, |kept| {
+            if kept["channel"]["channel"] == id
+                && let Some(kept) = kept.as_object_mut()
+            {
+                kept.remove("channel");
+            }
+            if let Some(end) = end {
+                let mut over: Vec<Value> = kept["channels"].as_array().cloned().unwrap_or_default();
+                over.push(end);
+                let from = over.len().saturating_sub(CHANNELS);
+                kept["channels"] = Value::Array(over.split_off(from));
+            }
+        })
+    }
+
+    /// Write the token `token`, which is what came home of the channel
+    /// `id` at `npub`, to a file of its own beside what is kept: its
+    /// owner's alone.
+    pub fn keep_token(&self, npub: &str, id: &str, token: &str) -> Result<PathBuf, String> {
+        let dir = self.dir.as_ref().ok_or("there is nowhere to keep it")?;
+        let file = dir.join(format!("{npub}.{:.16}.cashu", id));
+        let failed = |e: std::io::Error| format!("{}: {e}", file.display());
+        let new = dir.join(format!(".{npub}.cashu.{}", std::process::id()));
+        let written = (|| {
+            let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+            out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            out.write_all(token.as_bytes())?;
+            out.write_all(b"\n")?;
+            out.sync_all()?;
+            std::fs::rename(&new, &file)
+        })();
+        written.map_err(|e| {
+            let _ = std::fs::remove_file(&new);
+            failed(e)
+        })?;
+        Ok(file)
     }
 }
 

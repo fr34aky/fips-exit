@@ -12,6 +12,10 @@
 //! fips-exit-pay leave   <exit>                       take this node out of the package it is in
 //! ```
 //!
+//! A build with `--features channels` pays by payment channel as well
+//! (`fips-exit-pay channel ...`, in `channel.rs`), and that build does hold
+//! money: what is said here of holding none is of the build without.
+//!
 //! `<exit>` is the exit's npub, which is its name on the mesh and the way
 //! to it. This program asks the exit's payment service what a browser
 //! would ask its page, over the mesh, as this node: fips has authenticated
@@ -29,6 +33,10 @@ pub mod http;
 #[path = "../../payd/src/identity.rs"]
 pub mod identity;
 pub mod kept;
+#[cfg(feature = "channels")]
+pub mod mint;
+#[cfg(feature = "channels")]
+pub mod payer;
 pub mod show;
 
 use std::collections::HashMap;
@@ -92,7 +100,12 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
   join    <exit>                     put this node into the package the key opens
   remove  <exit> <member>...         take members (npubs, or fips addresses) out of it
   leave   <exit>                     take this node out of the package it is in
-
+";
+#[cfg(feature = "channels")]
+const USAGE_CHANNEL: &str = channel::USAGE;
+#[cfg(not(feature = "channels"))]
+const USAGE_CHANNEL: &str = "";
+const USAGE_REST: &str = "
   --key-file <file>   the key to use, instead of the one kept (also: FIPS_EXIT_KEY in the environment)
   --package <id>      the kept key of this package, instead of the one last bought or used here
   --json              answer with the exit's JSON, a line for each answer
@@ -141,7 +154,7 @@ impl From<Failed> for Stop {
 }
 
 /// The flags there are, and whether each takes a value.
-const FLAGS: [(&str, bool); 15] = [
+const FLAGS: [(&str, bool); 18] = [
     ("--port", true),
     ("--connect", true),
     ("--state", true),
@@ -149,6 +162,9 @@ const FLAGS: [(&str, bool); 15] = [
     ("--package", true),
     ("--token-file", true),
     ("--mint", true),
+    ("--hours", true),
+    ("--sat", true),
+    ("--ahead", true),
     ("--json", false),
     ("--no-qr", false),
     ("--invoice", false),
@@ -265,6 +281,15 @@ impl Asked {
                     return Err(Stop::Usage(format!("{} is neither an npub nor a fips address", plain(odd, 80))));
                 }
             }
+            #[cfg(feature = "channels")]
+            "channel" => self.channel_rightly()?,
+            #[cfg(not(feature = "channels"))]
+            "channel" => {
+                return usage(
+                    "channel: this fips-exit-pay pays by no channel. It is built without them: ./install.sh client \
+                     channels",
+                );
+            }
             other => return Err(Stop::Usage(format!("{}: no such command", plain(other, 40)))),
         }
         if self.has("--key-file") && self.has("--package") {
@@ -296,16 +321,20 @@ macro_rules! note {
     ($around:expr, $($arg:tt)*) => {{ let _ = writeln!($around.err, $($arg)*); }};
 }
 
+// Below the two macros, which it writes with.
+#[cfg(feature = "channels")]
+mod channel;
+
 /// Run what `args` ask for (without the program's own name). How it ended.
 pub fn run(args: &[String], around: &mut Around) -> u8 {
     if args.is_empty() || args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        let _ = around.out.write_all(USAGE_TEXT.as_bytes());
+        let _ = around.out.write_all(format!("{USAGE_TEXT}{USAGE_CHANNEL}{USAGE_REST}").as_bytes());
         return if args.is_empty() { USAGE } else { DONE };
     }
     match command(args, around) {
         Ok(ended) => ended,
         Err(Stop::Usage(why)) => {
-            note!(around, "fips-exit-pay: {why}\n\n{USAGE_TEXT}");
+            note!(around, "fips-exit-pay: {why}\n\n{USAGE_TEXT}{USAGE_CHANNEL}{USAGE_REST}");
             USAGE
         }
         Err(Stop::Failed(why)) => {
@@ -340,6 +369,8 @@ fn command(args: &[String], around: &mut Around) -> Result<u8, Stop> {
         "package" => run.with_key(around, "/v1/package", json!({})),
         "join" => run.join(around),
         "remove" => run.remove(around),
+        #[cfg(feature = "channels")]
+        "channel" => run.channel(around),
         _ => run.leave(around),
     }
 }
@@ -442,6 +473,10 @@ fn way_shown(word: &str) -> String {
         "cashu" => "a Cashu token (--token-file)".into(),
         "bolt11" => "a Lightning invoice (--invoice)".into(),
         "onchain" => "bitcoin on the chain (--onchain)".into(),
+        #[cfg(feature = "channels")]
+        "channel" => "a payment channel (channel open)".into(),
+        #[cfg(not(feature = "channels"))]
+        "channel" => "a payment channel (which this build does not pay by)".into(),
         other => plain(other, 20),
     }
 }

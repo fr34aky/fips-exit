@@ -308,3 +308,7 @@ async fn bitcoin_on_the_chain_buys_at_the_rate_from_the_command_line() {
     let (_, terms, _) = shop.run("terms", "").await;
     assert!(terms.contains("live: 500 MB left, until "), "{terms}");
 }
+
+#[cfg(feature = "channels")]
+#[path = "by_command_line_channels.rs"]
+mod channels;

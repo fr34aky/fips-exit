@@ -3,24 +3,37 @@
 #   ./install.sh            (asks sudo for the install step)
 #   ./install.sh client     on a node that only uses exits: fips-exit-pay,
 #                           to buy and manage packages there, and nothing else
+#   ./install.sh client channels
+#                           the same, with a fips-exit-pay that pays by payment
+#                           channel too: that one holds money, and asks a mint
+#                           over the internet
 #   ./install.sh channels   the same as none, with a payment service that
 #                           takes payment channels too (docs/paid-exit.md,
 #                           *Channels*: they rest on a draft)
 set -eu
 cd "$(dirname "$0")"
 if [ "${1:-}" = client ]; then
-  cargo build --release --manifest-path payd/Cargo.toml -p fips-exit-pay
+  features=""
+  case "${2:-}" in
+    "") ;;
+    channels) features="--features channels" ;;
+    *) echo "usage: ./install.sh [client [channels]|channels]" >&2; exit 2 ;;
+  esac
+  [ $# -le 2 ] || { echo "usage: ./install.sh [client [channels]|channels]" >&2; exit 2; }
+  # shellcheck disable=SC2086  # one flag and its value, or nothing
+  cargo build --release --manifest-path payd/Cargo.toml -p fips-exit-pay $features
   sudo install -m 755 payd/target/release/fips-exit-pay /usr/local/bin/fips-exit-pay
   echo "installed. What an exit costs: fips-exit-pay terms <the exit's npub>"
+  [ -z "$features" ] || echo "Paying by channel: fips-exit-pay channel <the exit's npub> open --token-file <file>"
   exit 0
 fi
 features=""
 case "${1:-}" in
   "") ;;
   channels) features="--features channels" ;;
-  *) echo "usage: ./install.sh [client|channels]" >&2; exit 2 ;;
+  *) echo "usage: ./install.sh [client [channels]|channels]" >&2; exit 2 ;;
 esac
-[ $# -le 1 ] || { echo "usage: ./install.sh [client|channels]" >&2; exit 2; }
+[ $# -le 1 ] || { echo "usage: ./install.sh [client [channels]|channels]" >&2; exit 2; }
 cargo build --release
 # shellcheck disable=SC2086  # one flag and its value, or nothing
 cargo build --release --manifest-path payd/Cargo.toml -p fips-exit-payd $features

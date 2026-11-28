@@ -13,6 +13,13 @@ path = "src/lib.rs"
 name = "fips-exit-pay"
 path = "src/main.rs"
 
+# Paying by channel (docs/paid-exit.md, *Channels*): off unless asked for.
+# With it this program locks ecash at a mint, which is reached over the
+# internet and not over the mesh, and keeps what that takes: a key, and
+# proofs.
+[features]
+channels = ["dep:fips-exit-channel", "dep:cashu", "dep:ureq", "dep:serde"]
+
 # Few, on purpose: this runs on a node that only wants to use an exit. No
 # wallet, no TLS, no runtime: it talks plain HTTP over the mesh, where fips
 # has encrypted and authenticated the connection already.
@@ -25,3 +32,17 @@ serde_json = "1"
 sha2 = "0.10"
 # An invoice or an address as a QR code, drawn in the terminal.
 qrcode = { version = "0.14", default-features = false }
+
+# Only with `channels`. What both ends of a channel compute, and the Cashu
+# types a mint is asked in: the version the exit's wallet library is of.
+fips-exit-channel = { path = "../channel", optional = true }
+cashu = { version = "=0.18.3", default-features = false, features = ["wallet"], optional = true }
+# The mint is asked over HTTPS: one request at a time, and no runtime.
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+serde = { version = "1", optional = true }
+
+[dev-dependencies]
+# A real mint, started inside a test: a channel is locked, closed and taken
+# back there as it would be anywhere.
+fips-exit-test-mint = { path = "../test-mint" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

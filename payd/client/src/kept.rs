@@ -43,6 +43,11 @@ const CHANNELS: usize = 8;
 #[cfg(feature = "channels")]
 const SIGNED: usize = 4096;
 
+/// What is kept is changed by one call at a time in this process: the lock
+/// of the directory is a process's, and is not had where the system has
+/// none.
+static HERE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Where things are kept, if anywhere.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Kept {
@@ -126,10 +131,19 @@ impl Kept {
         let file = dir.join(format!("{npub}.json"));
         let failed = |what: &Path, e: std::io::Error| format!("{}: {e}", what.display());
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| failed(dir, e))?;
+        // One call at a time in this process, and one process at a time by
+        // the directory's lock, where the system has one. Where it has none
+        // (Android, to Rust's std: no flock), the process's own is all: that
+        // is a phone's app, the one process that keeps there.
+        let _here = HERE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let lock = dir.join(".lock");
         let held = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&lock);
         let held = held.map_err(|e| failed(&lock, e))?;
-        held.lock().map_err(|e| failed(&lock, e))?;
+        match held.lock() {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+            Err(e) => return Err(failed(&lock, e)),
+        }
         // A file that is there and is not this program's is left as it is.
         let mut kept = self.load(npub).map_err(|why| format!("{why}: it is left as it is"))?;
         change(&mut kept);

@@ -18,7 +18,26 @@ use cdk::wallet::ReceiveOptions;
 use fips_exit_channel::Keyset;
 use sha2::{Digest, Sha256};
 
-use super::{Mint, said, within};
+use super::{MINT_TIME, Mint, said, within};
+
+/// Why a swap that was sent as it is did not come back signed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotSwapped {
+    /// The mint said no: nothing was spent and nothing signed.
+    Refused(String),
+    /// Nothing that says either way: no answer, or one that is no answer.
+    /// The mint may have taken it.
+    Unheard(String),
+}
+
+impl std::fmt::Display for NotSwapped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotSwapped::Refused(why) => write!(f, "the mint refused it: {why}"),
+            NotSwapped::Unheard(why) => write!(f, "the mint was not heard: {why}"),
+        }
+    }
+}
 
 impl Mint {
     /// The key this exit is paid to in a channel: it follows from the
@@ -100,10 +119,16 @@ impl Mint {
             .any(|keyset| keyset.id == id && keyset.unit == CurrencyUnit::Sat && keyset.active.unwrap_or(true)))
     }
 
-    /// Send `request` to the mint as it is. An error does not say whether
-    /// the mint took it: [`Mint::spent`] and [`Mint::signed_for`] do.
-    pub async fn swap_as_it_is(&self, request: SwapRequest) -> Result<Vec<BlindSignature>, String> {
-        Ok(within(self.wallet.mint_connector().post_swap(request)).await?.signatures)
+    /// Send `request` to the mint as it is. Refused is the mint's own
+    /// word; anything else does not say whether the mint took it:
+    /// [`Mint::spent`] and [`Mint::signed_for`] do.
+    pub async fn swap_as_it_is(&self, request: SwapRequest) -> Result<Vec<BlindSignature>, NotSwapped> {
+        match tokio::time::timeout(MINT_TIME, self.wallet.mint_connector().post_swap(request)).await {
+            Ok(Ok(answer)) => Ok(answer.signatures),
+            Ok(Err(e)) if e.is_definitive_failure() => Err(NotSwapped::Refused(e.to_string())),
+            Ok(Err(e)) => Err(NotSwapped::Unheard(e.to_string())),
+            Err(_) => Err(NotSwapped::Unheard("no answer in time".into())),
+        }
     }
 
     /// Which of `proofs` the mint has as spent (NUT-07), in their order:
@@ -149,14 +174,20 @@ impl Mint {
     /// Take `proofs` into the wallet: each is locked to a key that follows
     /// from one of `keys` and what goes with the proof, or to nothing. For
     /// `channel`, by which the wallet's record of it is found again. What
-    /// arrived, in sat. The caller holds [`Mint::turn`].
-    pub async fn take_in(&self, proofs: Vec<Proof>, keys: Vec<SecretKey>, channel: &str) -> Result<u64, cdk::Error> {
+    /// arrived, in sat. The caller holds [`Mint::turn`]. An error does
+    /// not say whether the mint took them: a mint that does not answer is
+    /// not waited for without end, and what the wallet had begun then is
+    /// for it to put right.
+    pub async fn take_in(&self, proofs: Vec<Proof>, keys: Vec<SecretKey>, channel: &str) -> Result<u64, String> {
         let options = ReceiveOptions {
             p2pk_signing_keys: keys,
             metadata: HashMap::from([("channel".to_string(), channel.to_string())]),
             ..Default::default()
         };
-        Ok(self.wallet.receive_proofs(proofs, options, None, None).await?.to_u64())
+        match tokio::time::timeout(MINT_TIME * 2, self.wallet.receive_proofs(proofs, options, None, None)).await {
+            Ok(arrived) => Ok(arrived.map_err(said)?.to_u64()),
+            Err(_) => Err("the mint did not answer in time".into()),
+        }
     }
 
     /// What the wallet's own record says arrived for `channel`, if it has

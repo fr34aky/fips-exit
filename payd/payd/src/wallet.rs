@@ -957,6 +957,8 @@ impl Mint {
 #[cfg(feature = "channels")]
 #[path = "wallet_channels.rs"]
 mod channels;
+#[cfg(feature = "channels")]
+pub use channels::NotSwapped;
 
 /// The wallets, one for each accepted mint.
 pub struct Wallets {

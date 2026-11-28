@@ -178,10 +178,28 @@ impl Store {
         Ok(as_u64(sat))
     }
 
-    /// Keep a channel that was checked. Whether it is new: one of that name
-    /// that is there stays as it is, whatever is asked now.
-    pub fn channel_open(&self, new: &NewChannel<'_>, now: u64) -> Result<bool, Refused> {
-        let made = self.db().execute(
+    /// Keep a channel that was checked, if its payer has fewer than
+    /// `for_one` that are not ended and there are fewer than `in_all`:
+    /// counted and kept in one transaction, so that requests at once do not
+    /// each find room. Whether it was kept; one of that name that is there
+    /// stays as it is, whatever is asked now, and counts as kept.
+    pub fn channel_open(&self, new: &NewChannel<'_>, for_one: usize, in_all: usize, now: u64) -> Result<bool, Refused> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        if Store::channels_where(&tx, "WHERE id = ?1", &[&new.id])?.pop().is_some() {
+            return Ok(true);
+        }
+        let count = |condition: &str, values: &[&dyn rusqlite::ToSql]| -> rusqlite::Result<usize> {
+            let n: i64 =
+                tx.query_row(&format!("SELECT COUNT(*) FROM channels WHERE ended = 0 {condition}"), values, |row| {
+                    row.get(0)
+                })?;
+            Ok(usize::try_from(n).unwrap_or(usize::MAX))
+        };
+        if count("AND buyer = ?1", &[&new.buyer.to_string()])? >= for_one || count("", &[])? >= in_all {
+            return Ok(false);
+        }
+        tx.execute(
             "INSERT OR IGNORE INTO channels
                  (id, created, buyer, mint, params, funding, capacity, expiry, closes, target, signature)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -199,7 +217,8 @@ impl Store {
                 new.signature
             ],
         )?;
-        Ok(made == 1)
+        tx.commit()?;
+        Ok(true)
     }
 
     /// An update of channel `id` was checked: `balance` sat are the exit's
@@ -273,23 +292,28 @@ impl Store {
         Ok(Some(ChannelPaid { sat: balance - channel.balance, channel: after, package, key, bytes }))
     }
 
-    /// The payer of channel `id` asks for it to be closed.
-    pub fn channel_ask(&self, id: &str) -> Result<(), Refused> {
-        self.db().execute("UPDATE channels SET asked = 1 WHERE id = ?1 AND state = 'open'", [id])?;
-        Ok(())
+    /// The payer of channel `id` asks for it to be closed. Whether that
+    /// is new: it is open, and was not asked for before.
+    pub fn channel_ask(&self, id: &str) -> Result<bool, Refused> {
+        let changed =
+            self.db().execute("UPDATE channels SET asked = 1 WHERE id = ?1 AND state = 'open' AND asked = 0", [id])?;
+        Ok(changed == 1)
     }
 
-    /// Channel `id` is about to be taken to the mint with `request`, whose
-    /// outputs are asked of keyset `signed_by`: written down before the
-    /// mint is asked, so that whatever happens then, it is known what was
-    /// sent. From here on no update is taken.
-    pub fn channel_closing(&self, id: &str, request: &str, signed_by: &str) -> Result<(), Refused> {
+    /// Channel `id` is about to be taken to the mint with `request`, which
+    /// closes it at `balance` and whose outputs are asked of keyset
+    /// `signed_by`: written down before the mint is asked, so that whatever
+    /// happens then, it is known what was sent. From here on no update is
+    /// taken. Not written, and false, where the channel's balance is no
+    /// longer `balance`: an update was taken while the request was made,
+    /// and a request for the balance before would leave that update unpaid.
+    pub fn channel_closing(&self, id: &str, balance: u64, request: &str, signed_by: &str) -> Result<bool, Refused> {
         let changed = self.db().execute(
             "UPDATE channels SET state = 'closing', request = ?2, signed_by = ?3
-             WHERE id = ?1 AND state IN ('open', 'closing')",
-            params![id, request, signed_by],
+             WHERE id = ?1 AND state IN ('open', 'closing') AND balance = ?4",
+            params![id, request, signed_by, as_i64(balance)],
         )?;
-        if changed == 1 { Ok(()) } else { Err(Refused::ChannelClosed) }
+        Ok(changed == 1)
     }
 
     /// The mint signed the closing swap of channel `id`: what it signed,

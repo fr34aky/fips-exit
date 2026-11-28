@@ -494,7 +494,10 @@ async fn open(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
         // paid nothing yet.
         signature: (balance == 0).then_some(signature),
     };
-    site.store.channel_open(&new, now)?;
+    // Counted again as it is kept: requests at once do not each find room.
+    if !site.store.channel_open(&new, FOR_ONE, IN_ALL, now)? {
+        return Err(Fault::TooMany);
+    }
     eprintln!(
         "fips-exit-payd: channel {}… opened by {caller} at {}: {} sat, until {}",
         &id[..12],
@@ -561,8 +564,10 @@ async fn post(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
     if asked["close"] == json!(true) {
         let desk = site.desk.as_ref().ok_or(Fault::NotOffered)?;
         let kept = site.store.channel(id)?.filter(|kept| kept.buyer == caller).ok_or(Fault::NoChannel)?;
-        site.store.channel_ask(id)?;
-        desk.channels.wake.notify_one();
+        // Asked once: asking again changes nothing, and wakes nothing.
+        if site.store.channel_ask(id)? {
+            desk.channels.wake.notify_one();
+        }
         return Ok(view(site, &site.store.channel(id)?.unwrap_or(kept), None));
     }
     let balance = asked["balance"].as_u64().ok_or_else(|| Fault::Bad("balance: a number of sat".into()))?;
@@ -632,7 +637,16 @@ async fn close(site: &Site, desk: &Desk, mint: &Mint, kept: &store::Channel) -> 
         .close(&known.funding, kept.balance, signature, &mint.channel_key(), signed_by)
         .map_err(|e| e.to_string())?;
     let written = serde_json::to_string(&request).map_err(|e| e.to_string())?;
-    site.store.channel_closing(&kept.id, &written, &signed_by.to_string()).map_err(|e| e.to_string())?;
+    // The mint was asked things since `kept` was read, and an update may
+    // have been taken meanwhile: then nothing is written, and the channel
+    // is closed at what it has, the next time round.
+    if !site
+        .store
+        .channel_closing(&kept.id, kept.balance, &written, &signed_by.to_string())
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(false);
+    }
     send(site, mint, &known, kept, request, signed_by).await
 }
 
@@ -649,7 +663,7 @@ async fn send(
     match mint.swap_as_it_is(request).await {
         Ok(signatures) => signed(site, mint, known, kept, &signatures, signed_by).await,
         Err(e) => {
-            said(&kept.id, &format!("the mint did not answer its closing swap ({e}): it is asked what became of it"));
+            said(&kept.id, &format!("its closing swap is not signed ({e}): the mint is asked what became of it"));
             Ok(false)
         }
     }
@@ -742,14 +756,21 @@ async fn collect(site: &Site, desk: &Desk, mint: &Mint, kept: &store::Channel, n
                     return Ok(false);
                 }
             },
-            // Spent at the mint, and only this exit's key spends it, and
-            // the wallet has no record of it: an answer was lost, and the
-            // wallet's file is behind what its seed has at the mint. It
-            // counts again, and finds it.
+            // Spent at the mint, which only this exit's key does, and the
+            // wallet has no finished record of it: an answer was lost while
+            // it took the share in. The wallet is let to finish what it
+            // began; and where it has nothing to finish, its file is behind
+            // what its seed has at the mint, and it counts again.
             _ => {
-                mint.suspect();
-                let fee = (keys.fee_ppk * share.len() as u64).div_ceil(1000);
-                share.iter().map(|proof| proof.amount.to_u64()).sum::<u64>().saturating_sub(fee)
+                orders::finish(site, mint).await;
+                match mint.taken_in(&kept.id).await? {
+                    Some(arrived) => arrived,
+                    None => {
+                        mint.suspect();
+                        let fee = (keys.fee_ppk * share.len() as u64).div_ceil(1000);
+                        share.iter().map(|proof| proof.amount.to_u64()).sum::<u64>().saturating_sub(fee)
+                    }
+                }
             }
         },
     };
@@ -810,6 +831,10 @@ pub async fn round(site: &Site) -> usize {
             }
         }
     }
+    // What is worked with is kept for the channels that are not ended, and
+    // for no other: one that ended is not computed with again.
+    // (One opened since `live` was read is found again from its row.)
+    desk.channels.known().retain(|id, _| live.iter().any(|kept| kept.id == *id));
     if let Ok(forgotten) = site.store.channels_forget(now.saturating_sub(KEPT))
         && forgotten > 0
     {
@@ -822,7 +847,10 @@ pub async fn round(site: &Site) -> usize {
 /// channel to the mint when it is time.
 pub async fn keep(site: Arc<Site>) {
     let Some(desk) = site.desk.clone() else { return };
-    if site.config.channel_mints.is_empty() {
+    // With no mint named for channels none is opened, but those that are
+    // open are this exit's money all the same, and are taken to the mint.
+    let live = site.store.channels_live().map(|live| live.len()).unwrap_or(1);
+    if site.config.channel_mints.is_empty() && live == 0 {
         return;
     }
     loop {

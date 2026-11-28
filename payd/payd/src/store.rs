@@ -550,6 +550,15 @@ impl Store {
         self.db().execute(sql, []).unwrap();
     }
 
+    /// How many payment channels are kept that are not ended. In every
+    /// build: one that takes no channels says so when there are any.
+    #[cfg(not(feature = "channels"))]
+    pub fn channels_left(&self) -> usize {
+        let left: rusqlite::Result<i64> =
+            self.db().query_row("SELECT COUNT(*) FROM channels WHERE ended = 0", [], |row| row.get(0));
+        usize::try_from(left.unwrap_or(0)).unwrap_or(0)
+    }
+
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }

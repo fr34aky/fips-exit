@@ -45,7 +45,7 @@ use crate::http::Site;
 use crate::orders::Desk;
 use crate::store::{self, ChannelTest};
 use crate::sync::unix_now;
-use crate::wallet::Mint;
+use crate::wallet::{Mint, NotSwapped};
 
 /// What the wallet must hold at a mint for the test to be made there, in
 /// sat: twice what a test channel locks, and room for fees.
@@ -57,7 +57,12 @@ const BALANCE: u64 = 3;
 /// How long the channel that is closed has to its expiry, and the one that
 /// is left to expire, in seconds. The second is waited for; the first is
 /// how long a test that was interrupted has its ecash locked at the most.
-pub const LIVES: (u64, u64) = (600, 75);
+pub const LIVES: (u64, u64) = (600, 120);
+/// What is tried "before the expiry" counts only if it was answered this
+/// long before it, in seconds, by this machine's clock: a mint whose clock
+/// is that much ahead, or one that answered that slowly, is not said to
+/// have done wrong. The test is then not made, and made again later.
+const BEFORE: u64 = 30;
 /// A mint that failed is tried again this long after, in seconds; and what
 /// a test left locked is looked for this often.
 const AGAIN: u64 = 86_400;
@@ -218,7 +223,13 @@ async fn sweep(mint: &Mint, material: &Material) -> Result<bool, String> {
 
     // What there is, then: the token, and for each channel what is locked,
     // the shares, and what came back; and the change.
-    let token = mint.proofs_of(&material.token).await?;
+    // Its text, or, where the service stopped before that was written
+    // down, what the wallet keeps under the name that was.
+    let text = match material.token.is_empty() {
+        true => mint.token_text(&material.kept_as).await?.unwrap_or_default(),
+        false => material.token.clone(),
+    };
+    let token = if text.is_empty() { Vec::new() } else { mint.proofs_of(&text).await? };
     let mut held: Vec<(Vec<Proof>, Vec<SecretKey>)> = Vec::new();
     let mut locked = Vec::new();
     for (at, (channel, back)) in channels.iter().enumerate() {
@@ -250,14 +261,14 @@ async fn sweep(mint: &Mint, material: &Material) -> Result<bool, String> {
 
     // The token, where the swap that was to lock it never happened.
     if !token.is_empty() && !any_spent(&token) {
-        mint.take_token_back(&material.token).await?;
+        mint.take_token_back(&text).await?;
     }
     mint.token_struck(&material.kept_as).await;
     let locked_spent: Vec<bool> = locked.iter().map(|funding| any_spent(funding)).collect();
     // What is the wallet's already, and only has to be taken into it.
     for (proofs, keys) in held {
         if !proofs.is_empty() && !any_spent(&proofs) {
-            mint.take_in(proofs, keys, &tag).await.map_err(|e| e.to_string())?;
+            mint.take_in(proofs, keys, &tag).await?;
         }
     }
     // What is still locked: taken back once it has expired.
@@ -271,9 +282,9 @@ async fn sweep(mint: &Mint, material: &Material) -> Result<bool, String> {
             continue;
         }
         let request = channel.refund(&locked[at], back.0.clone(), &payer).map_err(said)?;
-        let signatures = mint.swap_as_it_is(request).await?;
+        let signatures = mint.swap_as_it_is(request).await.map_err(|e| e.to_string())?;
         let home = construct_proofs(signatures, back.2.clone(), back.1.clone(), &keys).map_err(|e| e.to_string())?;
-        mint.take_in(home, Vec::new(), &tag).await.map_err(|e| e.to_string())?;
+        mint.take_in(home, Vec::new(), &tag).await?;
     }
     Ok(all_home)
 }
@@ -325,14 +336,17 @@ async fn make(site: &Site, mint: &Mint, version: &str, lives: (u64, u64)) -> Res
     };
     let funding = {
         let _turn = mint.turn.lock().await;
-        let mut kept_as = String::new();
-        material.token = mint
+        // The name the wallet keeps the token by is written down before
+        // the token is made: with it the token is found again, whatever
+        // happens between its making and the next line here.
+        let text = mint
             .token_out(locked, |name| {
-                kept_as = name.to_string();
-                Ok(())
+                material.kept_as = name.to_string();
+                test.material = Some(material.written());
+                site.store.channel_test_put(&test).map_err(stored)
             })
             .await?;
-        material.kept_as = kept_as;
+        material.token = text;
         // One swap locks both, and gives back what the token had beyond.
         let token = mint.proofs_of(&material.token).await?;
         let brought: u64 = token.iter().map(|proof| proof.amount.to_u64()).sum();
@@ -349,7 +363,7 @@ async fn make(site: &Site, mint: &Mint, version: &str, lives: (u64, u64)) -> Res
         asked.extend(expiring.funding_messages().map_err(|e| e.to_string())?);
         let second = asked.len();
         asked.extend(outputs(mint, &keyset, &material.nonce, "change", over).0);
-        let signatures = mint.swap_as_it_is(SwapRequest::new(token, asked)).await?;
+        let signatures = mint.swap_as_it_is(SwapRequest::new(token, asked)).await.map_err(|e| e.to_string())?;
         if signatures.len() < second {
             return Err("the mint signed fewer outputs than it was asked".into());
         }
@@ -366,17 +380,31 @@ async fn make(site: &Site, mint: &Mint, version: &str, lives: (u64, u64)) -> Res
     let theirs = Channel::between(material.closed.clone(), keyset.clone(), &payee).map_err(|e| e.to_string())?;
     theirs.check_funding(&closed_funding).map_err(|e| e.to_string())?;
     let close = theirs.close(&closed_funding, BALANCE, &signature, &payee, keyset.id).map_err(|e| e.to_string())?;
-    for (kept, whose) in [(0, "the payer's"), (1, "the payee's")] {
-        if mint.swap_as_it_is(with_one_signature(&close, kept)).await.is_ok() {
-            wrong.push(format!("it took a closing swap with {whose} signature alone"));
-        }
-    }
-    for (label, channel, funding) in [("closed", &closed, &closed_funding), ("expiring", &expiring, &expiring_funding)]
+    // Only the mint's own word counts, either way: a swap that was not
+    // heard of says nothing of the mint, and the test is not made.
+    let unheard = |e: String| format!("the mint was not heard while it was tested: {e:.200}");
+    // Everything back, early: the channel that expires first, first, so
+    // that it is asked well before its expiry.
+    for (label, channel, funding) in [("expiring", &expiring, &expiring_funding), ("closed", &closed, &closed_funding)]
     {
         let back = outputs(mint, &keyset, &material.nonce, &format!("{label}/back"), channel.divided()).0;
         let early = channel.refund(funding, back, &payer).map_err(|e| e.to_string())?;
-        if mint.swap_as_it_is(early).await.is_ok() {
-            wrong.push("it gave a payer back what is locked before the expiry".to_string());
+        match mint.swap_as_it_is(early).await {
+            Err(NotSwapped::Refused(_)) => {}
+            Err(NotSwapped::Unheard(e)) => return Err(unheard(e)),
+            // Given back: wrong if that was before the expiry by more than
+            // a clock may be off; otherwise the test took too long.
+            Ok(_) if unix_now() + BEFORE <= channel.params().expiry => {
+                wrong.push("it gave a payer back what is locked before the expiry".to_string());
+            }
+            Ok(_) => return Err("it took too long: a channel of the test expired while it was made".into()),
+        }
+    }
+    for (kept, whose) in [(0, "the payer's"), (1, "the payee's")] {
+        match mint.swap_as_it_is(with_one_signature(&close, kept)).await {
+            Err(NotSwapped::Refused(_)) => {}
+            Err(NotSwapped::Unheard(e)) => return Err(unheard(e)),
+            Ok(_) => wrong.push(format!("it took a closing swap with {whose} signature alone")),
         }
     }
     // With both signatures: taken, and proven.
@@ -387,7 +415,10 @@ async fn make(site: &Site, mint: &Mint, version: &str, lives: (u64, u64)) -> Res
                     wrong.push(format!("what it signed of a closing swap is not what it must be ({e})"));
                 }
             }
-            Err(e) => wrong.push(format!("it did not take a closing swap with both signatures ({e:.200})")),
+            Err(NotSwapped::Refused(e)) => {
+                wrong.push(format!("it did not take a closing swap with both signatures ({e:.200})"));
+            }
+            Err(NotSwapped::Unheard(e)) => return Err(unheard(e)),
         }
     }
     // After the expiry: everything back to the payer alone. A mint's clock
@@ -402,9 +433,14 @@ async fn make(site: &Site, mint: &Mint, version: &str, lives: (u64, u64)) -> Res
             }
             let back = outputs(mint, &keyset, &material.nonce, "expiring/back", expiring.divided()).0;
             let request = expiring.refund(&expiring_funding, back, &payer).map_err(|e| e.to_string())?;
-            if mint.swap_as_it_is(request).await.is_ok() {
-                given = true;
-                break;
+            match mint.swap_as_it_is(request).await {
+                Ok(_) => {
+                    given = true;
+                    break;
+                }
+                // Refused: its clock may be behind. Asked again.
+                Err(NotSwapped::Refused(_)) => {}
+                Err(NotSwapped::Unheard(e)) => return Err(unheard(e)),
             }
         }
         if !given {
@@ -418,7 +454,10 @@ async fn make(site: &Site, mint: &Mint, version: &str, lives: (u64, u64)) -> Res
 /// locked as far as that can be done now.
 async fn run(site: Arc<Site>, desk: Arc<Desk>, mint: Arc<Mint>) {
     let version = mint.version();
-    said(&mint, "begun: two channels of a few sat with itself, one closed and one left to expire (some two minutes)");
+    said(
+        &mint,
+        "begun: two channels of a few sat with itself, one closed and one left to expire (two to three minutes)",
+    );
     let found = make(&site, &mint, &version, desk.channels.test_lives).await;
     let before = site.store.channel_test(&mint.name).ok().flatten();
     let material = before.as_ref().and_then(|test| test.material.clone());
@@ -489,16 +528,19 @@ pub async fn due(site: &Arc<Site>) {
         let version = mint.version();
         let before = site.store.channel_test(&mint.name).ok().flatten();
         if let Some(test) = &before {
+            // What was found stands, whatever of the test is still to be
+            // taken home.
+            let passed = test.version == version && test.state == PASSED;
+            if passed && !desk.channels.is_tested(mint) {
+                desk.channels.passed(&mint.name, &version);
+            }
             if test.material.is_some() {
                 if desk.channels.sweep_due(&mint.name, SWEEP) {
                     home(site, desk, mint).await;
                 }
                 continue;
             }
-            if test.version == version && test.state == PASSED {
-                if !desk.channels.is_tested(mint) {
-                    desk.channels.passed(&mint.name, &version);
-                }
+            if passed {
                 continue;
             }
             if test.version == version && test.at + AGAIN > now {

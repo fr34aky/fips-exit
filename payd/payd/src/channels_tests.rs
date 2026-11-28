@@ -218,10 +218,17 @@ async fn a_channel_is_opened_paid_into_and_collected() {
     assert_eq!(round(&w.site).await, 0, "a channel that is not due is left alone");
     assert_eq!(kept(&w, &payer).state, store::OPEN);
 
+    // A closing swap is written down only for the balance the channel has:
+    // one made for a balance before an update that came meanwhile would
+    // leave that update unpaid, and is not written.
+    assert!(!w.site.store.channel_closing(&payer.id(), 5, "{}", "00").unwrap());
+    assert_eq!(kept(&w, &payer).state, store::OPEN);
+
     // The payer asks for it to be closed: the exit takes it to the mint,
-    // and its share into the wallet.
+    // and its share into the wallet. Asked once: again changes nothing.
     let asked = post(&w.site, caller(), &json!({ "channel": payer.id(), "close": true })).await.unwrap();
     assert_eq!(asked["state"], "open");
+    assert!(!w.site.store.channel_ask(&payer.id()).unwrap());
     through(&w).await;
     let closed = kept(&w, &payer);
     assert_eq!((closed.state.as_str(), closed.arrived), (store::COLLECTED, 6));
@@ -301,6 +308,23 @@ async fn only_a_channel_this_exit_takes_is_opened() {
     other.opens(&w, 0).await.unwrap();
     let third = Payer::locks(&w, 64).await;
     assert_eq!(third.opens(&w, 0).await, Err(Fault::TooMany));
+    // Counted where it is kept, too: requests at once do not each find room.
+    let new = NewChannel {
+        id: &third.id(),
+        buyer: caller(),
+        mint: &w.mint,
+        params: "{}",
+        funding: "[]",
+        capacity: 64,
+        expiry: 0,
+        closes: 0,
+        target: None,
+        signature: None,
+    };
+    assert!(!w.site.store.channel_open(&new, FOR_ONE, IN_ALL, 0).unwrap());
+    assert!(
+        !w.site.store.channel_open(&NewChannel { buyer: "fd77::8".parse().unwrap(), ..new }, FOR_ONE, 2, 0).unwrap()
+    );
     // The same sent again is the same channel, to its payer alone.
     assert_eq!(good.opens(&w, 0).await.unwrap()["channel"], good.id());
     assert_eq!(post(&w.site, "fd77::8".parse().unwrap(), &good.opening(0)).await, Err(Fault::NoChannel));
@@ -387,6 +411,9 @@ async fn a_channel_is_taken_to_the_mint_when_it_is_time() {
     assert_eq!((ended.state.as_str(), ended.arrived), (store::EMPTY, 0));
     assert_eq!(leaving.takes_its_share(&view(&w.site, &ended, None)).await, 64);
     assert_eq!(w.holds().await, 11);
+    // Nothing is kept at hand of a channel that ended, however it ended.
+    round(&w.site).await;
+    assert!(w.site.desk.as_ref().unwrap().channels.known().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -233,11 +233,23 @@ async fn run() -> Result<(), String> {
     #[cfg(feature = "channels")]
     tokio::spawn(channels::keep(site.clone()));
     #[cfg(not(feature = "channels"))]
-    if !site.config.channel_mints.is_empty() {
-        eprintln!(
-            "fips-exit-payd: CHANNEL_MINTS is set, and this build takes no payment channels: none is offered \
-             (build with --features channels)"
-        );
+    {
+        if !site.config.channel_mints.is_empty() {
+            eprintln!(
+                "fips-exit-payd: CHANNEL_MINTS is set, and this build takes no payment channels: none is offered \
+                 (build with --features channels)"
+            );
+        }
+        // Channels an earlier build opened are money that only a build
+        // which takes channels collects.
+        match site.store.channels_left() {
+            0 => {}
+            left => eprintln!(
+                "fips-exit-payd: {left} PAYMENT CHANNEL(S) ARE OPEN, AND THIS BUILD TAKES NONE TO THE MINT: what is \
+                 this exit's in them is lost when they expire. Install the build that takes channels \
+                 (./install.sh channels) until they are closed"
+            ),
+        }
     }
     tokio::spawn(admin::serve(admin, site.clone()));
     // With --listen, which tests use, a peer from anywhere is talked to.

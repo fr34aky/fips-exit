@@ -514,11 +514,13 @@ fips-exit channels                          # what was found of each mint, and t
   opens two channels of a few sat with itself, from its own wallet, and
   tries what must not work (spending what is locked with one signature,
   taking it back early) and what must (closing with both signatures,
-  taking it back after the expiry). That takes about two minutes, costs
+  taking it back after the expiry). That takes two to three minutes, costs
   what the mint takes in fees, and needs the wallet to hold 64 sat at that
   mint: until it does, `fips-exit channels` says so and no channel is
-  taken. A mint that passed is tested again when it calls itself another
-  version; one that failed, a day later. The exit's advert and its terms
+  taken. Only what the mint itself says counts: a test during which the
+  mint was not heard, or that took too long, is not made, and made again
+  within the hour. A mint that passed is tested again when it calls itself
+  another version; one that failed, a day later. The exit's advert and its terms
   say `channel` only where a mint has passed.
 - **A channel lasts two hours at the least and a week at the most**, by
   its payer's choice. The exit takes it to the mint at half its life,
@@ -538,6 +540,13 @@ fips-exit channels                          # what was found of each mint, and t
   payer took everything back after the expiry (the mint was away for
   hours, or this machine was) is written to the journal as `LOST`, with
   what was the exit's share. The bytes it bought were carried.
+- **Channels that are open are money, whatever the config says now.**
+  Taking a mint out of `CHANNEL_MINTS` opens no new channel there, and
+  those that are open are still taken to the mint. A payment service
+  installed without channels (`./install.sh`) cannot do that: it says so
+  in capitals when it starts and finds any, and what is the exit's in them
+  is lost at their expiry unless the build that takes channels is put
+  back.
 
 A client talks to it with JSON, from the address it is carried at:
 

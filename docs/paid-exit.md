@@ -500,7 +500,40 @@ It is built last, for these reasons, all as of 2026-11-27.
 
 So: the code sits behind a build feature that is off by default. It is
 pinned to one exact revision, which the terms name, and a client that has a
-different one does not open a channel. The exit offers channels only for
+different one does not open a channel. That revision is the draft's own:
+the commit of pull request 296 of 2026-11-06 (`0b8830630f61`), in its
+ordinary way to commit, which asks nothing new of a mint. Its other way
+("rerandomized") needs a mint extension that is itself a proposal (pull
+request 463), and is refused.
+
+**The draft is implemented here, in `payd/channel`, and neither of the two
+libraries is used.** Upstream's is 34 000 lines that say of themselves that
+they are early alpha, and it is built on its author's fork of the Cashu
+library, pinned by commit: every build of the payment service would fetch
+that fork, with the feature on or off, and a service that holds a wallet
+would have two Cashu libraries in it. nostr-vpn's is a revision behind.
+What a channel needs of both ends is small beside that (how its name, its
+outputs and its keys follow from its parameters, what is signed, what is
+checked), and the draft comes with vectors for every step of it, to the
+hash of what a closing swap's signatures are of. `payd/channel` is that,
+some 600 lines on the Cashu library the wallet is of: the blind signature's
+arithmetic and its proofs (NUT-12) stay that library's. Its tests are the
+draft's vectors, and a real mint, which is asked what it says to each of a
+channel's swaps. Upstream's source was read where the draft leaves
+something open: a key whose point is odd is negated before it is hidden, as
+a BIP-340 signature does, and a fee of a whole unit or more for an input,
+at which the draft's least funding can be too little, is not something
+upstream takes at all; here the next amount that covers the capacity is
+locked.
+
+What that mint says, as of the Cashu library 0.18.3: before the expiry it
+lets neither end spend what is locked alone, nor the payer's key for
+afterwards; it takes the closing swap with both signatures, once; after the
+expiry the payer alone takes everything back. **After the expiry it still
+takes the closing swap too**, while what is locked is unspent: a payee that
+is late is in a race, not locked out, and is not to count on it.
+
+The exit offers channels only for
 mints it does not run, and only after it has opened and closed a channel of a
 few satoshi with itself at that mint, both ways out, for that version of the
 mint. It begins collecting at half the channel's lifetime, twelve hours at
@@ -577,7 +610,7 @@ and `SECURITY-REVIEW.md`.
 | 7 | **Done.** Paying out and sweeping: a token or a paid invoice on the operator's word, the wallet sent on to the operator's Lightning address above a threshold, a cap from which nothing is sold, and everything that leaves written down first. |
 | 8 | **Done.** On-chain: an address of the mint's in an order that is its buyer's alone; what is confirmed there buys at the package's rate as it arrives, until the order's end, which the page shows beside the address. |
 | 9 | **Done.** `fips-exit-pay`, a command line for a Linux node that buys: the terms, a package by token, invoice or on the chain, its order and its key, and who is in it. It holds no money, keeps the orders it made and the key in a file of its user's, and shows nothing to be paid that the exit's own terms do not name. Not in it: finding exits, and the tunnel. |
-| 10 | Channels. |
+| 10 | Channels, in three steps. **Done:** what both ends of a channel compute (`payd/channel`), by the draft's vectors and against a real mint; it is built into no program yet. To come: the exit takes payment by channel, behind its build feature; then a Linux node pays by one. |
 
 The tests for the payment phases run against a real Cashu mint started
 inside the test, with a Lightning backend that pays itself
@@ -603,14 +636,18 @@ Each has the answer this design assumes until someone says otherwise.
   local attacker who can write the wallet's files has the wallet.
 - **A shop on the clearnet.** Not now. Off the mesh a buyer has no address
   that proves who it is.
-- **Which channel revision**, decided when that phase starts.
+- **Which channel revision:** decided, see *Channels*. The draft's commit
+  of 2026-11-06, implemented here against its vectors.
 
 ## Sources
 
 Read on 2026-11-27. Nothing was compiled against them.
 
 - Spilman channels: <https://github.com/cashubtc/nuts/pull/296>,
-  <https://github.com/SatsAndSports/cashu_spilman_channels>
+  <https://github.com/SatsAndSports/cashu_spilman_channels>. Read again on
+  2026-11-28, both unchanged since 2026-11-06: the draft at `0b8830630f61`,
+  whose vectors `payd/channel` is tested by, and upstream at `78f71cba84`,
+  read and not built.
 - nostr-vpn's paid exits: <https://github.com/mmalmi/nostr-vpn>
   (`docs/protocol.md`, `crates/nostr-vpn-core/src/paid_routes/`)
 - The wallet library: <https://github.com/cashubtc/cdk> (0.18.3)

@@ -707,7 +707,9 @@ accounts and `ACCESS=paid`, the advert, the payment service, packages and
 their keys, packages sold for Cashu tokens, for Lightning invoices and for
 bitcoin on the chain, paying out of the wallet with a limit on what it
 holds, and a command line for a Linux node that buys, all above. To come:
-pay-as-you-go channels.
+pay-as-you-go channels. Their first step is here and built into no program
+yet: `payd/channel`, what the two ends of a Cashu Spilman channel compute,
+by one revision of its draft.
 
 ## Test
 
@@ -769,6 +771,14 @@ does with an answer that is not an exit's, an invoice that asks for another
 amount than the price, text that would write to the terminal, and a lost
 answer is tested against a stand-in, and what it buys is tested against the
 payment service itself and that mint, in the service's own tests.
+`payd/channel` is what the two ends of a payment channel compute alike, by
+one revision of the draft (`docs/paid-exit.md`, *Channels*): it is tested
+by the draft's own vectors, to the hash of what a closing swap's signatures
+are of, and against that mint, which is asked what it says to each of a
+channel's swaps: that it lets nobody spend alone what is locked before the
+expiry, takes the closing swap with both signatures once, gives each end
+its share for that end's key only, and gives the payer everything back
+after the expiry.
 
 The fourth is the script's side of the advert: the signature against the
 vectors of BIP-340, the tags against the same file of cases, and the

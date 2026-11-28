@@ -1,0 +1,26 @@
+[package]
+name = "fips-exit-channel"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A Cashu Spilman payment channel as one revision of its draft describes it: what both of its ends compute, and nothing that talks to anyone"
+
+# What the two ends of a channel have to compute alike, to the byte: the
+# exit's payment service and whoever pays it. Nothing here opens a
+# connection or keeps anything.
+[dependencies]
+# The Cashu types and the blind signature's arithmetic: none of that is
+# written here. The version the wallet library is of, exactly.
+cashu = { version = "=0.18.3", default-features = false, features = ["wallet"] }
+# SHA-256, HMAC and the curve, in the version the Cashu library has them.
+bitcoin = { version = "0.32", default-features = false, features = ["std"] }
+# A channel's parameters, and a Cashu secret, are JSON.
+serde_json = "1"
+
+[dev-dependencies]
+# A real mint, started inside a test: what a mint says to a channel's swaps
+# is what the channel is for.
+fips-exit-test-mint = { path = "../test-mint" }
+cdk = { version = "=0.18.3", default-features = false, features = ["wallet"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

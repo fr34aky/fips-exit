@@ -7,6 +7,12 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-29
+
+The first release. What fips-exit does is in the [README](https://github.com/fr34aky/fips-exit#readme);
+this is what came
+with releasing it.
+
 ### Added
 
 - Releases: a tag `vX.Y.Z` on `main` publishes the exit built for Linux on
@@ -15,4 +21,5 @@ its version, and that section becomes the release's notes
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/commits/main
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.1.0

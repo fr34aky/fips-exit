@@ -1,8 +1,9 @@
 # Changelog
 
 What changed in each release of fips-exit. The newest is at the top; what is
-on `main` and not released yet is under [Unreleased], and becomes a release's
-notes when it is tagged (`.github/workflows/release.yml`).
+on `main` and not released yet is under [Unreleased]. A release moves it under
+its version, and that section becomes the release's notes
+(`.github/workflows/release.yml`).
 
 ## [Unreleased]
 

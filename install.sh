@@ -17,9 +17,20 @@
 set -eu
 cd "$(dirname "$0")"
 release=false
-[ -x ./fips-exitd ] && [ -x ./fips-exit-payd ] && [ -x ./fips-exit-pay ] && release=true
+if [ ! -f ./Cargo.toml ]; then
+  release=true
+  for program in fips-exitd fips-exit-payd fips-exit-pay fips-exit; do
+    [ -f "./$program" ] && [ -x "./$program" ] || {
+      echo "./$program is missing or not executable: unpack the whole release with tar xzf" >&2
+      exit 1
+    }
+  done
+fi
 no_channels() {
-  echo "this release is built without payment channels: build from a checkout (git clone https://github.com/fr34aky/fips-exit)" >&2
+  version=$(./fips-exitd --version 2>/dev/null | cut -d' ' -f2)
+  echo "this release is built without payment channels: build from a checkout of the same version," >&2
+  echo "  git clone --branch v$version https://github.com/fr34aky/fips-exit" >&2
+  echo "(https://github.com/fr34aky/fips-exit/blob/main/docs/channels.md)" >&2
   exit 2
 }
 if [ "${1:-}" = client ]; then

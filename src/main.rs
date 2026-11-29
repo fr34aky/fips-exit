@@ -1792,7 +1792,8 @@ fn run() -> Result<(), String> {
 
 fn main() {
     // What is installed, for whatever installs and updates the exit (fips-ui, a
-    // shell): the version of the release, the same for every program in it.
+    // shell): Cargo.toml's version, which a release's tag has to match
+    // (release.yml). The payment service's crates keep versions of their own.
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
         println!("fips-exitd {}", env!("CARGO_PKG_VERSION"));
         return;

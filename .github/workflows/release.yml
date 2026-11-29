@@ -1,17 +1,24 @@
 # Releases are driven by tags: pushing an annotated tag vX.Y.Z on a commit of
 # main runs the checks of build.yml on that commit and, when they pass, builds
 # the exit for Linux on x86_64 and aarch64 and publishes the GitHub release.
-#   set version = "0.2.0" in Cargo.toml's [package], commit
-#   git tag -a v0.2.0 -m "fips-exit 0.2.0" && git push origin main v0.2.0
+# The commit that is tagged comes through a PR like any other (main is
+# protected), and in it:
+#   version = "0.2.0" in Cargo.toml's [package], and Cargo.lock to match
+#     (cargo update -p fips-exitd --offline);
+#   CHANGELOG.md's [Unreleased] entries moved under "## [0.2.0] - <date>".
+# Once it is merged:
+#   git tag -a v0.2.0 -m "fips-exit 0.2.0" <the merged commit> && git push origin v0.2.0
 # Each archive holds what install.sh installs, built: fips-exitd,
 # fips-exit-payd, fips-exit-pay, the script and the units, and install.sh,
 # which installs them without building when it finds them beside it. The
 # payment service is built without channels, as an install is unless asked.
 # SHA256SUMS lists every archive; fips-ui checks it before it installs one.
 #
-# The notes are CHANGELOG.md's [Unreleased] section (GitHub's generated notes
-# when it is empty); afterwards that section is moved under the new version on
-# main. A tag with a pre-release suffix (v0.2.0-rc.1) becomes a pre-release.
+# The notes are CHANGELOG.md's section of the version, as of the tagged commit
+# (GitHub's generated notes when there is none). A tag with a pre-release
+# suffix (v0.2.0-rc.1, and the same version in Cargo.toml) becomes a
+# pre-release. Which release is the latest GitHub decides by version, so a fix
+# on an older line does not become what fips-ui offers as the update.
 name: release
 
 on:
@@ -32,7 +39,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, 2026-07-17
         with: { fetch-depth: 0 }
       - id: tag
-        name: its format, on main, the same as Cargo.toml's, not released yet
+        name: its format, on main, the same as Cargo.toml's and Cargo.lock's, not released yet
         env:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
@@ -44,7 +51,10 @@ jobs:
           [[ $(git cat-file -t "refs/tags/$TAG") == tag ]] || { echo "::error::$TAG is a lightweight tag; use git tag -a"; exit 1; }
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::$TAG is not on main"; exit 1; }
           cargo_version=$(sed -nE '/^\[package\]/,/^\[/{s/^version = "([^"]+)"/\1/p}' Cargo.toml)
-          [[ "$cargo_version" == "$version${pre}" || "$cargo_version" == "$version" ]] || { echo "::error::Cargo.toml says $cargo_version, the tag says $version$pre"; exit 1; }
+          [[ "$cargo_version" == "$version$pre" ]] || { echo "::error::Cargo.toml says $cargo_version, the tag says $version$pre"; exit 1; }
+          # Every build is --locked: a lockfile behind Cargo.toml would fail them all, after the checks.
+          lock_version=$(awk '/^name = "fips-exitd"$/{f=1;next} f&&/^version = /{gsub(/"/,"",$3);print $3;exit}' Cargo.lock)
+          [[ "$lock_version" == "$cargo_version" ]] || { echo "::error::Cargo.lock says fips-exitd $lock_version, Cargo.toml $cargo_version: cargo update -p fips-exitd --offline, and commit it"; exit 1; }
           if gh release view "$TAG" >/dev/null 2>&1; then echo "::error::release $TAG exists already"; exit 1; fi
           echo "version=$version$pre" >> "$GITHUB_OUTPUT"
           echo "prerelease=$([[ -n "$pre" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
@@ -106,50 +116,20 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, 2026-07-17
-        with: { ref: main, fetch-depth: 0 }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2, 2026-10-07
         with: { path: dist, merge-multiple: true }
       - name: checksums
         run: cd dist && sha256sum -- *.tar.gz > SHA256SUMS && cat SHA256SUMS
-      - name: the notes, from [Unreleased]
+      - name: the notes, from the version's section of CHANGELOG.md
         run: |
-          # The section as of the tagged commit: from "## [Unreleased]" to the
+          # The section as of the tagged commit: from "## [<version>]" to the
           # next heading or the link definitions at the end of the file.
-          git show "$GITHUB_SHA:CHANGELOG.md" | awk '/^## \[Unreleased\]/{f=1;next} /^## \[|^\[Unreleased\]:/{f=0} f' > notes.md
-          if grep -q '[^[:space:]]' notes.md; then echo "notes=file" >> "$GITHUB_ENV"; else echo "notes=generated" >> "$GITHUB_ENV"; fi
+          git show "$GITHUB_SHA:CHANGELOG.md" | awk -v h="## [$VERSION]" 'index($0, h) == 1 {f=1;next} /^## \[|^\[Unreleased\]:/{f=0} f' > notes.md
+          if grep -q '[^[:space:]]' notes.md; then echo "notes=file" >> "$GITHUB_ENV"; else echo "notes=generated" >> "$GITHUB_ENV"; echo "::warning::CHANGELOG.md has no section for $VERSION; the notes are GitHub's"; fi
           cat notes.md
       - name: publish
         run: |
           args=(--verify-tag --title "fips-exit $VERSION")
           [[ "$notes" == file ]] && args+=(--notes-file notes.md) || args+=(--generate-notes)
-          [[ "$PRERELEASE" == true ]] && args+=(--prerelease) || args+=(--latest)
+          [[ "$PRERELEASE" == true ]] && args+=(--prerelease)
           gh release create "$TAG" "${args[@]}" dist/*
-      - name: move [Unreleased] under the new version on main
-        if: env.PRERELEASE == 'false'
-        run: |
-          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "$GITHUB_SHA^" 2>/dev/null || true)
-          python3 -I - "$VERSION" "$prev" <<'PY'
-          import re, sys, datetime
-          version, prev = sys.argv[1], sys.argv[2]
-          p = 'CHANGELOG.md'; s = open(p).read()
-          if f'## [{version}]' in s:
-              sys.exit(0)
-          m = re.search(r'^## \[Unreleased\]\n(.*?)(?=^## \[|^\[Unreleased\]:)', s, flags=re.S | re.M)
-          if m is None or m.group(1).strip() != open('notes.md').read().strip():
-              print(f'::warning::[Unreleased] changed since {version} was tagged; move its entries under {version} by hand')
-              sys.exit(0)
-          today = datetime.date.today().isoformat()
-          s = s.replace('## [Unreleased]\n', f'## [Unreleased]\n\n## [{version}] - {today}\n', 1)
-          base = 'https://github.com/fr34aky/fips-exit'
-          s = re.sub(r'^\[Unreleased\]: .*$', f'[Unreleased]: {base}/compare/v{version}...HEAD'
-                     + (f'\n[{version}]: {base}/compare/{prev}...v{version}' if prev else f'\n[{version}]: {base}/releases/tag/v{version}'),
-                     s, count=1, flags=re.M)
-          s = re.sub(r'\n{3,}', '\n\n', s)
-          open(p, 'w').write(s)
-          PY
-          git diff --quiet && exit 0
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -qam "Changelog: $VERSION"
-          for _ in 1 2 3; do git push origin HEAD:main && exit 0; git pull -q --rebase origin main; done
-          echo "::warning::could not update CHANGELOG.md on main; move [Unreleased] under $VERSION by hand"

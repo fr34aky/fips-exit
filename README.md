@@ -123,7 +123,9 @@ boundaries are, what is known to be missing, and which design choices are
 deliberate. Say in the PR how the change was verified, and what was not.
 
 A change worth a line in the notes adds it under `[Unreleased]` in
-[`CHANGELOG.md`](CHANGELOG.md). A release is a tag: set `version` in
-`Cargo.toml`, commit, then `git tag -a vX.Y.Z -m "fips-exit X.Y.Z" && git
-push origin main vX.Y.Z`. `release.yml` runs the checks on the tagged
-commit, builds, and publishes the release with `[Unreleased]` as its notes.
+[`CHANGELOG.md`](CHANGELOG.md). A release is a PR that sets `version` in
+`Cargo.toml` (and `cargo update -p fips-exitd --offline` for `Cargo.lock`)
+and moves `[Unreleased]` under `## [X.Y.Z] - <date>`, then a tag on the
+merged commit: `git tag -a vX.Y.Z -m "fips-exit X.Y.Z" <commit> && git push
+origin vX.Y.Z`. `release.yml` runs the checks on it, builds, and publishes
+the release with that section as its notes.

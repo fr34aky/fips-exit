@@ -79,12 +79,16 @@ pull request:
 ```
 
 `--prune` deletes only the fork's `ngit/…` branches whose pull request is no
-longer open or a draft.
+longer open or a draft, and nothing when Nostr gives no open pull request at
+all (a relay that did not answer looks the same).
 
-It never pushes to fr34aky/fips-exit itself: a branch there would run as a
-same-repository pull request, without the approval outside contributions
-need. It opens no GitHub pull request either; read what the branch does to
-`.github/` first (the script says when it changes it), then:
+It never pushes to fr34aky/fips-exit itself, nor to its Nostr remote, which
+pushes to GitHub too: a branch there would run as a same-repository pull
+request, with a write-scoped token and the repository's environments; from a
+fork it gets a read-only token and neither. It opens no GitHub pull request
+either. One you open yourself is not held for the approval outside
+contributors need, so read what the branch does to `.github/` first (the
+script says when it changes it), then:
 
 ```sh
 gh pr create --repo fr34aky/fips-exit --head <fork owner>:<branch> \

@@ -95,6 +95,8 @@ jobs:
           install -m 644 fips-exit.service fips-exit-advert.service fips-exit-advert.timer fips-exit-payd.service fips-exit-client.service client.conf.example LICENSE README.md "dist/$name/"
           # What is packed is what was tagged: the daemon says the tag's version.
           [[ $("dist/$name/fips-exitd" --version) == "fips-exitd $VERSION" ]] || { echo "::error::fips-exitd --version says $("dist/$name/fips-exitd" --version)"; exit 1; }
+          # And the client, which a node may have alone (client/Cargo.toml).
+          [[ $("dist/$name/fips-exit-client" --version) == "fips-exit-client $VERSION" ]] || { echo "::error::fips-exit-client --version says $("dist/$name/fips-exit-client" --version): client/Cargo.toml's version is the tag's"; exit 1; }
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -r "dist/$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2, 2026-10-07

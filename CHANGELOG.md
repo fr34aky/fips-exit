@@ -7,6 +7,12 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- The repository is mirrored on Nostr (ngit), and `mirror-ngit-prs.sh`
+  brings pull requests opened there to a GitHub fork, so CI runs on them
+  (`docs/nostr-mirror.md`).
+
 ## [0.1.0] - 2026-11-29
 
 The first release. What fips-exit does is in the
@@ -20,9 +26,6 @@ releasing it.
   `SHA256SUMS`. Unpacked, its `install.sh` installs it without Rust.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
-- The repository is mirrored on Nostr (ngit), and `mirror-ngit-prs.sh`
-  brings pull requests opened there to a GitHub fork, so CI runs on them
-  (`docs/nostr-mirror.md`).
 
 [Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.1.0

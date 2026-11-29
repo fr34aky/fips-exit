@@ -50,6 +50,7 @@ const SIGNED: usize = 4096;
 #[cfg(target_os = "android")]
 static HERE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Each temporary file of a token has a name of its own.
+#[cfg(feature = "channels")]
 static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What keeps other writers out of `dir` while it is held.

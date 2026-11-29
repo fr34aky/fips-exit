@@ -7,6 +7,15 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+Exits are found where clients look, and clients look where exits publish:
+`ADVERT_RELAYS=default` names one list, a relay on the mesh first and six
+public relays after it, which `fips-exit-pay find` asks too, and fips2go
+from its release after 0.14.0. A client with no internet of its own, or on
+a network that public relays refuse, finds an exit through the relay on
+the mesh.
+
 ### Added
 
 - `ADVERT_RELAYS=default`, the relays clients ask, which change with
@@ -15,6 +24,21 @@ its version, and that section becomes the release's notes
   a network can keep from it, then six public relays. Relays may be named
   beside it, twelve in all. `fips-exit-pay find` asks the same list unless
   `--relays` names others, and takes `default` in it too.
+
+### Changed
+
+- `fips-exit advert` sends to a relay on the mesh only at the address that
+  follows from its npub, as `fips-exit-pay find` asks one: plain `ws://`
+  goes to nobody else. A relay written two ways is published to once.
+- `fips-exit-pay find` asks that list by default, which leaves out
+  `relay.damus.io` (it refused every WebSocket when the list was made):
+  an exit that publishes only there is not found by it any more. Exits
+  that followed the 0.2.0 docs (`relay.damus.io nos.lol offchain.pub`) are
+  still found on the other two; `ADVERT_RELAYS=default` is what to switch
+  to. `--relays` takes twelve relays instead of eight, and asks a relay
+  written two ways once.
+- The advert's unit gives a run ten minutes, for twelve relays one after
+  the other, and the script starts no relay after eight.
 
 ## [0.2.0] - 2026-11-29
 
@@ -76,6 +100,7 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.3.0
 [0.2.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.1.0

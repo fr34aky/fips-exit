@@ -10,6 +10,7 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/local/sbin/fips-exit advert
 # Twelve relays at most, one after the other, each with ten seconds to be
-# reached at each of its addresses and ten more to answer: a run that is
-# still going after this is stuck, and the next hour must not wait for it.
+# reached at each of its addresses and ten more to answer. The script starts
+# no relay after eight minutes (RUN_BUDGET); a run that is still going after
+# this is stuck, and the next hour must not wait for it.
 TimeoutStartSec=10min

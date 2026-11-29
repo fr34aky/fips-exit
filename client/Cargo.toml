@@ -1,0 +1,11 @@
+[package]
+name = "fips-exit-client"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The client's side of a fips exit: a node's or a program's internet traffic through an exit on the mesh"
+publish = false
+
+[dependencies]
+libc = "0.2"
+fips-exit-net = { path = "../net" }

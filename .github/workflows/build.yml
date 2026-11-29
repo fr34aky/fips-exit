@@ -32,8 +32,9 @@ jobs:
         run: |
           set -euo pipefail
           # Both derive a client's IPv4 address from its fips address, and a
-          # packet is admitted only when they agree. The daemon's own test
-          # holds the vectors; the script is checked against the same ones.
+          # packet is admitted only when they agree. The shared crate's test
+          # (net/src/lib.rs) holds the vectors; the script is checked against
+          # the same ones.
           python3 -I - <<'PY'
           import importlib.machinery, importlib.util, ipaddress
           loader = importlib.machinery.SourceFileLoader("fips_exit", "fips-exit")
@@ -51,11 +52,28 @@ jobs:
           print("script agrees with the contract vectors")
           PY
 
-      - name: daemon unit tests (admission, routing, the address contract)
-        run: cargo test --locked
+      - name: daemon unit tests (admission, routing, the address contract), and the client's
+        run: cargo test --locked --workspace
 
-      - name: release build
-        run: cargo build --release --locked
+      - name: release build (the exit's daemon and the client's)
+        run: cargo build --release --locked --workspace
+
+      - name: the client and what it shares with the exit, linted and formatted
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p fips-exit-client -p fips-exit-net --all-targets -- -D warnings
+          cargo fmt -p fips-exit-client -p fips-exit-net --check
+
+      - name: the client builds for the other systems it is meant for (docs/client.md)
+        run: |
+          set -euo pipefail
+          # Checked, not linked or run: their TUN, routes and firewall come
+          # with their phases, and until then the client says so there.
+          targets="x86_64-apple-darwin aarch64-apple-darwin x86_64-unknown-freebsd"
+          rustup target add $targets
+          for target in $targets; do
+            cargo check --locked -p fips-exit-client -p fips-exit-net --target "$target"
+          done
 
       - name: the advert's tags, the price and the payment service (payd)
         run: |

@@ -8,6 +8,13 @@ publish = false
 
 [dependencies]
 libc = "0.2"
+fips-exit-net = { path = "net" }
+
+# The exit's daemon is this package; the client and what both share are
+# members beside it. payd/ is a workspace of its own.
+[workspace]
+members = [".", "net", "client"]
+exclude = ["payd"]
 
 [profile.release]
 strip = true

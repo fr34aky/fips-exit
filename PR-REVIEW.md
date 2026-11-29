@@ -60,7 +60,8 @@ Do this before reading a single diff hunk.
 ### B. The change itself
 
 4. **The wire contract stays in step.** The inner IPv4 formula lives in
-   `src/main.rs`, in `fips-exit`, and in fips2go; the MSS values (1200 for
+   `net/src/lib.rs` (for `fips-exitd` and `fips-exit-client`), in
+   `fips-exit`, and in fips2go; the MSS values (1200 for
    IPv4, 1180 for IPv6) live here and in fips2go. A PR that changes one
    place changes all of them or explains why not. CI holds the daemon and
    the script to the same test vectors. The tags of an exit's advert and the

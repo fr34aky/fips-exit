@@ -1,0 +1,171 @@
+# Buying from a Linux node
+
+`fips-exit-pay` buys and manages packages at somebody's paid exit, from a
+Linux fips node.
+
+## Set up
+
+```sh
+./install.sh client                              # fips-exit-pay alone
+fips-exit-pay terms npub1…                       # what the exit costs
+fips-exit-pay buy npub1… 1gb --invoice           # a Lightning invoice, with a QR code
+```
+
+The tunnel itself is the kernel's `ip6tnl`: the commands are in
+`test/netns.sh` ([Running an exit](running-an-exit.md), *What the operator
+and the client should know*, has the settings).
+
+## In detail
+
+`fips-exit-pay` is the other side of the payment service: a command for a
+Linux node that wants to use somebody's paid exit. It asks the exit's
+service over the mesh what the exit's page asks it, as the node it runs on.
+It needs no root and holds no money: a token is yours, from a wallet of
+your own, and an invoice or an address is paid from one. (A build that
+pays by channel does hold money: *Paying by channel*, below.)
+
+```sh
+./install.sh client      # builds and installs fips-exit-pay, and nothing else
+```
+
+```sh
+fips-exit-pay terms npub1…                       # what the exit costs, and what this node has there
+fips-exit-pay buy npub1… 1gb --invoice           # a Lightning invoice, shown with a QR code; waits until it is paid
+fips-exit-pay buy npub1… 1gb --onchain           # an address on the chain, the same way
+fips-exit-pay buy npub1… 1gb --token-file t.txt  # a Cashu token of a mint the exit takes (- : from standard input)
+fips-exit-pay buy npub1… 1gb --invoice --add     # added to the package whose key is kept, not a new one
+fips-exit-pay order npub1… --wait                # what became of the last order made here (or of one that is named)
+fips-exit-pay package npub1…                     # the package: what is left, until when, who is in it
+fips-exit-pay key npub1…                         # its key, to give to another device of yours
+fips-exit-pay join npub1… --key-file key.txt     # on that device: put it into the package the key opens
+fips-exit-pay remove npub1… npub1other…          # take a member out
+fips-exit-pay leave npub1…                       # take this node out of the package it is in
+```
+
+- **The exit is named by its npub**, which is its name on the mesh
+  (`<npub>.fips`) and the way to it. The command resolves that name as
+  anything on the node does, through fips, and asks only if it comes out as
+  the address that follows from the npub: the mesh carries a connection
+  to that address to the holder of that key and to nobody else. So there
+  is no TLS, and none is missing. `--connect <address>:<port>` names the
+  address by hand instead, and then nothing but you says who answers
+  there.
+- **What it checks before it shows you something to pay**, when it is
+  bought and whenever `order` shows it again: that the terms are of the
+  kind it knows; that who answers says it is the exit you named; that the
+  order is for the price that was written down when it was made (the
+  price the exit's terms named then); that an invoice asks for exactly
+  that many sat (it reads the amount out of the invoice); and that an
+  address is written as one. If one of them does not hold, nothing is
+  shown. An order that has ended by this node's clock while the exit says
+  it can be paid is shown with a warning: one of the two clocks is wrong.
+  It cannot check whom an invoice or an address pays: that is the exit's
+  word, and its mint's.
+- **A token is read from a file or from standard input**, not from the
+  command line, which other users of the machine can read. The same token
+  sent again is the same purchase, so when an answer is lost the command
+  sends it again by itself; if it still does not know, it ends with 3 and
+  running the same again is safe.
+- **What it keeps**: `~/.local/state/fips-exit-pay/<npub>.json` (or under
+  `$XDG_STATE_HOME`; `--state <dir>` for another place), a file that is
+  yours alone, with the orders made at that exit and the keys of the
+  packages bought or used there. An order paid by invoice or on the chain
+  is found again by its name only, and a package is managed by its key
+  only: the exit tells neither to a node that has lost it. Whoever reads
+  the file manages the packages. A key is printed when it is first had,
+  too. The package last bought or used is the one the commands mean;
+  `--package <id>` means another whose key is kept. A file there that the
+  command cannot read as its own is left as it is, and said.
+- A package's key is asked for by itself when the command has waited for
+  an invoice or an address and sees it paid: nobody was shown that key.
+  Asked about later, an order's key is not asked for by itself, since a
+  key that is asked for replaces the one before, which another device of
+  yours may hold: `key --new` does it when you say so.
+- Waiting ends by itself, with 3, when the exit has not answered sixty
+  times in a row, or an order is still not decided an hour after its end.
+  The order stays, and `order` asks again.
+- For a program: `--json` prints the exit's own answers, a line each. The
+  command ends with 0 when it is done, 1 when the exit refused or it
+  failed, 3 when it is not decided yet (an order that waits, a token whose
+  end is not known), 2 when it was asked wrongly.
+- Whatever an exit says is shown as plain words on one line: an exit's
+  name cannot move the cursor or hide what is next to it.
+- Not in it: finding exits (their adverts are on Nostr; the phone reads
+  them), and the tunnel itself, which is the kernel's.
+
+### Paying by channel
+
+At an exit that takes payment channels ([Paying as it goes](channels.md)) a
+node can pay for what it uses while it uses it. It rests on a draft, so
+only a build that asks for it does:
+
+```sh
+./install.sh client channels   # fips-exit-pay, built to pay by channel too
+```
+
+```sh
+fips-exit-pay channel npub1… open --token-file t.txt   # lock the token's ecash in a channel to the exit
+fips-exit-pay channel npub1… pay 20                    # pay 20 sat more through it: it buys bytes
+fips-exit-pay channel npub1… keep                      # pay as it is used, a little ahead, until it is used up
+fips-exit-pay channel npub1…                           # where the channel is
+fips-exit-pay channel npub1… close                     # end it: what is left comes home, as a token
+```
+
+- **`open` locks a token at its mint** so that the exit and this node can
+  spend it only together until the channel expires, and offers the
+  channel to the exit. The token is of a mint the exit takes channels at
+  (`terms` says which). The channel can pay what the token is worth less
+  the mint's fees, or `--sat <n>` at the most; it lasts 24 hours, or
+  `--hours <n>`. The exit closes a channel at half its life, twelve hours
+  at the most, so a day is the least that is open that long. `--add` has
+  what it pays buy bytes for the package whose key is kept; without it the
+  first payment makes a package, whose key is kept as `buy` keeps one.
+- **`pay` signs over that much more** of the channel to the exit, and the
+  exit gives bytes for it at its price. Nothing goes to the mint. `keep`
+  does the same by itself: whenever the package has less left than is to
+  be paid ahead (50 MB, or `--ahead <MB>`), or has run out of time, it
+  pays up to twice that, once every few seconds at the most, and it ends
+  when the channel is used up or the exit has closed it. What is left is
+  the exit's count, as with any package: `keep` checks that each payment
+  bought what the exit's price says and stops where it did not, but an
+  exit that counts more used than was used is paid for it, a step at a
+  time.
+- **`close` brings home what was not paid.** It asks the exit to take the
+  channel to the mint, waits for that, and swaps this node's share for
+  ecash like any other: a token, in a file beside what is kept
+  (`<npub>.<channel>.cashu`), which any Cashu wallet takes and which
+  `open` takes for the next channel. If the exit is gone, `close` says
+  when the channel expires; after that it takes back all of it without
+  the exit.
+- **This build holds money.** The channel's key and the proofs of what is
+  locked are in the file of what is kept for the exit, and so is the
+  token that came home of each of the last eight channels (one whose
+  token is in no file of its own is never dropped from there). Whoever
+  reads that file has them; if it is lost while a channel is under way, what the
+  channel had locked is lost with it. Everything is written there before
+  anything is sent, and everything that is not kept follows from the key:
+  when an answer of the mint's is lost, the same command again asks the
+  mint what it signed and goes on from there.
+- **The mint is asked from this node's own address**, over the internet
+  and over HTTPS, not over the mesh: it sees where a payer is, as it sees
+  any wallet. (A mint on this machine may be asked over plain HTTP: that
+  is for the tests.)
+- **What can be lost:** what was paid ahead and not used, if the exit
+  stops serving; and the use of what is locked until the channel expires,
+  if the exit never closes it. A channel the exit refuses after it was
+  locked (it takes two for an address) is in that second case: it is
+  said, with the time from which `close` takes it back. All of this holds
+  at a mint that is not the exit's own and that keeps a channel's locks,
+  which the payer cannot check: the exit says it tested the mint.
+- **What it checks:** that the exit takes channels as the same revision of
+  the draft has them; that the mint's keys are the keyset's they are said
+  to be; that the mint's signatures on what is locked prove themselves,
+  before the channel is offered; and, of what the exit says the mint
+  signed when it closed the channel, that the mint's key signed it. What
+  the exit says and cannot prove is asked of the mint instead.
+- `channel forget` sets aside what is kept of a channel that cannot be
+  ended (a token that turns out to be spent elsewhere, say), so that
+  another can be opened. It deletes nothing: the channel's key and proofs
+  stay in the file, under `channels`, however many channels end after it.
+  The command sets a channel aside by itself, in the same way, when the
+  mint says that nothing of it was ever locked.

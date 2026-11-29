@@ -301,7 +301,7 @@ IPv4 address derived from the client's fips address.
   two numbers each, in memory. Counting them by default, keeping the count
   of a client that was removed, writing counts to a file or the journal, or
   adding times or destinations to them, would each make a record of people
-  that the README says is not kept. The socket they are read over is root's.
+  that `docs/running-an-exit.md` says is not kept. The socket they are read over is root's.
 - **A reload losing the accounts.** `fips-exit add` and `remove` make the
   daemon read the list again; the accounts must be as they were afterwards.
 - **Misrouted replies.** A packet from the TUN delivered to a client other
@@ -664,8 +664,8 @@ IPv4 address derived from the client's fips address.
   stops, the wallet counts again) and it is not safe all the same: between
   one count and the next, with an answer of the mint's lost and a sender
   who spends the token elsewhere in that moment, what the mint signed for
-  the other wallet would pass for a payment. The README says one wallet for
-  a seed.
+  the other wallet would pass for a payment. `docs/selling-access.md` says one wallet
+  for a seed.
 - **Anyone can keep others from paying.** The mint is asked for every token
   that passes the checks made here, and a token that will be refused there
   costs its sender nothing to make; nor does asking for an invoice. So
@@ -784,15 +784,15 @@ IPv4 address derived from the client's fips address.
 - The daemon skips a bad line in the client list instead of refusing to
   start: a typo in one line must not cut off every other client.
 - `up` turns on IPv4 and IPv6 forwarding and leaves them on after `down`;
-  it sets `accept_ra=2` on an uplink that had 1. Both are stated in the
-  README.
+  it sets `accept_ra=2` on an uplink that had 1. Both are stated in
+  `docs/running-an-exit.md`.
 - The script's own nftables chains have policy accept. They only see traffic
   to and from the TUN, and each ends in an explicit verdict.
 - With `ACCESS=paid` the firewall is not a second lock in front of the
   daemon: it cannot know the members, so it admits the tunnel from the whole
   mesh and `Clients::admits` decides alone. The clients' whole ranges are
   routed to the TUN for the same reason, and the daemon drops what it finds
-  no client for. The README says what the mode opens.
+  no client for. `docs/accounts.md` says what the mode opens.
 - In paid mode the IPv6 route to the tunnel is for all of `fd00::/8`, and is
   looked at only for packets of connections that came out of the tunnel:
   those are marked there, with one bit of the connection mark. Looked at
@@ -853,8 +853,8 @@ IPv4 address derived from the client's fips address.
 - The control socket speaks lines of words, not JSON: a JSON parser written
   by hand has no place in a root daemon with one dependency.
 - A member is counted before the firewall decides, so a packet to a
-  destination the exit refuses is counted and then dropped. The README says
-  so.
+  destination the exit refuses is counted and then dropped. `docs/accounts.md`
+  says so.
 - An account's end is set, where its three numbers are only raised: it is a
   time somebody sold, and may be moved either way by whoever may write to the
   socket. The same command sent twice still changes nothing. A clock that

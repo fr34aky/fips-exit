@@ -1,0 +1,118 @@
+# Running an exit
+
+An exit for the devices you list: they send it their internet traffic over
+the mesh, and it forwards it from its own addresses.
+
+## Set up
+
+1. Have fips running on the machine, with its TUN (`fips0`), and Python 3,
+   iproute2, nftables and a Rust toolchain.
+2. Install and start the exit:
+
+   ```sh
+   ./install.sh
+   sudo systemctl enable --now fips-exit
+   ```
+
+3. Allow a device, by its npub (or its `fd…` address):
+
+   ```sh
+   sudo fips-exit add npub1…  alice-phone
+   ```
+
+4. On the device, enter the exit's npub as its exit node: in fips2go,
+   Overview → *Internet route*. The exit's npub is in `/etc/fips/fips.pub`.
+
+## Clients and settings
+
+```sh
+sudo fips-exit add npub1…  alice-phone   # allow a client (npub or fd… address)
+sudo fips-exit list
+sudo fips-exit remove alice-phone
+sudo fips-exit status
+```
+
+Changes apply at once; the daemon re-reads the list on SIGHUP, which the
+script sends. The list is `/etc/fips-exit/clients`. `/etc/fips-exit/config`
+takes `WAN=<interface>` (default: the interface of the default route),
+`MESH_IF=<interface>` (default `fips0`), `TUN=<name>` (default `fipsexit0`)
+`BLOCK_CIDRS=<networks>` (IPv4 or IPv6, space separated: further
+destinations no client may reach), `DNS_UPSTREAMS=<addresses>` (the
+resolvers the clients' lookups are forwarded to; default: the host's
+`/etc/resolv.conf`; `off` for no DNS at all) and `ACCESS=paid` (see
+[Accounts](accounts.md) and [Selling access](selling-access.md); default `allow-list`, the list alone). The daemon reads
+the last two when it starts: `sudo systemctl restart fips-exit` after
+changing them.
+
+On the client, enter this node's npub as the exit node. A direct fips link
+between client and exit (add the exit as a peer) keeps latency down; it is
+not required.
+
+## Counting
+
+`sudo fips-exit status` says how many packets and bytes the exit has carried
+since it started, for all clients together. Whose they were is not kept.
+
+With `CLIENT_COUNTS=on` in the config (and a restart, since the daemon reads
+it when it starts) the daemon also counts each client on the list: the bytes
+carried from it and to it. `status` then shows a line for each.
+
+- The counts are two numbers for a client, in the daemon's memory. They are
+  not written anywhere, hold no times and no destinations, and are read over
+  the daemon's socket, which is root's.
+- A client's count starts when it is put on the list or the daemon starts,
+  and is gone when the client is removed or the daemon stops.
+- The daemon counts or not as the config said when it started. `status` asks
+  the daemon, and says so when the config has changed since.
+- It is off unless you turn it on. An operator who counts should say so to
+  the people whose devices are on the list.
+
+## What the operator and the client should know
+
+- **The exit answers its clients' DNS.** A fips2go phone sends every lookup
+  to UDP port 53 on its exit's fips address, over the mesh, so that no name
+  leaves through the phone's own network. The daemon forwards a listed
+  client's query to the host's resolvers and returns the answer. Only listed
+  clients are answered, so it is not an open resolver for the mesh. It caches
+  nothing and validates nothing: it is as good as the resolver behind it,
+  which also sees the names (from the exit, not from the client). An answer
+  too large for one mesh packet is returned truncated; UDP only. At most 64
+  of one client's queries are being forwarded at a time, of 256 in all; one
+  more is dropped, and the client's resolver asks again.
+
+- **A client reaches the public internet and nothing else.** Not this host,
+  not another client, and not the uplink's own network: private and
+  unique-local ranges, link-local, carrier-grade NAT space, multicast and
+  the documentation ranges are refused as destinations in both families,
+  whatever interface they would leave by. On a home network the uplink is
+  also the LAN, so without this a client could open the router's admin page.
+  `BLOCK_CIDRS` adds to the list; nothing takes away from it. What is NOT
+  blocked yet is the uplink's own *public* address when the exit sits behind
+  a NAT router: from inside, that address is the router. If that matters,
+  put it in `BLOCK_CIDRS`.
+
+- The exit sees its clients' internet traffic as any VPN endpoint does, and
+  the internet sees the exit's address. Its operator may also count the
+  bytes each client moves (`CLIENT_COUNTS=on`, under *Counting* above); by default
+  that is not kept.
+- `fips-exit` adds its own nftables table and opens two firewalls it knows:
+  fips's own (a drop-in `fips.d/fips-exit.nft` admitting next-header 4, 41
+  and 44 from the clients' addresses; `FIPS_FIREWALL=` in the config to
+  leave it alone) and ufw (runtime rules in its before-chains, tagged
+  `fips-exit`; `ufw reload` drops them and `fips-exit up` restores them).
+  Any other host firewall that drops by default must allow that input on
+  the mesh interface and forwarding for the TUN device itself.
+- `up` turns on IPv4 and IPv6 forwarding, and sets `accept_ra=2` on the
+  uplink if it was 1, so an SLAAC uplink keeps its default route. `down`
+  leaves forwarding as it is.
+- Run a recent fips on the exit. A route through older nodes carries less
+  than 1280 bytes; the exit's fips then has to split its packets for that
+  route, which older versions do not do.
+- fips2go also ships an exit node of its own, a Docker container
+  (`exit-node/` there). It speaks the same contract and needs none of this
+  repository; the two differ in what they offer, not in what a client sends.
+- Other Linux fips nodes can be clients with the kernel's `ip6tnl`
+  (`mode any`, `encaplimit none`, remote = the exit's fips address; the
+  commands are in `test/netns.sh`). A kernel client cannot send a non-TCP
+  IPv6 packet over 1240 bytes, for the reason in
+  [How it works](how-it-works.md#packet-sizes).

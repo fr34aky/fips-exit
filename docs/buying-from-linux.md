@@ -13,7 +13,9 @@ fips-exit-pay buy npub1… 1gb --invoice           # a Lightning invoice, with a
 
 The tunnel itself is the kernel's `ip6tnl`: the commands are in
 `test/netns.sh` ([Running an exit](running-an-exit.md), *What the operator
-and the client should know*, has the settings).
+and the client should know*, has the settings). A client of this
+repository's own, for Linux, OpenWrt, FreeBSD and macOS, is designed in
+[the client's design](client.md).
 
 ## In detail
 

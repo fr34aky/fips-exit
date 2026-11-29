@@ -175,8 +175,9 @@ anything but `EXIT`.
 ## What to know
 
 - **An exit is found only where it published.** `fips-exit-pay find` asks
-  three public relays, or those named with `--relays`; an exit that
-  published elsewhere, or a relay this network does not reach, is not
+  the relays exits publish to by default (one on the mesh, which needs no
+  internet, and six public ones), or those named with `--relays`; an exit
+  that published elsewhere, or a relay this network does not reach, is not
   listed. Its npub, from its operator or another device, does as well.
 - **The exit sees your traffic**, as any VPN server does: what is not
   encrypted end to end can be read and changed there, and so can the names

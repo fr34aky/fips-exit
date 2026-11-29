@@ -53,6 +53,25 @@ pub const D_TAG: &str = "fips-exit";
 /// only adverts of a version it speaks itself.
 pub const VERSION: &str = "1";
 
+/// Where adverts are published and looked for unless someone says
+/// otherwise: what `default` stands for in an exit's `ADVERT_RELAYS`, what
+/// `fips-exit-pay find` asks, and what fips2go asks (from its release after
+/// 0.14.0). First a relay on the
+/// mesh, which a client reaches over fips without the internet, and which
+/// no public relay's limits on a network can keep from it; then public
+/// relays that took adverts when this list was made. A release may change
+/// it. The same list as `DEFAULT_RELAYS` in the `fips-exit` script (a test
+/// holds them equal).
+pub const DEFAULT_RELAYS: &[&str] = &[
+    "ws://npub1lx2m36mtzpvae7caw6tphqzhuyufg82y63p8lvd8n6nvkdkw0thq08hdpz.fips",
+    "wss://nos.lol",
+    "wss://offchain.pub",
+    "wss://relay.snort.social",
+    "wss://relay.nostr.net",
+    "wss://nostr.bitcoiner.social",
+    "wss://relay.primal.net",
+];
+
 /// The longest name and note, in characters.
 pub const MAX_NAME: usize = 40;
 pub const MAX_ABOUT: usize = 200;
@@ -615,6 +634,21 @@ mod tests {
         assert_eq!(amount_due_msat(1, 1), 1);
         assert_eq!(amount_due_msat(u64::MAX, MAX_PRICE), u64::MAX);
         assert_eq!(amount_due_msat(u64::MAX, 1), u64::MAX / BYTES_PER_GB + 1);
+    }
+
+    #[test]
+    fn the_default_relays_are_the_scripts() {
+        let script = include_str!("../../../fips-exit");
+        let start = script.find("\nDEFAULT_RELAYS = [").expect("DEFAULT_RELAYS in the script");
+        let body = &script[start..];
+        let listed: Vec<&str> = body[..body.find("\n]").unwrap()]
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.trim().strip_prefix('"')?.split('"').next())
+            .collect();
+        assert_eq!(listed, DEFAULT_RELAYS);
+        assert!(DEFAULT_RELAYS[0].starts_with("ws://npub1") && DEFAULT_RELAYS[0].ends_with(".fips"));
+        assert!(DEFAULT_RELAYS[1..].iter().all(|url| url.starts_with("wss://")));
     }
 
     #[test]

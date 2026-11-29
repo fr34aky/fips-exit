@@ -374,7 +374,7 @@ IPv4 address derived from the client's fips address.
     author. A relay is named `wss://` (TLS, with the Mozilla roots built
     in) or `ws://<npub>.fips` on the mesh, as the exit's publisher names
     them: its host is one of the characters of a name, it is resolved on
-    this side, and at most 8 are asked. One on the mesh, which has no TLS,
+    this side, and at most 12 are asked. One on the mesh, which has no TLS,
     is asked only at the address that follows from its npub, as `reach`
     asks an exit: a resolver that says it is elsewhere (fips not running,
     a search domain) gets it left out, not asked in clear. Each answers within ten seconds, in
@@ -639,8 +639,10 @@ IPv4 address derived from the client's fips address.
   are what its payment service says of itself, so that the two cannot
   differ: the script, which holds the key, must hold them to the advert's
   bounds and sign nothing that is out of them. And an advert sent anywhere the
-  operator did not name: publishing is by `ADVERT_RELAYS` alone, and the
-  timer is not enabled by the installer.
+  operator did not name: publishing is by `ADVERT_RELAYS` alone (`default`
+  in it stands for the list in the script, which a release can change; an
+  operator who wants no other relays names them instead), and the timer is
+  not enabled by the installer.
 - **Parsing the inner packet.** Out-of-bounds reads and length arithmetic in
   the two places that look inside a packet. A panic here is a remote
   denial of service for every client.

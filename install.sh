@@ -94,7 +94,7 @@ sudo install -m 644 fips-exit-advert.timer /etc/systemd/system/fips-exit-advert.
 sudo install -m 644 fips-exit-payd.service /etc/systemd/system/fips-exit-payd.service
 sudo systemctl daemon-reload
 echo "installed. Start with: sudo systemctl enable --now fips-exit"
-echo "To be found on Nostr: ADVERT_RELAYS in /etc/fips-exit/config, then"
+echo "To be found on Nostr: ADVERT_RELAYS=default in /etc/fips-exit/config, then"
 echo "  sudo systemctl enable --now fips-exit-advert.timer"
 echo "To sell access (ACCESS=paid and PRICE_MSAT_PER_GB in the config):"
 echo "  sudo systemctl enable --now fips-exit-payd"

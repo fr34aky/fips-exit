@@ -55,7 +55,8 @@ pub const VERSION: &str = "1";
 
 /// Where adverts are published and looked for unless someone says
 /// otherwise: what `default` stands for in an exit's `ADVERT_RELAYS`, what
-/// `fips-exit-pay find` asks, and what fips2go asks. First a relay on the
+/// `fips-exit-pay find` asks, and what fips2go asks (from its release after
+/// 0.14.0). First a relay on the
 /// mesh, which a client reaches over fips without the internet, and which
 /// no public relay's limits on a network can keep from it; then public
 /// relays that took adverts when this list was made. A release may change

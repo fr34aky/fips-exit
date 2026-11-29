@@ -56,7 +56,7 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   stops drops out of the lists within three hours; nothing takes the advert
   back sooner.
 - **`default`** is the list clients ask: `fips-exit-pay find`, and fips2go
-  unless its user changed it. It changes with releases, so an exit that
+  from its release after 0.14.0, unless its user changed it. It changes with releases, so an exit that
   says `default` publishes where the clients of its time look. Today it is
   a relay on the mesh,
   `ws://npub1lx2m36mtzpvae7caw6tphqzhuyufg82y63p8lvd8n6nvkdkw0thq08hdpz.fips`,

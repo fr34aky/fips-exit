@@ -250,6 +250,8 @@ class Relays(unittest.TestCase):
         self.assertEqual(x.parse_relays("wss://mine.example default wss://relay.damus.io"),
                          ["wss://mine.example", *x.DEFAULT_RELAYS])
         self.assertEqual(x.parse_relays("default, default"), x.DEFAULT_RELAYS)
+        # The same relay written another way is the same relay.
+        self.assertEqual(x.parse_relays("default wss://NOS.LOL/ wss://offchain.pub:443"), x.DEFAULT_RELAYS)
         # The mesh relay first, every one of them a relay, and room for more.
         self.assertTrue(x.DEFAULT_RELAYS[0].startswith("ws://npub1") and x.DEFAULT_RELAYS[0].endswith(".fips"))
         for url in x.DEFAULT_RELAYS:
@@ -776,6 +778,34 @@ class Command(unittest.TestCase):
         event = json.loads(out)
         self.assertIn(["country", "IS"], event["tags"])
         self.assertNotIn("name", [t[0] for t in event["tags"]])
+
+    def test_a_relay_on_the_mesh_gets_the_advert_at_its_npubs_address_only(self):
+        npub = x.DEFAULT_RELAYS[0][len("ws://"):-len(".fips")]
+        its = str(x.key_address(x.bech32_key(npub, "npub")))
+        connected = []
+
+        def connect(address, timeout=None):
+            connected.append(address)
+            raise OSError("not here")
+
+        def resolving(*addresses):
+            return lambda host, port, **_: [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", (a, port, 0, 0))
+                                            for a in addresses]
+        with unittest.mock.patch.object(x.socket, "create_connection", connect):
+            # Said to be somebody else's: not connected to at all.
+            with unittest.mock.patch.object(x.socket, "getaddrinfo", resolving("2001:db8::1")):
+                with self.assertRaisesRegex(x.AdvertError, "not the npub's address"):
+                    x.publish({}, x.DEFAULT_RELAYS[0])
+            self.assertEqual(connected, [])
+            # Not known: said so.
+            with unittest.mock.patch.object(x.socket, "getaddrinfo", side_effect=socket.gaierror("no name")):
+                with self.assertRaisesRegex(x.AdvertError, "is not known on this node"):
+                    x.publish({}, x.DEFAULT_RELAYS[0])
+            # The npub's address among others: that one, and only that one.
+            with unittest.mock.patch.object(x.socket, "getaddrinfo", resolving("2001:db8::1", its)):
+                with self.assertRaises(OSError):
+                    x.publish({}, x.DEFAULT_RELAYS[0])
+            self.assertEqual(connected, [(its, 80)])
 
     def test_one_relay_down_is_said_and_the_other_counts(self):
         relay = Relay(lambda e: [["OK", e["id"], True, ""]])

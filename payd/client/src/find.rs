@@ -66,6 +66,15 @@ pub struct Relay {
     pub tls: bool,
     pub host: String,
     pub port: u16,
+    /// What follows the host and port, `/` where nothing does.
+    pub path: String,
+}
+
+impl Relay {
+    /// What it is, however it was written: two names of one relay are one.
+    fn which(&self) -> (bool, &str, u16, &str) {
+        (self.tls, &self.host, self.port, &self.path)
+    }
 }
 
 /// `url` as a relay: `wss://host[:port][/path]`, or `ws://<npub>.fips…`.
@@ -112,7 +121,11 @@ pub fn relay(url: &str) -> Result<Relay, String> {
     match (tls, on_the_mesh) {
         (false, false) => not("a relay on the mesh is ws://<npub>.fips; any other is wss://"),
         (true, true) => not("a relay on the mesh is ws://, not wss://: fips encrypts already"),
-        _ => Ok(Relay { url: url.to_string(), tls, host, port }),
+        _ => {
+            let path = &rest[authority.len()..];
+            let path = if path.is_empty() { "/".to_string() } else { path.to_string() };
+            Ok(Relay { url: url.to_string(), tls, host, port, path })
+        }
     }
 }
 
@@ -401,11 +414,13 @@ fn described(advert: &Advert) -> String {
 
 /// `find [--country CC] [--free | --paid] [--relays "<url> ..."] [--json]`.
 pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
-    let relays: Vec<Relay> = named_relays(asked.value("--relays").unwrap_or("default"))
-        .into_iter()
-        .map(relay)
-        .collect::<Result<_, _>>()
-        .map_err(Stop::Usage)?;
+    let mut relays: Vec<Relay> = Vec::new();
+    for url in named_relays(asked.value("--relays").unwrap_or("default")) {
+        let named = relay(url).map_err(Stop::Usage)?;
+        if !relays.iter().any(|known| known.which() == named.which()) {
+            relays.push(named);
+        }
+    }
     if relays.is_empty() || relays.len() > MAX_RELAYS {
         return Err(Stop::Usage(format!(
             "--relays: one to {MAX_RELAYS} relays (default is {} of them)",
@@ -776,7 +791,10 @@ mod tests {
         let r = relay("wss://relay.damus.io").unwrap();
         assert_eq!((r.tls, r.host.as_str(), r.port), (true, "relay.damus.io", 443));
         let r = relay("wss://Relay.Example.org:7443/nostr?x=1").unwrap();
-        assert_eq!((r.host.as_str(), r.port), ("relay.example.org", 7443));
+        assert_eq!((r.host.as_str(), r.port, r.path.as_str()), ("relay.example.org", 7443, "/nostr?x=1"));
+        // One relay, however it is written.
+        assert_eq!(relay("wss://NOS.LOL").unwrap().which(), relay("wss://nos.lol:443/").unwrap().which());
+        assert_ne!(relay("wss://nos.lol/a").unwrap().which(), relay("wss://nos.lol/").unwrap().which());
         let r = relay(&format!("ws://{npub}.fips/")).unwrap();
         assert_eq!((r.tls, r.port), (false, 80));
         assert!(relay("wss://[2001:db8::1]:7000").is_ok());

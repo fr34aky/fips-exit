@@ -840,7 +840,8 @@ MAX_RELAYS = 12
 # on the mesh, which a client reaches without the internet and which no
 # public relay's limits on a network can keep from it; then public relays
 # that took adverts when this list was made. Held equal to DEFAULT_RELAYS in
-# payd/proto/src/lib.rs (which fips-exit-pay and fips2go read) by its tests.
+# payd/proto/src/lib.rs, which fips-exit-pay reads, by its tests; fips2go
+# asks the same from its release after 0.14.0.
 DEFAULT_RELAYS = [
     "ws://npub1lx2m36mtzpvae7caw6tphqzhuyufg82y63p8lvd8n6nvkdkw0thq08hdpz.fips",
     "wss://relay.damus.io",
@@ -1120,17 +1121,18 @@ def parse_relay(url):
 def parse_relays(text):
     """The relays named, in order and each once; `default` stands for
     DEFAULT_RELAYS, where it is written."""
-    urls = []
+    urls, seen = [], set()
     for word in text.replace(",", " ").split():
         for url in DEFAULT_RELAYS if word == "default" else [word]:
-            if url not in urls:
+            # Once each, however it is written: by what it is.
+            relay = parse_relay(url)
+            if relay not in seen:
+                seen.add(relay)
                 urls.append(url)
     if not urls:
         raise AdvertError("ADVERT_RELAYS is empty: name at least one relay to publish to, or default")
     if len(urls) > MAX_RELAYS:
         raise AdvertError(f"ADVERT_RELAYS: at most {MAX_RELAYS} relays (default is {len(DEFAULT_RELAYS)} of them)")
-    for url in urls:
-        parse_relay(url)
     return urls
 
 
@@ -1222,7 +1224,23 @@ def publish(event, url, timeout=RELAY_TIMEOUT):
     resolver: asking fips for `<npub>.fips` is also what tells fips whose
     address it is, without which it could not route there."""
     tls, host, port, path = parse_relay(url)
-    sock = socket.create_connection((host, port), timeout=timeout)
+    if host.endswith(".fips"):
+        # Plain ws, so only to the address that follows from the npub, which
+        # fips carries to that key's holder and to nobody else: a resolver
+        # that says it is elsewhere (fips not answering, a search domain)
+        # does not get the advert in clear.
+        its = key_address(bech32_key(host[: -len(".fips")], "npub"))
+        try:
+            said = {ipaddress.ip_address(info[4][0].split("%")[0])
+                    for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+        except OSError as error:
+            raise AdvertError(f"{host} is not known on this node: is fips running? ({error})") from None
+        if its not in said:
+            elsewhere = ", ".join(sorted(str(a) for a in said)) or "no address"
+            raise AdvertError(f"{host} is said to be at {elsewhere}, not the npub's address {its}: not sent there")
+        sock = socket.create_connection((str(its), port), timeout=timeout)
+    else:
+        sock = socket.create_connection((host, port), timeout=timeout)
     deadline = time.monotonic() + timeout
     try:
         if tls:

@@ -738,9 +738,10 @@ Each has the answer this design assumes until someone says otherwise.
   published to, and a network may not reach a given public relay (some
   refuse a whole address that many nodes ask from). Decided: a relay on the
   mesh first in the default list, which exits publish to and clients ask
-  over fips alone, and six public relays after it; the list is in the
-  `fips-exit` script and `payd/client/src/find.rs`, held equal, and in
-  fips2go.
+  over fips alone, and six public relays after it; the list is
+  `DEFAULT_RELAYS` in `payd/proto/src/lib.rs`, whose test holds the
+  `fips-exit` script's equal to it, and fips2go asks the same from its
+  release after 0.14.0.
 - **pfSense and NixOS.** pfSense owns `pf` and rewrites its rules; a
   network's mode there would be pfSense's own gateway and policy routing,
   driven through its configuration. NixOS declares its network; a module,

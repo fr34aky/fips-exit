@@ -460,7 +460,7 @@ ok "paid mode is refused while the daemon was not started for it"
 # As the unit starts it: the config as its environment, the socket in /run.
 kill $daemon_pid
 for i in 1 2 3 4 5 6 7 8 9 10; do ip link show fipsexit0 >/dev/null 2>&1 || break; sleep 0.2; done
-mkdir -m 750 /run/fips-exit
+mkdir -m 711 /run/fips-exit
 sock=/run/fips-exit/control.sock
 ACCESS=paid DNS_UPSTREAMS=8.8.8.2 "$daemon" --clients "$FIPS_EXIT_DIR/clients" --mesh-if fips0 --tun fipsexit0 2>>"$FIPS_EXIT_DIR/daemon.log" &
 daemon_pid=$!

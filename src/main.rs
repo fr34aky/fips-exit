@@ -1441,7 +1441,10 @@ fn share_with_group(path: &str, group: &str) {
         eprintln!("fips-exitd: no group {group}: the control socket is root's alone");
         return;
     };
-    let Ok(c_path) = std::ffi::CString::new(path) else { return };
+    let Ok(c_path) = std::ffi::CString::new(path) else {
+        eprintln!("fips-exitd: {path}: not a path: the control socket is root's alone");
+        return;
+    };
     let shared = unsafe { libc::chown(c_path.as_ptr(), u32::MAX, gid) == 0 && libc::chmod(c_path.as_ptr(), 0o660) == 0 };
     if !shared {
         let error = io::Error::last_os_error();
@@ -1452,16 +1455,15 @@ fn share_with_group(path: &str, group: &str) {
     }
     eprintln!("fips-exitd: the control socket is open to group {group}");
     let directory = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("/"));
-    if let Ok(meta) = std::fs::metadata(directory) {
-        use std::os::unix::fs::MetadataExt;
-        let passable = meta.mode() & 0o001 != 0 || (meta.gid() == gid && meta.mode() & 0o010 != 0);
-        if !passable {
-            eprintln!(
-                "fips-exitd: but group {group} cannot pass {}: RuntimeDirectoryMode=0711 in fips-exit.service \
-                 (install.sh puts it there)",
-                directory.display()
-            );
-        }
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(directory) {
+        Ok(meta) if meta.mode() & 0o001 != 0 || (meta.gid() == gid && meta.mode() & 0o010 != 0) => {}
+        Ok(_) => eprintln!(
+            "fips-exitd: but group {group} cannot pass {}: RuntimeDirectoryMode=0711 in fips-exit.service \
+             (install.sh puts it there)",
+            directory.display()
+        ),
+        Err(e) => eprintln!("fips-exitd: {}: {e}: whether group {group} can pass it is not known", directory.display()),
     }
 }
 
@@ -1723,10 +1725,10 @@ fn run() -> Result<(), String> {
             Ok(listener) => {
                 eprintln!("fips-exitd: {what} over {control}");
                 // Accounts are made by a payment service that is not root.
-                // The counts alone are root's to read. Only the socket's own
-                // directory, which the unit makes for it, is given to the
-                // group: a socket put anywhere else (--control) stays root's,
-                // and so does the directory it is in.
+                // The counts alone are root's to read. Only the socket at its
+                // own place is given to the group, and not its directory,
+                // which stays root's (0711, systemd's): a socket put anywhere
+                // else (--control) stays root's.
                 if state.accounts && control == CONTROL_SOCKET {
                     share_with_group(control, CONTROL_GROUP);
                 }
@@ -2425,9 +2427,10 @@ mod tests {
             share_with_group(path, &own_name);
             assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o660);
             assert_eq!(std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(path).unwrap()), own);
+            use std::os::unix::fs::MetadataExt;
             let after = std::fs::metadata(&dir).unwrap();
-            assert_eq!(after.permissions().mode(), before.permissions().mode(), "the directory is not touched");
-            assert_eq!(std::os::unix::fs::MetadataExt::ctime_nsec(&after), std::os::unix::fs::MetadataExt::ctime_nsec(&before));
+            let seen = |m: &std::fs::Metadata| (m.mode(), m.uid(), m.gid(), m.ctime(), m.ctime_nsec());
+            assert_eq!(seen(&after), seen(&before), "the directory is not touched");
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
 

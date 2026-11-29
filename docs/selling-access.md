@@ -31,8 +31,8 @@ do that part.
    sudo journalctl -u fips-exit-payd -n 20   # "<mint>: reached, tokens of this mint are taken"
    ```
 
-   A mint that is never reached sells nothing, and the advert says
-   nothing of it. A `Permission denied` on `/run/fips-exit/control.sock`
+   A mint that is never reached sells nothing, and the advert names it
+   nowhere; nor one that has been away for more than a week. A `Permission denied` on `/run/fips-exit/control.sock`
    means the exit was started before the config said paid, or was
    installed by an older `install.sh`: run it again and restart both.
 

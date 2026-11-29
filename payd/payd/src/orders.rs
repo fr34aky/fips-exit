@@ -1969,6 +1969,18 @@ mod tests {
         drop(wallets);
         let again = Wallets::open(&dir, &[nowhere.clone(), w.mint.clone()]).await.unwrap();
         assert!(again.mints[1].known() && !again.mints[1].ready() && !again.mints[0].known());
+        drop(again);
+        // Reached last, longer ago than a mint is spoken of: no more.
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with("reached-"))
+            .expect("when it was reached is written down");
+        let long_ago = crate::sync::unix_now() - wallet::KNOWN_FOR - 60;
+        std::fs::write(&file, format!("{long_ago}\n")).unwrap();
+        let later = Wallets::open(&dir, &[nowhere.clone(), w.mint.clone()]).await.unwrap();
+        assert!(!later.mints[1].known());
+        drop(later);
         assert!(Wallets::open(&dir, &[w.mint.clone(), format!("{}/", w.mint)]).await.is_err(), "the same mint twice");
     }
 }

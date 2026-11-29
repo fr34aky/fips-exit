@@ -350,10 +350,12 @@ pub struct Mint {
     /// Whether tokens are taken at it: it has been reached, and its keys
     /// are known.
     ready: AtomicBool,
-    /// Whether it has ever been reached by this wallet: now, or by an
-    /// earlier run, whose file remembers what it said of itself. A mint
-    /// named wrongly, or never there, has not.
-    known: AtomicBool,
+    /// When it was last reached, in Unix seconds, 0 for never: by this run
+    /// or an earlier one, which wrote it down in `reached_file`. Reached is
+    /// what [`Mint::reach`] calls it, every check passed, not only that the
+    /// mint answered. A mint named wrongly, or never there, never was.
+    reached_at: AtomicU64,
+    reached_file: PathBuf,
     /// The seed was here and the wallet's file was not: what the seed has
     /// at the mint is counted again before anything else is done there. A
     /// file says so until it is done, since the wallet's file is there from
@@ -389,15 +391,21 @@ pub struct Mint {
     version: std::sync::Mutex<String>,
 }
 
+/// How long a mint that is away is still spoken of as one the exit sells
+/// at: a week. A mint gone for good drops out of the advert after that.
+pub const KNOWN_FOR: u64 = 7 * 24 * 3600;
+
 impl Mint {
     pub fn ready(&self) -> bool {
         self.ready.load(Ordering::Relaxed)
     }
 
-    /// Whether it was ever reached: what the exit says it sells for may
-    /// rest on it while it is away for a while, and not before.
+    /// Whether it was reached within [`KNOWN_FOR`]: what the exit says it
+    /// sells for may rest on it while it is away for a while, and not
+    /// before it was ever reached, nor once it has been away for long.
     pub fn known(&self) -> bool {
-        self.known.load(Ordering::Relaxed)
+        let at = self.reached_at.load(Ordering::Relaxed);
+        at != 0 && crate::sync::unix_now().saturating_sub(at) <= KNOWN_FOR
     }
 
     /// Reach the mint: its description and its keys, and what an earlier
@@ -450,7 +458,13 @@ impl Mint {
         .await;
         let was = self.ready.swap(reached.is_ok(), Ordering::Relaxed);
         if reached.is_ok() {
-            self.known.store(true, Ordering::Relaxed);
+            // Written down at most once an hour: a mint is reached often.
+            let now = crate::sync::unix_now();
+            if now.saturating_sub(self.reached_at.swap(now, Ordering::Relaxed)) >= 3600
+                && let Err(e) = std::fs::write(&self.reached_file, format!("{now}\n"))
+            {
+                eprintln!("fips-exit-payd: {}: {e}", self.reached_file.display());
+            }
         }
         match &reached {
             Ok(()) if !was => eprintln!("fips-exit-payd: {}: reached, tokens of this mint are taken", self.name),
@@ -1136,6 +1150,8 @@ impl Wallets {
         // counted again there. Written down before the file is made, and
         // until it is done for that mint: the file is there from now on.
         let marker = |name: &str| dir.join(format!("recount-{}", &crate::store::hex(&Sha256::digest(name))[..16]));
+        // When each mint was last reached, for what the exit says it sells.
+        let reached = |name: &str| dir.join(format!("reached-{}", &crate::store::hex(&Sha256::digest(name))[..16]));
         if seed_was_there && !file_was_there {
             for name in mints {
                 std::fs::write(marker(name), format!("{name}\n")).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -1164,7 +1180,10 @@ impl Wallets {
                 db: db.clone(),
                 seed,
                 ready: AtomicBool::new(false),
-                known: AtomicBool::new(remembered.is_some()),
+                reached_at: AtomicU64::new(
+                    std::fs::read_to_string(reached(name)).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0),
+                ),
+                reached_file: reached(name),
                 count_first: AtomicBool::new(marker(name).exists()),
                 marker: marker(name),
                 look_ahead: AtomicBool::new(true),

@@ -831,20 +831,33 @@ grep -q "^This pays 5 sat out of the wallet at $MINT" "$FIPS_EXIT_DIR/pay.out" &
 "$here/fips-exit" wallet pay "$invoice" --yes >/dev/null 2>&1 && fail "AN INVOICE WAS PAID TWICE"
 "$here/fips-exit" wallet pay "$("$mint" invoice 5)" < /dev/null >/dev/null 2>&1 && fail "AN INVOICE WAS PAID WITHOUT THE OPERATOR SAYING SO"
 "$here/fips-exit" wallet pay "$("$mint" invoice 5000)" --yes >/dev/null 2>&1 && fail "MORE THAN THE WALLET HOLDS WAS PAID"
+# A BOLT12 offer that names no amount is paid what is said, and again: an
+# offer is made to be paid again.
+offer=$("$mint" offer) || fail "no offer to pay"
+"$here/fips-exit" wallet pay "$offer" --yes >/dev/null 2>&1 && fail "AN OFFER WAS PAID WITHOUT AN AMOUNT"
+"$here/fips-exit" wallet pay "$offer" --sat 2 --yes > "$FIPS_EXIT_DIR/offer.out" 2>&1 || fail "paying an offer out of the wallet: $(cat "$FIPS_EXIT_DIR/offer.out")"
+grep -q "^This pays 2 sat out of the wallet at $MINT" "$FIPS_EXIT_DIR/offer.out" && grep -q "^paid: 2 sat" "$FIPS_EXIT_DIR/offer.out" \
+  || fail "what paying an offer said: $(cat "$FIPS_EXIT_DIR/offer.out")"
+"$here/fips-exit" wallet pay "$offer" --sat 1 --yes >/dev/null 2>&1 || fail "AN OFFER WAS NOT PAID AGAIN"
 "$here/fips-exit" wallet out > "$FIPS_EXIT_DIR/out.out"
 grep -Eq "^w[0-9a-f]{16} +done +.* invoice +5 sat +6 sat +lnbc" "$FIPS_EXIT_DIR/out.out" \
   && grep -Eq "^w[0-9a-f]{16} +done +.* token +8 sat +8 sat " "$FIPS_EXIT_DIR/out.out" \
   && grep -Eq "^w[0-9a-f]{16} +back +.* token +4 sat +0 sat " "$FIPS_EXIT_DIR/out.out" \
-  && [ "$(grep -Ec '^w[0-9a-f]{16} ' "$FIPS_EXIT_DIR/out.out")" = 3 ] || fail "what left the wallet: $(cat "$FIPS_EXIT_DIR/out.out")"
+  && grep -Eq "^w[0-9a-f]{16} +done +.* invoice +2 sat +3 sat +lno1" "$FIPS_EXIT_DIR/out.out" \
+  && grep -Eq "^w[0-9a-f]{16} +done +.* invoice +1 sat +2 sat +lno1" "$FIPS_EXIT_DIR/out.out" \
+  && [ "$(grep -Ec '^w[0-9a-f]{16} ' "$FIPS_EXIT_DIR/out.out")" = 5 ] || fail "what left the wallet: $(cat "$FIPS_EXIT_DIR/out.out")"
 # What it holds is what was sold, less what left it.
-"$here/fips-exit" wallet | grep -Eq "^ +18 sat +0 sat +32 sat +14 sat +reached +yes +yes +$MINT\$" || fail "the wallet after all that: $("$here/fips-exit" wallet)"
+"$here/fips-exit" wallet | grep -Eq "^ +13 sat +0 sat +32 sat +19 sat +reached +yes +yes +$MINT\$" || fail "the wallet after all that: $("$here/fips-exit" wallet)"
 "$here/fips-exit" wallet sweep 2>&1 | grep -q "SWEEP_TO is not set" || fail "sending on with nowhere to send to: $("$here/fips-exit" wallet sweep 2>&1)"
 # A wallet that holds as much as it may sells nothing more.
 sells "tiny:30000:8:1 1gb:1GB:1500:30" "MINTS=$MINT\nWALLET_CAP=10\n"
 restart_payd
-wait_for 'http_get c1 /v1/terms | grep -q "\"methods\":\[\]"' || fail "a full wallet goes on selling: $(http_get c1 /v1/terms)"
+# Reached, and full: the terms name no way to pay before the mint is reached
+# either.
+wait_for '"$here/fips-exit" wallet | grep -q "reached .*FULL: nothing is sold here"' || fail "the wallet is not full, or not reached: $("$here/fips-exit" wallet)"
+http_get c1 /v1/terms | grep -q '"methods":\[\]' || fail "a full wallet goes on selling: $(http_get c1 /v1/terms)"
 r=$(http_post c3 /v1/orders "{\"package\": \"tiny\", \"token\": \"$(token 8)\"}")
-[ "$(status_of "$r")" = 503 ] && printf '%s' "$r" | grep -q '"code":"wallet-full"' || fail "a token for a full wallet: $r"
+[ "$(status_of "$r")" = 503 ] && printf '%s' "$r" | grep -q '"code":"wallet-full"' || fail "a token for a full wallet: $r $(tail -8 "$FIPS_EXIT_DIR/payd.log")"
 r=$(http_post c3 /v1/orders '{"package": "tiny", "method": "bolt11"}')
 [ "$(status_of "$r")" = 503 ] && printf '%s' "$r" | grep -q '"code":"wallet-full"' || fail "an invoice for a full wallet: $r"
 "$here/fips-exit" wallet | grep -q "FULL: nothing is sold here" && "$here/fips-exit" wallet | grep -q "It may hold 10 sat at a mint" \
@@ -906,7 +919,7 @@ r=$(http_post c1 /v1/orders/$chain/key '{}')
 [ "$(status_of "$r")" = 200 ] && printf '%s' "$r" | grep -q "\"id\":\"$onchain\"" || fail "a key for what was bought on the chain: $r"
 # Paid, and open for more until its end: the operator sees that it is.
 "$here/fips-exit" orders | grep -Eq "^$chain +more +chain .* 8 sat +8 sat +0 +tiny +$onchain +$C1\$" || fail "orders: $("$here/fips-exit" orders)"
-"$here/fips-exit" wallet | grep -Eq "^ +26 sat +0 sat +40 sat +14 sat +reached +yes +yes +$MINT\$" || fail "wallet: $("$here/fips-exit" wallet)"
+"$here/fips-exit" wallet | grep -Eq "^ +21 sat +0 sat +40 sat +19 sat +reached +yes +yes +$MINT\$" || fail "wallet: $("$here/fips-exit" wallet)"
 ok "bitcoin on the chain buys at a package's rate over the mesh: as it arrives at the mint's address, for its buyer alone"
 
 # --- the same from a Linux node's command line ----------------------------------------
@@ -966,7 +979,7 @@ cli c1 leave $NPUB | grep -q "this node was in no package here" || fail "leave f
 # And c1 is put back in, with the key it kept when it joined: it is carried from here on.
 cli c1 join $NPUB > /dev/null || fail "join with the key that was kept: $(cat "$FIPS_EXIT_DIR/pay.err")"
 wait_for '[ "$(ctl "check $C1")" = "ok member $cmdline v4" ]' || fail "a node that joined again: $(ctl "check $C1")"
-"$here/fips-exit" wallet | grep -Eq "^ +42 sat +0 sat +56 sat +14 sat +reached +yes +yes +$MINT\$" || fail "wallet: $("$here/fips-exit" wallet)"
+"$here/fips-exit" wallet | grep -Eq "^ +37 sat +0 sat +56 sat +19 sat +reached +yes +yes +$MINT\$" || fail "wallet: $("$here/fips-exit" wallet)"
 ok "a Linux node buys from its command line, by token and by invoice, keeps the key, and manages who is in the package"
 
 # The wallet and what was sold are kept when the service starts again, with
@@ -975,7 +988,7 @@ ok "a Linux node buys from its command line, by token and by invoice, keeps the 
 fresh=$(token 8)
 kill $mint_pid; wait $mint_pid 2>/dev/null || true
 restart_payd
-wait_for '"$here/fips-exit" wallet 2>/dev/null | grep -Eq "^ +42 sat +0 sat +56 sat +14 sat +away +yes +yes +$MINT\$"' \
+wait_for '"$here/fips-exit" wallet 2>/dev/null | grep -Eq "^ +37 sat +0 sat +56 sat +19 sat +away +yes +yes +$MINT\$"' \
   || fail "the wallet after the service started again: $("$here/fips-exit" wallet 2>&1)"
 r=$(http_post c3 /v1/orders "{\"package\": \"tiny\", \"token\": \"$fresh\"}")
 [ "$(status_of "$r")" = 503 ] && printf '%s' "$r" | grep -q '"code":"mint-away"' || fail "an order while the mint is away: $r"

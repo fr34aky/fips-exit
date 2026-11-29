@@ -254,7 +254,7 @@ pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
                 "ok {} {} {} {}\n",
                 mints.len(),
                 site.config.wallet_cap,
-                site.config.sweep_to.as_deref().unwrap_or("-"),
+                site.config.sweep_to.as_ref().map_or("-", crate::config::Payee::as_str),
                 site.config.sweep_above
             ));
             Some(out)
@@ -284,9 +284,16 @@ pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
             Ok(back) => format!("back {back}\nok\n"),
             Err(e) => format!("err {}\n", one_line(&e)),
         }),
-        ["quote", invoice] | ["quote", invoice, _] => {
-            let mint = line.split_whitespace().nth(2);
-            Some(match payouts::quote(site, mint, invoice).await {
+        // quote <invoice or offer> [<mint>|- [<sat>]]: an amount for an offer
+        // that names none.
+        ["quote", invoice] | ["quote", invoice, _] | ["quote", invoice, _, _] => {
+            let mint = line.split_whitespace().nth(2).filter(|mint| *mint != "-");
+            let sat = match line.split_whitespace().nth(3).map(str::parse::<u64>) {
+                None => None,
+                Some(Ok(sat)) if sat > 0 => Some(sat),
+                Some(_) => return Some("err an amount is a number of sat, more than none\n".into()),
+            };
+            Some(match payouts::quote(site, mint, invoice, sat).await {
                 Ok((mint, payable)) => {
                     format!(
                         "quote {} {} {} {} {mint}\nok\n",

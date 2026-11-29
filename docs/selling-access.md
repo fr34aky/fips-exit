@@ -52,7 +52,8 @@ PACKAGES="1gb:1GB:1500:30 5gb:5GB:6000:90"  # optional: id:size:sat:days, sizes 
 MINTS="https://mint.example.org"            # optional: the Cashu mints whose tokens are taken; none, nothing is sold
 PAY_PORT=5170                               # optional, the default
 WALLET_CAP=500000                           # optional, the default: the most the wallet may hold at a mint, in sat (0: any amount)
-SWEEP_TO="you@example.org"                  # optional: a Lightning address of yours that the wallet is sent on to
+SWEEP_TO="you@example.org"                  # optional: where the wallet is sent on: a Lightning address of yours,
+                                            # a BOLT12 offer (lno1…) or a BIP-353 name (₿you@example.org)
 SWEEP_ABOVE=20000                           # optional, the default: above how many sat at a mint it is sent on
 ```
 
@@ -280,6 +281,7 @@ sudo fips-exit wallet token 5000                 # a Cashu token of 5000 sat: it
 sudo fips-exit wallet tokens                     # the tokens handed out that nobody has redeemed, with their text
 sudo fips-exit wallet take-back <name>           # one of those, back into the wallet
 sudo fips-exit wallet pay lnbc…                  # pay a Lightning invoice out of it: says what it takes, then asks
+sudo fips-exit wallet pay lno1… --sat 5000       # pay a BOLT12 offer (--sat where it names no amount)
 sudo fips-exit wallet sweep                      # send on to SWEEP_TO now, whatever is held
 sudo fips-exit wallet out                        # what left the wallet, and what each cost
 ```
@@ -305,17 +307,35 @@ sudo fips-exit wallet out                        # what left the wallet, and wha
   said after a minute what became of a payment, it is written down as
   begun, counts as gone, and the mint is asked about it every minute until
   it says.
-- **`SWEEP_TO`** is a Lightning address of yours (`name@host`). Once a
-  minute each mint's holdings are looked at, and what is over `SWEEP_ABOVE`
-  starts a payment of all that is held there, less a fiftieth and 4 sat
-  left for the mint's fee: the address's host is asked for an invoice of
-  that much, the wallet library checks that the invoice is for that much
-  (and for nothing else: who an invoice pays is its host's word), and the
-  mint pays it. A mint that asks for more
+- **A BOLT12 offer** (`lno1…`) is paid the same way, at a mint that says
+  it pays them (NUT-25; `wallet pay` says so where the mint does not). An
+  offer that names no amount is paid what `--sat` says; one that does is
+  paid that, and not another amount. An offer is made to be paid again and
+  again, so it is not held to being paid once; each quote for it is.
+- **`SWEEP_TO`** is where the wallet is sent on: a Lightning address of
+  yours (`name@host`), a BOLT12 offer that names no amount (`lno1…`, from
+  a wallet of yours that gives offers), or a BIP-353 name
+  (`₿name@domain`), whose offer is in a TXT record of the domain's signed
+  by DNSSEC. Once a minute each mint's holdings are looked at, and what is
+  over `SWEEP_ABOVE` starts a payment of all that is held there, less a
+  fiftieth and 4 sat left for the mint's fee:
+  - to a Lightning address, its host is asked for an invoice of that
+    much, the wallet library checks that the invoice is for that much (and
+    for nothing else: who an invoice pays is its host's word), and the
+    mint pays it;
+  - to an offer, the mint pays the offer that much, and nobody else is
+    asked anything;
+  - to a BIP-353 name, the library asks Google's public resolvers
+    (8.8.8.8, 8.8.4.4) for the name's TXT record with its DNSSEC proof,
+    checks the proof, and the mint pays the offer it names that much.
+
+  An offer, or a name, needs a mint that pays offers (NUT-25); one that
+  does not is not sent on from, and the log says so. A mint that asks for more
   than a twentieth and 20 sat for it is not paid by itself. After a failure
   nothing is sent on from that mint for a quarter of an hour, and while a
   payment is under way there, nothing else is. The service then talks to
-  that host as well as to its mints, and to nobody else.
+  that host (or, for a name, to those resolvers) as well as to its mints,
+  and to nobody else.
 - **`WALLET_CAP`** is the most the wallet may hold at one mint: from there
   on nothing is sold at that mint, by token, by invoice or on the chain
   (`503`, the code `wallet-full`), until something has left it. Half a

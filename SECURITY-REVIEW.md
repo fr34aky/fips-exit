@@ -453,6 +453,10 @@ IPv4 address derived from the client's fips address.
 - **The service asking anyone but its mints.** It has the internet now, to
   reach the mints in `MINTS`, and the host of the Lightning address in
   `SWEEP_TO` when the wallet is sent on; both come from root's config.
+  With a BIP-353 name in `SWEEP_TO`, Google's public resolvers (8.8.8.8
+  and 8.8.4.4, port 53) too, which the wallet library asks for the name's
+  DNSSEC proof: fixed in the library, and asked only when the wallet is
+  sent on.
   Anything that makes it open a connection to an address from a request, a
   token or a page is serious.
 - **Anything leaving the wallet that the operator did not say.** Nothing
@@ -651,6 +655,15 @@ IPv4 address derived from the client's fips address.
   address's own description, which it only remarks on. That step is the one part of paying out that
   the tests here do not reach: the library takes only a public host over
   HTTPS, so the tests send the wallet on to invoices of their own making.
+- **Sending on to a BOLT12 offer trusts the offer**: whoever made it is
+  paid, and nothing here can say who that is. It is the operator's, in
+  root's config. A BIP-353 name stands for an offer by a TXT record of its
+  domain's, which the wallet library takes only with a DNSSEC proof that
+  it checks itself (the resolvers' answer is not trusted, their proof is):
+  so the name's domain, and the DNS zones above it, say whom it pays. The
+  offer is paid exactly what was asked: the library checks the mint's
+  quote for that amount. The tests send the wallet on to an offer of their
+  own; a BIP-353 name is not looked up in them (they reach no resolver).
 - **A token that was handed out and lost** can be taken back only while
   nobody has redeemed it, and its text is in the service's store until
   then (and in the wallet's file while the wallet remembers it): whoever

@@ -10,6 +10,8 @@ description = "A Cashu mint for tests: in memory, with a Lightning backend that 
 cdk = { version = "=0.18.3", default-features = false, features = ["mint", "wallet"] }
 cdk-sqlite = { version = "=0.18.3", default-features = false, features = ["mint", "wallet"] }
 cdk-fake-wallet = { version = "=0.18.3" }
+# BOLT12 offers for a test to pay: the fake backend's own Lightning library.
+lightning = { version = "0.2.8", default-features = false, features = ["std"] }
 cdk-axum = { version = "=0.18.3", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "time", "io-util"] }
 axum = "0.8"

@@ -42,8 +42,12 @@ sha2 = "0.10"
 rusqlite = { version = "0.31", features = ["bundled"] }
 # The Cashu wallet, and its store: the one wallet library, so that nothing
 # of minting or of blind signatures is written here. Pinned exactly, as the
-# family of crates is.
-cdk = { version = "=0.18.3", default-features = false, features = ["wallet"] }
+# family of crates is. With `bip353`: a payment sent on to a name of the
+# form ₿name@domain, whose offer is in a DNSSEC-signed TXT record.
+cdk = { version = "=0.18.3", default-features = false, features = ["wallet", "bip353"] }
+# A BOLT12 offer read before it is paid (or named in SWEEP_TO): the
+# Lightning library the wallet library reads offers with, at its version.
+lightning = { version = "0.2.8", default-features = false, features = ["std"] }
 cdk-sqlite = { version = "=0.18.3", default-features = false, features = ["wallet"] }
 # The wallet's seed as words (BIP-39), so that it can be written down, and
 # what the wallet holds found again from it, here or in another wallet.

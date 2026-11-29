@@ -91,9 +91,15 @@ impl Payee {
     /// why it is none of them.
     pub fn of(text: &str) -> Result<Payee, String> {
         if let Some(name) = text.strip_prefix('₿') {
-            return match is_lightning_address(name) {
+            // Looked up as <user>.user._bitcoin-payment.<domain>: every label
+            // of that is 63 bytes at the most, and all of it 253.
+            let fits = name.split_once('@').is_some_and(|(user, domain)| {
+                user.len() + domain.len() + "..user._bitcoin-payment.".len() <= 253
+                    && std::iter::once(user).chain(domain.split('.')).all(|label| label.len() <= 63)
+            });
+            return match is_lightning_address(name) && fits {
                 true => Ok(Payee::Name(text.to_string())),
-                false => Err("a BIP-353 name is ₿name@domain, in small letters".into()),
+                false => Err("a BIP-353 name is ₿name@domain, in small letters, and short enough for DNS".into()),
             };
         }
         let lower = text.to_ascii_lowercase();
@@ -102,6 +108,16 @@ impl Payee {
                 lower.parse().map_err(|e| format!("that is no BOLT12 offer ({e:?})"))?;
             if offer.amount().is_some() {
                 return Err("the offer names an amount: one that names none is what takes whatever is sent".into());
+            }
+            // One that ends, or is for another chain, would be paid until it
+            // ends, or never: the wallet would fill up meanwhile.
+            if offer.absolute_expiry().is_some() {
+                return Err("the offer ends: one that does not is what the wallet can be sent on to for good".into());
+            }
+            let bitcoin =
+                lightning::bitcoin::constants::ChainHash::using_genesis_block(lightning::bitcoin::Network::Bitcoin);
+            if !offer.supports_chain(bitcoin) {
+                return Err("the offer is for another chain than bitcoin's".into());
             }
             return Ok(Payee::Offer(lower));
         }
@@ -121,7 +137,8 @@ impl Payee {
 
 impl std::fmt::Display for Payee {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+        // pad: so that a precision ({:.80}) shortens an offer in the log.
+        f.pad(self.as_str())
     }
 }
 
@@ -362,6 +379,7 @@ mod tests {
             "SWEEP_TO=lno1notanoffer",
             "SWEEP_TO=₿Me@example.org",
             "SWEEP_TO=₿example.org",
+            "SWEEP_TO=₿aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.org",
             "SWEEP_ABOVE=99",
             // Full before it is sent on: it would sell nothing, for good.
             "SWEEP_TO=me@example.org\nSWEEP_ABOVE=500000",

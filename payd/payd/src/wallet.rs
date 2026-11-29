@@ -276,8 +276,19 @@ pub fn is_offer(request: &str) -> bool {
 fn offer_amount(offer: &str) -> Result<Option<u64>, String> {
     use lightning::offers::offer::{Amount, Offer};
     let read: Offer = offer.parse().map_err(|e| format!("that is no BOLT12 offer ({e:?})"))?;
+    if read.is_expired() {
+        return Err("the offer has ended".into());
+    }
+    let bitcoin = lightning::bitcoin::constants::ChainHash::using_genesis_block(lightning::bitcoin::Network::Bitcoin);
+    if !read.supports_chain(bitcoin) {
+        return Err("the offer is for another chain than bitcoin's".into());
+    }
     match read.amount() {
         None => Ok(None),
+        // The wallet pays whole sat.
+        Some(Amount::Bitcoin { amount_msats }) if amount_msats % 1000 != 0 => Err(format!(
+            "the offer names {amount_msats} msat, which is no whole number of sat: it is not paid from here"
+        )),
         Some(Amount::Bitcoin { amount_msats }) => Ok(Some(amount_msats)),
         Some(Amount::Currency { .. }) => Err("the offer names an amount in another currency than bitcoin".into()),
     }
@@ -748,7 +759,7 @@ impl Mint {
                 (Some(_), None) => None,
                 (Some(named), Some(msat)) if named == msat => None,
                 (Some(named), Some(_)) => {
-                    return Err(format!("the offer names {} sat, and is paid that or nothing", named.div_ceil(1000)));
+                    return Err(format!("the offer names {} sat, and is paid that or nothing", named / 1000));
                 }
                 (None, Some(msat)) => Some(MeltOptions::new_amountless(msat)),
                 (None, None) => return Err("the offer names no amount: say how much".into()),
@@ -779,8 +790,11 @@ impl Mint {
     ///   which the library proves (asking Google's public resolvers for the
     ///   proof), paid that much.
     ///
-    /// The library checks the mint's quote to be for that much.
-    pub async fn payable_to(&self, payee: &crate::config::Payee, sat: u64) -> Result<Payable, String> {
+    /// The library checks the mint's quote to be for that much. Besides the
+    /// payable, what is paid: the payee as it is written, and for a name
+    /// the offer it stood for this time (`₿name@domain:lno1…`), which its
+    /// domain may change between one payment and the next.
+    pub async fn payable_to(&self, payee: &crate::config::Payee, sat: u64) -> Result<(Payable, String), String> {
         use crate::config::Payee;
         let msat = sat.checked_mul(1000).ok_or("too much")?;
         let quote = match payee {
@@ -798,12 +812,17 @@ impl Mint {
                 within(asked).await?
             }
         };
-        Ok(Payable {
+        let to_whom = match payee {
+            Payee::Name(name) => format!("{name}:{}", quote.request.to_ascii_lowercase()),
+            other => other.as_str().to_string(),
+        };
+        let payable = Payable {
             quote: quote.id,
             sat: quote.amount.to_u64(),
             fee_most: quote.fee_reserve.to_u64(),
             expires: quote.expiry,
-        })
+        };
+        Ok((payable, to_whom))
     }
 
     /// What the wallet's file knows of `quote`, a payment it asked a price

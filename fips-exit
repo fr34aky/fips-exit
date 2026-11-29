@@ -1668,7 +1668,8 @@ def cmd_wallet(*args):
               if cap else "It may hold any amount (WALLET_CAP=0).")
         # An offer is long: its beginning and its end say which it is.
         to = shown(sweep_to, 2048)
-        to = to if len(to) <= 60 else f"the offer {to[:24]}…{to[-16:]}"
+        if to.lower().startswith("lno1"):
+            to = f"the offer {to[:24]}…{to[-16:]}"
         print(f"Above {above} sat at a mint it is sent on to {to} (SWEEP_TO, SWEEP_ABOVE)."
               if sweep_to != "-" else "It is sent on nowhere by itself (SWEEP_TO is not set).")
     print("What the wallet holds is whoever's has its seed: the file `seed` in the service's state directory\n"

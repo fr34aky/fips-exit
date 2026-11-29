@@ -8,8 +8,9 @@ Wants=network-online.target
 # MINTS, PAY_PORT) and answers on this node's fips address. Does nothing,
 # and succeeds, when ACCESS is not paid. With MINTS it keeps a Cashu wallet
 # and asks those mints over the internet; with SWEEP_TO, the host of that
-# Lightning address too, for an invoice to send the wallet on to. Nobody
-# else.
+# Lightning address too, for an invoice to send the wallet on to; or, for a
+# BIP-353 name (₿name@domain), Google's public resolvers 8.8.8.8 and 8.8.4.4
+# on port 53, for the name's DNSSEC proof. Nobody else.
 ExecStart=/usr/local/sbin/fips-exit-payd
 # The exit opens the service's port to the mesh while it listens there, and
 # closes it when it stops: `up` looks, as root ("+"), and its failure (the
@@ -49,8 +50,9 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-# IPv6 to listen, either family to reach a mint, Unix sockets for the
-# journal, the daemon and the operator.
+# IPv6 to listen, either family to reach a mint (and, for a BIP-353 name,
+# the resolvers above), Unix sockets for the journal, the daemon and the
+# operator.
 RestrictAddressFamilies=AF_INET6 AF_INET AF_UNIX
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources

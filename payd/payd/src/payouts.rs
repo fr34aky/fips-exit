@@ -551,9 +551,9 @@ pub async fn sweep(site: &Site, desk: &Desk, mint: &Mint, whatever: bool) -> Res
     let asked = match &desk.sweeping.source {
         Source::Config => mint.payable_to(to, sat).await,
         #[cfg(test)]
-        Source::Invoices(make) => mint.payable(&make(sat), None).await,
+        Source::Invoices(make) => mint.payable(&make(sat), None).await.map(|payable| (payable, to.to_string())),
     };
-    let payable = match asked {
+    let (payable, to_whom) = match asked {
         Ok(payable) => payable,
         Err(e) => return failed(format!("no price for it: {e}"), true),
     };
@@ -566,7 +566,7 @@ pub async fn sweep(site: &Site, desk: &Desk, mint: &Mint, whatever: bool) -> Res
     if payable.sat.saturating_add(payable.fee_most) > holds {
         return failed(format!("it takes up to {} sat more than the wallet holds", payable.fee_most), false);
     }
-    let (id, left) = pay(site, mint, &payable, SWEEP, to.as_str()).await?;
+    let (id, left) = pay(site, mint, &payable, SWEEP, &to_whom).await?;
     match &left {
         // What did not fit after all (the mint takes for what goes in,
         // too): more is left for it next time. Any other failure (no way

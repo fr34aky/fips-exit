@@ -662,7 +662,14 @@ IPv4 address derived from the client's fips address.
   it checks itself (the resolvers' answer is not trusted, their proof is):
   so the name's domain, and the DNS zones above it, say whom it pays. The
   offer is paid exactly what was asked: the library checks the mint's
-  quote for that amount. The tests send the wallet on to an offer of their
+  quote for that amount, and the offer the name stood for is written down
+  with each payment (`₿name@domain:lno1…`).
+  **Known gap:** the proof is fetched over plain DNS, and a signed record
+  is good for as long as its signature is (days or weeks, as the zone
+  sets it). Someone on the way to those resolvers can answer with a
+  record the domain has since replaced, until that signature expires: an
+  operator who replaces a name's offer because the old one is lost should
+  change `SWEEP_TO` to the new offer itself for that time. The tests send the wallet on to an offer of their
   own; a BIP-353 name is not looked up in them (they reach no resolver).
 - **A token that was handed out and lost** can be taken back only while
   nobody has redeemed it, and its text is in the service's store until

@@ -67,11 +67,17 @@ root:
 
 - `fips-exit-client` (`client/`, Rust, libc only): not part of an exit
   either. It is the other end of the tunnel, for a node that sends its
-  traffic through somebody's exit (`docs/client.md`; so far phase 1, the
-  daemon, on Linux). It runs as root, with two raw sockets for protocols 4
-  and 41 bound to the node's fips address and a TUN, and decides what
-  passes between them. Its adversaries are the exit, every other node of
-  the mesh, and what runs on the node and writes to its TUN. What it shares
+  programs' traffic through somebody's exit (`docs/client.md`, phases 1 and
+  2; `docs/using-an-exit.md`). Its daemon runs as root, with two raw sockets
+  for protocols 4 and 41 bound to the node's fips address and a TUN, decides
+  what passes between them, and relays DNS from the carried programs to the
+  exit's resolver. `up` and `down` (root, run by the service) make the
+  network namespace those programs run in, with `ip` and `nft`. `run` starts
+  a program there: as the user, and through sudo for its privileged half,
+  which enters the namespace, mounts two files over `/etc` in a mount
+  namespace of its own, and becomes that user again. Its adversaries are the
+  exit, every other node of the mesh, what runs on the node and writes to
+  its TUN or asks its relay, and a user who may run `run` through sudo. What it shares
   with `fips-exitd` (the sockets, the TUN, the inner address, the lists of
   blocked addresses) is in `fips-exit-net` (`net/`), which `fips-exitd`
   uses unchanged.
@@ -307,8 +313,41 @@ IPv4 address derived from the client's fips address.
     link-local or the unspecified address, which the kernel sends on the TUN
     itself, is dropped and counted apart. The daemon keeps no connection
     state: that only replies reach the node's programs is the firewall's in
-    front of the TUN, which `fips-exit-client up` loads from phase 2 on;
-    until then the node has none there (fips's own firewall is on `fips0`).
+    front of the TUN, which `fips-exit-client up` loads in the namespace
+    (input: `lo`, and `established,related`; nothing else).
+
+19. **`run`'s privileged half**, as root through sudo, from a user, maybe
+    one whom a sudoers rule allows `fips-exit-client run *` and nothing
+    else. It runs the program as the user the tool names (`SUDO_UID`, which
+    run0 sets too; `DOAS_USER`; `PKEXEC_UID`); `--user` is refused then,
+    and required when root calls it itself. Every command refuses
+    `--config` under such a tool: the default config is read, which root
+    wrote, since a config names a namespace, files that are written (the
+    status file) and rulesets that are loaded (fips's firewall). The user
+    and the user's groups are looked up once, before the namespace is
+    entered, and a user who is not found, or whose groups cannot be set,
+    gets nothing run. It takes from the caller's environment only the names
+    in `PASSED` (no `LD_*`), as arguments it checks (bytes, not
+    necessarily text), and sets `HOME`, `USER`, `LOGNAME` and `SHELL` from
+    the password database. The program gets `PR_SET_NO_NEW_PRIVS`: a setuid
+    program inside the mount namespace, where `/etc/resolv.conf` and
+    `/etc/nsswitch.conf` are the namespace's, cannot gain root. The mounts
+    are made in that mount namespace alone (slave to the host's); the covers
+    are `tmpfs` of mode 0755, nscd's always (its directory made first,
+    empty, if nscd is not running: the one thing written to the host); and
+    a file is created only inside a cover.
+20. **DNS at the client's relay**, from any program in the namespace, and
+    the exit's answers. The relay reads only a message's header: a query
+    (response bit clear, at least 12 bytes) gets an ID of the relay's own,
+    at most 256 wait at once and each is forgotten after five seconds; an
+    answer is taken only from port 53 of the current exit's address, on a
+    socket bound to the node's fips address, and goes back to whoever asked
+    with that ID, with the asker's ID put back.
+21. **`client.conf`**, root's, read by the daemon, `up`, `down`, `status`
+    and `run`. Names that end up in `ip`, `nft` and paths (the namespace,
+    the interfaces) are held to the characters such a name may have, paths
+    must be absolute without `..`, and `DNS` may not name an address the
+    exit refuses to send to.
 
 ## Things that would be serious in this codebase
 
@@ -319,6 +358,15 @@ IPv4 address derived from the client's fips address.
   own" means two things: the address derived from the sender's, and held by
   the sender. A member admitted for IPv6 only derives the address of the
   client that holds it.
+- **`run` letting a user act as someone else**: a program run as another
+  user than the one sudo named, or as root; a user choosing the namespace,
+  the config or the files mounted over `/etc`; an environment variable
+  outside `PASSED` reaching the program; or a program in the namespace able
+  to gain privileges.
+- **A carried program reaching around the exit**: a way out of the client's
+  namespace other than its TUN, a name looked up through the host's own
+  resolver from there, or the namespace reaching the internet while the
+  daemon is stopped.
 - **A client letting the exit in.** `fips-exit-client` writing to its TUN a
   packet that came from another node than its exit, that is not addressed
   to its own inner address, or whose source is in the blocked lists; or

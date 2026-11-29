@@ -397,10 +397,12 @@ r=$(resolve c2 $C2 example.com)
 [ "${r% size=*}" = "answers=0 rcode=2 tc=0" ] || fail "DNS with the upstream down: $r"
 ok "with no upstream answering, a client gets SERVFAIL instead of silence"
 
-# --- the client's own daemon (fips-exit-client) --------------------------------
+# --- the client (fips-exit-client) -------------------------------------------
 # A Linux client of this repository's own in place of ip6tnl (docs/client.md,
-# phase 1). The routes are set by hand here; `fips-exit-client up` sets them
-# from phase 2 on.
+# docs/using-an-exit.md): its daemon in the node c4, and `up` making the
+# namespace c4apps that the carried programs run in. `up` runs in c4's
+# network namespace and this test's mount namespace (nsenter), so that the
+# namespace it makes is one this test can enter too.
 C4=fd44:5566:7788:99aa::4 C4V4=100.68.85.102
 ip netns add c4
 ip link add vc4 type veth peer name fips0 netns c4
@@ -410,27 +412,43 @@ ip -n c4 link set fips0 mtu 1280 up
 ip -n c4 -6 addr add $C4/128 dev fips0 nodad
 ip -n c4 -6 route add fd00::/8 dev fips0
 no_offload c4 fips0
-printf 'EXIT=%s\nSTATUS=%s\n' $E "$FIPS_EXIT_DIR/c4.status" > "$FIPS_EXIT_DIR/client.conf"
-ip netns exec c4 "$client" daemon --config "$FIPS_EXIT_DIR/client.conf" 2>"$FIPS_EXIT_DIR/client.log" &
-client_pid=$!
-for i in 1 2 3 4 5 6 7 8 9 10; do ip -n c4 link show fipsexitc0 >/dev/null 2>&1 && break; sleep 0.2; done
-ip -n c4 link show fipsexitc0 >/dev/null 2>&1 || fail "the client's daemon made no TUN: $(cat "$FIPS_EXIT_DIR/client.log")"
-ip -n c4 addr add $C4V4/32 dev fipsexitc0
-ip -n c4 route add default dev fipsexitc0
-ip -n c4 -6 route add default dev fipsexitc0 src $C4
+cconf="$FIPS_EXIT_DIR/client.conf"
+mkdir -p "$FIPS_EXIT_DIR/netns-etc"
+printf 'EXIT=%s\nNETNS=c4apps\nSTATUS=%s\nNETNS_ETC=%s\nFIPS_FIREWALL=\n' \
+  $E "$FIPS_EXIT_DIR/c4.status" "$FIPS_EXIT_DIR/netns-etc" > "$cconf"
+start_client() {
+  ip netns exec c4 "$client" daemon --config "$cconf" 2>>"$FIPS_EXIT_DIR/client.log" &
+  client_pid=$!
+  nsenter --net=/run/netns/c4 "$client" up --config "$cconf" >/dev/null 2>>"$FIPS_EXIT_DIR/client.log" \
+    || fail "up: $(cat "$FIPS_EXIT_DIR/client.log")"
+}
+c4count() { sed -n "s/^$1=//p" "$FIPS_EXIT_DIR/c4.status"; }
+# The upstream resolver went away in the section before: back, for the
+# client's names.
+ip netns exec inet python3 "$FIPS_EXIT_DIR/dns.py" &
+dns_pid=$!
 "$here/fips-exit" add $C4 laptop >/dev/null
-[ "$(ask c4 4 8.8.8.2 100)" = 100 ] || fail "IPv4 through the client's daemon: $(cat "$FIPS_EXIT_DIR/client.log")"
-[ "$(ask c4 6 2001:4860:1::2 100)" = 100 ] || fail "IPv6 through the client's daemon"
-[ "$(fetch c4 8.8.8.2)" = 200000 ] || fail "TCP over IPv4 through the client's daemon"
-[ "$(fetch c4 2001:4860:1::2)" = 200000 ] || fail "TCP over IPv6 through the client's daemon"
-ok "the client's daemon carries both families, UDP and TCP"
+start_client
+# Up: the tunnel and lo, nothing else. (A kernel with its tunnel modules
+# loaded puts their fallback devices, ip6tnl0 and the like, in every new
+# namespace: down, with no address and no route.)
+[ "$(ip -n c4apps -o link show up | awk -F': ' '{print $2}' | sort | tr '\n' ' ')" = "fipsexitc0 lo " ] \
+  || fail "the client's namespace has more up than the tunnel and lo: $(ip -n c4apps -o link show up)"
+[ "$( (ip -n c4apps route; ip -n c4apps -6 route) | grep -v ' dev fipsexitc0 ' | grep -c .)" = 0 ] \
+  || fail "a route in the client's namespace that is not the tunnel: $(ip -n c4apps route; ip -n c4apps -6 route)"
+ip -n c4 link show fipsexitc0 >/dev/null 2>&1 && fail "the TUN stayed in the node's own namespace"
+[ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "IPv4 from the client's namespace: $(cat "$FIPS_EXIT_DIR/client.log")"
+[ "$(ask c4apps 6 2001:4860:1::2 100)" = 100 ] || fail "IPv6 from the client's namespace"
+[ "$(fetch c4apps 8.8.8.2)" = 200000 ] || fail "TCP over IPv4 from the client's namespace"
+[ "$(fetch c4apps 2001:4860:1::2)" = 200000 ] || fail "TCP over IPv6 from the client's namespace"
+ok "a program in the client's namespace reaches the internet through the exit: both families, UDP and TCP, and nothing but the tunnel is there"
 
 # Full-size packets both ways. From the client, a 1280-byte IPv6 packet is
 # what the kernel's ip6tnl cannot send (it does not fragment the outer
 # packet); the daemon's raw socket does.
-[ "$(ask c4 4 8.8.8.2 1252)" = 1252 ] || fail "1280-byte IPv4 packet towards the client's daemon"
-[ "$(ask c4 6 2001:4860:1::2 1232)" = 1232 ] || fail "1280-byte IPv6 packet towards the client's daemon"
-ip netns exec c4 python3 -c '
+[ "$(ask c4apps 4 8.8.8.2 1252)" = 1252 ] || fail "1280-byte IPv4 packet towards the client"
+[ "$(ask c4apps 6 2001:4860:1::2 1232)" = 1232 ] || fail "1280-byte IPv6 packet towards the client"
+ip netns exec c4apps python3 -c '
 import socket
 for fam, to, size in ((socket.AF_INET6, "2001:4860:1::2", 1232), (socket.AF_INET, "8.8.8.2", 1252)):
     s = socket.socket(fam, socket.SOCK_DGRAM); s.settimeout(2)
@@ -438,37 +456,56 @@ for fam, to, size in ((socket.AF_INET6, "2001:4860:1::2", 1232), (socket.AF_INET
         s.sendto(b"100".ljust(size), (to, 4444))
         try: print(len(s.recv(4096))); break
         except socket.timeout: pass
-    else: print("timeout")' | tr '\n' ' ' | grep -qx "100 100 " || fail "1280-byte packets from the client's daemon"
-ok "1280-byte packets go both ways through the client's daemon, IPv6 from the client among them"
+    else: print("timeout")' | tr '\n' ' ' | grep -qx "100 100 " || fail "1280-byte packets from the client"
+ok "1280-byte packets go both ways through the client, IPv6 from it among them"
 
 # Only from its own addresses, and never from fips's own port. The exit
 # would refuse the first too, so what proves it is the daemon's own count,
-# one packet each. (The kernel's own IPv6 on the TUN, from its link-local
-# address, is counted apart: it must not be what makes these move.)
-c4count() { sed -n "s/^$1=//p" "$FIPS_EXIT_DIR/c4.status"; }
+# one packet each.
 sleep 3.5
 not_ours=$(c4count tun_not_ours) fips_port=$(c4count tun_fips_port)
-ip -n c4 addr add 100.64.9.9/32 dev fipsexitc0
-ip netns exec c4 python3 -c '
+ip -n c4apps addr add 100.64.9.9/32 dev fipsexitc0
+ip netns exec c4apps python3 -c '
 import socket
 for source in (("100.64.9.9", 0), ("0.0.0.0", 2121)):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(source); s.settimeout(1.5)
     s.sendto(b"100", ("8.8.8.2", 4444))
     try: s.recv(4096); print("CARRIED")
     except socket.timeout: print("dropped")' | tr '\n' ' ' | grep -qx "dropped dropped " \
-  || fail "the client's daemon carried a packet from another address, or from fips's port"
-ip -n c4 addr del 100.64.9.9/32 dev fipsexitc0
+  || fail "the client carried a packet from another address, or from fips's port"
+ip -n c4apps addr del 100.64.9.9/32 dev fipsexitc0
 sleep 3.5
 [ "$(c4count tun_not_ours)" = $((not_ours + 1)) ] || fail "tun_not_ours went from $not_ours to $(c4count tun_not_ours)"
 [ "$(c4count tun_fips_port)" = $((fips_port + 1)) ] || fail "tun_fips_port went from $fips_port to $(c4count tun_fips_port)"
-ok "the client's daemon carries only its own addresses, and never fips's port"
+ok "the client carries only its own addresses, and never fips's port"
 
-# What it takes from the mesh: from the exit only, to its own address only,
-# and only from an address that a reply of the internet's could have. A
-# listener in c4 writes down whom it hears; the packets are made by hand,
-# tunnelled to c4 from the exit (the namespace this test runs in) and from
-# another client.
-ip netns exec c4 python3 -c '
+# Names, through the relay to the exit's resolver, for a program started
+# with `run`: its resolv.conf and nsswitch.conf are the namespace's. Here
+# /etc/resolv.conf leads into /run/systemd/resolve, as on the machines this
+# runs on, and the test's own /run has none: made here, as resolved would.
+real_resolv=$(readlink -m /etc/resolv.conf)
+case "$real_resolv" in /run/*) mkdir -p "$(dirname "$real_resolv")"; touch "$real_resolv" ;; esac
+r=$("$client" run --config "$cconf" --user root -- getent hosts example.com 2>&1) || fail "run getent: $r"
+[ "$(echo "$r" | awk '{print $1}')" = 1.2.3.4 ] || fail "a name looked up in the client's namespace: $r"
+"$client" run --config "$cconf" --user root -- cat /etc/resolv.conf | grep -qx "nameserver 127.0.0.1" || fail "run sees another resolv.conf"
+"$client" run --config "$cconf" --user root -- grep -Eqx "hosts: files (myhostname )?dns" /etc/nsswitch.conf || fail "run sees another nsswitch.conf"
+sleep 3.5
+[ "$(c4count relay_answers)" -ge 1 ] || fail "the relay answered nothing: $(cat "$FIPS_EXIT_DIR/c4.status")"
+ok "a program started with run looks names up through the relay, at the exit's resolver"
+# Whom it runs as, and whose config: root itself names the user; through
+# sudo nobody does, and no command takes a config of the caller's.
+"$client" run --config "$cconf" -- true 2>/dev/null && fail "run as root named nobody to run as"
+SUDO_UID=0 "$client" run --config "$cconf" -- true 2>/dev/null && fail "run took a config through sudo"
+SUDO_UID=0 "$client" run --user root -- true 2>/dev/null && fail "run took --user through sudo"
+SUDO_UID=0 "$client" status --config "$cconf" >/dev/null 2>&1 && fail "status took a config through sudo"
+DOAS_USER=root "$client" daemon --config "$cconf" 2>/dev/null && fail "the daemon took a config through doas"
+ok "run needs the user named by root or by sudo, and no command takes a caller's config through sudo"
+
+# What it takes from the mesh. The daemon: from the exit only, to its own
+# address only, and only from an address a reply of the internet's could
+# have. And the namespace's firewall: nothing in but replies, so not even
+# a packet the daemon carries reaches a program that did not ask for it.
+ip netns exec c4apps python3 -c '
 import select, socket, sys
 s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s4.bind(("0.0.0.0", 7777))
 s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1); s6.bind(("::", 7777))
@@ -496,35 +533,57 @@ else:
     inner, proto = struct.pack("!IHBB", 0x60000000, len(udp), 17, 64) + src.packed + dst.packed + udp, 41
 socket.socket(socket.AF_INET6, socket.SOCK_RAW, proto).sendto(inner, (sys.argv[3], 0))
 PY
-sleep 0.3
-python3 "$FIPS_EXIT_DIR/inject.py" 8.8.8.2 $C4V4 $C4          # a reply from the internet: carried
-python3 "$FIPS_EXIT_DIR/inject.py" 2001:4860:1::2 $C4 $C4     # the same in IPv6: carried
+sleep 3.5
+carried=$(c4count from_exit_packets)
+python3 "$FIPS_EXIT_DIR/inject.py" 8.8.8.2 $C4V4 $C4          # unasked, from the internet
+python3 "$FIPS_EXIT_DIR/inject.py" 2001:4860:1::2 $C4 $C4     # the same in IPv6
 python3 "$FIPS_EXIT_DIR/inject.py" 192.168.77.2 $C4V4 $C4     # passing for a LAN host
 python3 "$FIPS_EXIT_DIR/inject.py" $C2 $C4 $C4                # passing for a mesh node
 python3 "$FIPS_EXIT_DIR/inject.py" 8.8.8.2 100.64.0.7 $C4     # for another inner address
 ip netns exec c1 python3 "$FIPS_EXIT_DIR/inject.py" 8.8.8.2 $C4V4 $C4   # from a node that is not the exit
 sleep 3.5
-grep -qx 8.8.8.2 "$FIPS_EXIT_DIR/c4.heard" || fail "a reply from the internet, sent by the exit, did not reach c4: $(cat "$FIPS_EXIT_DIR/c4.heard")"
-grep -qx 2001:4860:1::2 "$FIPS_EXIT_DIR/c4.heard" || fail "an IPv6 reply from the internet did not reach c4"
-grep -q "192.168.77.2\|$C2" "$FIPS_EXIT_DIR/c4.heard" && fail "THE EXIT PASSED A PACKET OFF AS A LAN HOST OR A MESH NODE: $(cat "$FIPS_EXIT_DIR/c4.heard")"
-[ "$(grep -c . "$FIPS_EXIT_DIR/c4.heard")" = 2 ] || fail "A PACKET FROM A NODE THAT IS NOT THE EXIT GOT IN: $(cat "$FIPS_EXIT_DIR/c4.heard")"
-grep -qx "from_exit_blocked_source=2" "$FIPS_EXIT_DIR/c4.status" || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
-grep -qx "from_exit_not_to_us=1" "$FIPS_EXIT_DIR/c4.status" || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
-grep -qx "not_from_exit=[1-9][0-9]*" "$FIPS_EXIT_DIR/c4.status" || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
+[ -s "$FIPS_EXIT_DIR/c4.heard" ] && fail "A PACKET NOBODY ASKED FOR REACHED A PROGRAM IN THE NAMESPACE: $(cat "$FIPS_EXIT_DIR/c4.heard")"
+[ "$(c4count from_exit_packets)" = $((carried + 2)) ] || fail "the daemon carried $(( $(c4count from_exit_packets) - carried )) of the two public ones"
+[ "$(c4count from_exit_blocked_source)" = 2 ] || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
+[ "$(c4count from_exit_not_to_us)" = 1 ] || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
+[ "$(c4count not_from_exit)" -ge 1 ] || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
 kill $heard_pid
-ok "the client's daemon takes from the exit only replies from the internet to itself, and nothing from other nodes"
+ok "the exit can open nothing to a program in the namespace, nor pass a packet off as a LAN host or a mesh node, and other nodes get nothing in"
 
 # SIGHUP: another exit from the config, without taking the TUN down.
-printf 'EXIT=%s\nSTATUS=%s\n' $C1 "$FIPS_EXIT_DIR/c4.status" > "$FIPS_EXIT_DIR/client.conf"
+sed -i "s/^EXIT=.*/EXIT=$C1/" "$cconf"
 kill -HUP $client_pid; sleep 0.3
-[ "$(ask c4 4 8.8.8.2 100)" = timeout ] || fail "the client's daemon kept sending to the old exit after SIGHUP"
-printf 'EXIT=%s\nSTATUS=%s\n' $E "$FIPS_EXIT_DIR/c4.status" > "$FIPS_EXIT_DIR/client.conf"
+[ "$(ask c4apps 4 8.8.8.2 100)" = timeout ] || fail "the client kept sending to the old exit after SIGHUP"
+sed -i "s/^EXIT=.*/EXIT=$E/" "$cconf"
 kill -HUP $client_pid; sleep 0.3
-[ "$(ask c4 4 8.8.8.2 100)" = 100 ] || fail "the client's daemon did not come back to the exit after SIGHUP"
+[ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "the client did not come back to the exit after SIGHUP"
 sleep 3.5
-grep -qx "exit=$E" "$FIPS_EXIT_DIR/c4.status" || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
-ok "SIGHUP moves the client's daemon to the exit its config names"
-kill $client_pid
+"$client" status --config "$cconf" | grep -q "^Through the exit $E, as $C4V4 and $C4\." \
+  || fail "status: $("$client" status --config "$cconf")"
+ok "SIGHUP moves the client to the exit its config names, and status says where it is"
+
+# The daemon stopped: the namespace stays, and reaches nothing at all. Back,
+# it is carried again.
+kill $client_pid; wait $client_pid 2>/dev/null || true
+ip -n c4apps link show fipsexitc0 >/dev/null 2>&1 && fail "the TUN outlived the daemon"
+[ -e /run/netns/c4apps ] || fail "the namespace went with the daemon"
+# No route at all now: the send fails at once, or times out; never answered.
+r=$(ask c4apps 4 8.8.8.2 100 2>/dev/null || true)
+[ "$r" = 100 ] && fail "THE NAMESPACE REACHED THE INTERNET WITHOUT THE DAEMON"
+start_client
+[ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "the namespace is not carried again once the daemon is back"
+ok "with the daemon stopped the namespace reaches nothing; started again, it is carried again"
+
+# down: refused while the daemon runs; then everything goes.
+nsenter --net=/run/netns/c4 "$client" down --config "$cconf" >/dev/null 2>&1 && fail "down while the daemon runs"
+kill $client_pid; wait $client_pid 2>/dev/null || true
+sleep 10.5   # the status file's age is how down knows the daemon is gone
+nsenter --net=/run/netns/c4 "$client" down --config "$cconf" >/dev/null || fail "down"
+[ -e /run/netns/c4apps ] && fail "down left the namespace"
+[ -e "$FIPS_EXIT_DIR/netns-etc/c4apps" ] && fail "down left the namespace's resolv.conf"
+ip netns exec c4 nft list table inet fips_exit_client >/dev/null 2>&1 && fail "down left the node's table"
+ok "down refuses while the daemon runs, and then takes the namespace, its files and the table away"
+kill $dns_pid
 "$here/fips-exit" remove laptop >/dev/null
 
 # --- removal and teardown -----------------------------------------------------

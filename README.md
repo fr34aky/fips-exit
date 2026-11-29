@@ -6,7 +6,8 @@ and it forwards that traffic to the internet from its own addresses. Like a
 VPN server, with the mesh as the tunnel.
 
 The client is [fips2go](https://github.com/fr34aky/fips2go) on a phone
-(Overview → *Internet route*; IPv4 only for now), or any Linux fips node.
+(Overview → *Internet route*; IPv4 only for now), or a Linux fips node with
+`fips-exit-client` ([Using an exit from Linux](docs/using-an-exit.md)).
 
 ## What it does
 
@@ -20,6 +21,8 @@ The client is [fips2go](https://github.com/fr34aky/fips2go) on a phone
   that asks for it.
 - **Buys from other exits** from a Linux node's command line,
   `fips-exit-pay`.
+- **Uses an exit from a Linux node**: the programs you start through it go
+  out there, `fips-exit-client`; the rest keep the machine's own connection.
 
 ## Quick start
 
@@ -88,6 +91,7 @@ has the rest.
 | [Being found](docs/being-found.md) | the advert on Nostr |
 | [Selling access](docs/selling-access.md) | the payment service: packages for tokens, Lightning and bitcoin, the wallet, packages given away |
 | [Paying as it goes](docs/channels.md) | payment channels, on the exit's side |
+| [Using an exit from Linux](docs/using-an-exit.md) | `fips-exit-client`: programs through an exit, their names, what gets in |
 | [Buying from a Linux node](docs/buying-from-linux.md) | `fips-exit-pay`, by package and by channel |
 | [Accounts and paid mode](docs/accounts.md) | the daemon's accounts and control socket, and what paid mode changes on the machine |
 | [How it works](docs/how-it-works.md) | the tunnel, the addresses, and packet sizes |

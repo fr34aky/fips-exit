@@ -1,0 +1,87 @@
+//! `fips-exit-client status`: what the daemon wrote, as words.
+
+use crate::config::Config;
+use std::collections::HashMap;
+use std::path::Path;
+
+fn shown_bytes(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => format!("{:.1} GiB", n as f64 / f64::from(1u32 << 30)),
+        n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / f64::from(1u32 << 20)),
+        n if n >= 1 << 10 => format!("{:.1} KiB", n as f64 / 1024.0),
+        n => format!("{n} bytes"),
+    }
+}
+
+fn ago(now: u64, then: u64) -> String {
+    match now.saturating_sub(then) {
+        s if s < 120 => format!("{s} s ago"),
+        s if s < 7200 => format!("{} min ago", s / 60),
+        s => format!("{} h ago", s / 3600),
+    }
+}
+
+/// The status file's `key=value` lines.
+pub fn read(path: &str) -> Option<HashMap<String, String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
+}
+
+pub fn show(config: &Config) -> Result<(), String> {
+    let namespace = Path::new(&crate::up::netns_path(config)).exists();
+    let alive = crate::up::daemon_alive(config);
+    let Some(s) = read(&config.status).filter(|_| alive) else {
+        println!("The daemon is not running (no fresh {}).", config.status);
+        if namespace {
+            println!("Its namespace {} is there, with no way out until the daemon is back.", config.netns);
+        }
+        return Err("not running".into());
+    };
+    let n = |k: &str| s.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    let now = n("updated");
+    println!(
+        "Through the exit {}, as {} and {}.",
+        s.get("exit").map_or("?", |v| v),
+        s.get("inner_ipv4").map_or("?", |v| v),
+        s.get("inner_ipv6").map_or("?", |v| v)
+    );
+    println!(
+        "Namespace {}: {}.",
+        config.netns,
+        if namespace { "there (fips-exit-client run -- <program>)" } else { "NOT THERE: fips-exit-client up" }
+    );
+    println!(
+        "Sent to the exit {} in {} packets; received {} in {} packets.",
+        shown_bytes(n("to_exit_bytes")),
+        n("to_exit_packets"),
+        shown_bytes(n("from_exit_bytes")),
+        n("from_exit_packets")
+    );
+    match n("last_from_exit") {
+        0 => println!("The exit has sent nothing yet."),
+        t => println!("The exit last sent something {}.", ago(now, t)),
+    }
+    if n("relay_queries") > 0 {
+        println!("DNS: {} asked of the exit, {} answered.", n("relay_queries"), n("relay_answers"));
+    }
+    let dropped: Vec<String> = [
+        ("not_from_exit", "from other nodes than the exit"),
+        ("from_exit_blocked_source", "from the exit, from private or reserved addresses"),
+        ("from_exit_blocked_icmp_error", "ICMP errors from the exit, from private addresses"),
+        ("from_exit_not_to_us", "from the exit, for another address"),
+        ("from_exit_malformed", "from the exit, malformed"),
+        ("tun_not_ours", "from a program, from another address than this node's"),
+        ("tun_fips_port", "from fips's own port (fips's traffic routed into the tunnel?)"),
+        ("tun_write_failed", "the TUN did not take"),
+        ("send_failed", "could not be sent to the exit"),
+        ("relay_dropped", "DNS queries the relay dropped"),
+    ]
+    .iter()
+    .filter(|(k, _)| n(k) > 0)
+    .map(|(k, what)| format!("  {} {what}", n(k)))
+    .collect();
+    if !dropped.is_empty() {
+        println!("Dropped:\n{}", dropped.join("\n"));
+    }
+    Ok(())
+}

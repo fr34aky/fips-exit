@@ -1,0 +1,29 @@
+[Unit]
+Description=fips exit client (programs started with fips-exit-client run go through an exit)
+After=fips.service network-online.target
+Wants=network-online.target
+Requires=fips.service
+
+[Service]
+# The daemon moves packets between the mesh and its TUN device (it waits for
+# fips's interface by itself), and relays DNS to the exit's resolver; `up`
+# then puts the TUN into the namespace the carried programs run in, with its
+# routes, firewall and resolver (docs/using-an-exit.md). Its counts are in
+# the directory below, gone with the service.
+#
+# There is no ExecStopPost=down on purpose: the namespace outlives the
+# daemon, so that what runs in it keeps running while the daemon starts
+# again, and reaches nothing meanwhile. `fips-exit-client down` takes it
+# away, after the service is stopped.
+RuntimeDirectory=fips-exit-client
+ExecStart=/usr/local/bin/fips-exit-client daemon
+ExecStartPost=/usr/local/bin/fips-exit-client up
+# Another EXIT in the config: the daemon reads it on SIGHUP, and `up` puts
+# it into fips's firewall drop-in and the node's own rule.
+ExecReload=/bin/kill -HUP $MAINPID
+ExecReload=/usr/local/bin/fips-exit-client up
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -43,6 +43,46 @@ const CHANNELS: usize = 8;
 #[cfg(feature = "channels")]
 const SIGNED: usize = 4096;
 
+/// On Android, what is kept is changed by one call at a time in this
+/// process: Rust's std has no file lock there. Elsewhere the directory's
+/// lock keeps threads apart as it keeps processes apart (each call opens
+/// the lock file anew), and this is not taken.
+#[cfg(target_os = "android")]
+static HERE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Each temporary file of a token has a name of its own.
+#[cfg(feature = "channels")]
+static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What keeps other writers out of `dir` while it is held.
+struct Held {
+    _file: std::fs::File,
+    #[cfg(target_os = "android")]
+    _here: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Hold `dir`: its lock file, locked. On Android, where there is no file
+/// lock, the process's own lock: a phone's app is the one process that
+/// keeps in its own directory, which no other app can write.
+fn hold(dir: &Path) -> Result<Held, String> {
+    let failed = |what: &Path, e: std::io::Error| format!("{}: {e}", what.display());
+    #[cfg(target_os = "android")]
+    let here = HERE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let lock = dir.join(".lock");
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&lock);
+    let file = file.map_err(|e| failed(&lock, e))?;
+    match file.lock() {
+        Ok(()) => {}
+        #[cfg(target_os = "android")]
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {}
+        Err(e) => return Err(failed(&lock, e)),
+    }
+    Ok(Held {
+        _file: file,
+        #[cfg(target_os = "android")]
+        _here: here,
+    })
+}
+
 /// Where things are kept, if anywhere.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Kept {
@@ -126,10 +166,7 @@ impl Kept {
         let file = dir.join(format!("{npub}.json"));
         let failed = |what: &Path, e: std::io::Error| format!("{}: {e}", what.display());
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| failed(dir, e))?;
-        let lock = dir.join(".lock");
-        let held = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&lock);
-        let held = held.map_err(|e| failed(&lock, e))?;
-        held.lock().map_err(|e| failed(&lock, e))?;
+        let _held = hold(dir)?;
         // A file that is there and is not this program's is left as it is.
         let mut kept = self.load(npub).map_err(|why| format!("{why}: it is left as it is"))?;
         change(&mut kept);
@@ -199,7 +236,7 @@ impl Kept {
     /// one kept already, no balance that another run signed meanwhile is
     /// lost by it. Refused where another channel is kept.
     pub fn keep_channel(&self, npub: &str, record: &Value) -> Result<PathBuf, String> {
-        let mut other = false;
+        let (mut other, mut ended) = (false, false);
         let file = self.change(npub, |kept| {
             let mut record = record.clone();
             match kept.get("channel").filter(|before| before.is_object()) {
@@ -219,13 +256,23 @@ impl Kept {
                     other = true;
                     return;
                 }
+                // One that is over is not under way again: a call that read
+                // it before another ended it would write it back.
+                None if kept["channels"]
+                    .as_array()
+                    .is_some_and(|over| over.iter().any(|end| end["channel"] == record["channel"])) =>
+                {
+                    ended = true;
+                    return;
+                }
                 None => {}
             }
             kept["channel"] = record;
         })?;
-        match other {
-            true => Err("another channel is kept for this exit: nothing is written over it".into()),
-            false => Ok(file),
+        match (other, ended) {
+            (true, _) => Err("another channel is kept for this exit: nothing is written over it".into()),
+            (_, true) => Err("that channel is over: it is not kept as under way again".into()),
+            _ => Ok(file),
         }
     }
 
@@ -284,7 +331,10 @@ impl Kept {
         let dir = self.dir.as_ref().ok_or("there is nowhere to keep it")?;
         let file = dir.join(format!("{npub}.{:.16}.cashu", id));
         let failed = |e: std::io::Error| format!("{}: {e}", file.display());
-        let new = dir.join(format!(".{npub}.cashu.{}", std::process::id()));
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(failed)?;
+        let _held = hold(dir)?;
+        let at = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let new = dir.join(format!(".{npub}.cashu.{}.{at}", std::process::id()));
         let written = (|| {
             let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
             out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -304,6 +354,46 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A channel that is over is not kept as under way again, by a call that
+    /// read it before it ended.
+    #[cfg(feature = "channels")]
+    #[test]
+    fn a_channel_over_is_not_written_back() {
+        let dir = std::env::temp_dir().join(format!("kept-over-{}", std::process::id()));
+        let kept = Kept { dir: Some(dir.clone()) };
+        let record = json!({ "channel": "c1", "balance": 0, "signed": [0] });
+        kept.keep_channel("npub1x", &record).unwrap();
+        kept.channel_over("npub1x", "c1", Some(json!({ "channel": "c1", "token": "cashuB…" }))).unwrap();
+        let again = kept.keep_channel("npub1x", &record);
+        let under_way = kept.channel("npub1x");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(again.is_err());
+        assert_eq!(under_way, None);
+    }
+
+    /// Many threads of one process keeping into one file at once: nothing
+    /// one keeps is lost by another.
+    #[test]
+    fn threads_keeping_at_once_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("kept-threads-{}", std::process::id()));
+        let kept = Kept { dir: Some(dir.clone()) };
+        let threads: Vec<_> = (0..8u8)
+            .map(|t| {
+                let kept = kept.clone();
+                std::thread::spawn(move || {
+                    for n in 0..4u8 {
+                        let package = format!("p{:016x}", u64::from(t) * 16 + u64::from(n));
+                        kept.keep_key("npub1x", &package, &"ab".repeat(32)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let keys = kept.read("npub1x")["keys"].as_array().map(Vec::len);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(keys, Some(KEYS.min(32)));
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("fips-exit-pay-test-{}-{name}", std::process::id()));

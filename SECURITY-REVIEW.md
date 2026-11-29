@@ -48,6 +48,9 @@ root:
   file), and it opens connections that do not go over the mesh, to a
   mint, over HTTPS (`ureq` with `rustls`, and the Cashu library's types).
   Its adversaries are then the exit, the mint, and whoever reads the file.
+  Its library is linked into fips2go's phone app too, in a build of that
+  app that pays by channel: the same adversaries, and the file in the
+  app's own directory (item 14).
 - `fips-exit-channel` (`payd/channel`, a library): what the two ends of a
   Cashu Spilman payment channel compute, by one revision of a draft
   (`docs/paid-exit.md`, *Channels*). **In the payment service only when it
@@ -223,7 +226,14 @@ IPv4 address derived from the client's fips address.
     itself has just seen the payment arrive: asking replaces the key
     before. The state file is written whole, under a lock, to a new file
     of mode 0600 in a directory of mode 0700, and renamed; one that is
-    there and is not this program's is not written over.
+    there and is not this program's is not written over. The lock is the
+    directory's lock file (flock), which keeps threads apart as it keeps
+    processes apart. On Android, where Rust's std has no file lock, it is a
+    lock of the process's own: the crate is linked there into fips2go's app
+    (paying by channel, its `channels` build), which keeps in a directory
+    of its own that no other app can write, from its one process. A
+    channel that is over is not kept as under way again by a call that
+    read it before it ended.
 
 15. **`/v1/channel`, in a build that takes channels.** From any node of
     the mesh, like the rest of the service, and JSON only. To open one a

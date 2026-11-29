@@ -4,12 +4,16 @@
 //! relays DNS to the exit's resolver (`relay.rs`). `up` and `down` make and
 //! take away the namespace the carried programs run in, with its routes,
 //! firewall and resolver (`up.rs`); `run` starts a program there
-//! (`run.rs`); `status` says what the daemon counted (`status.rs`). So far
-//! for Linux, and for programs (the apps' mode): the whole machine and a
-//! network behind a router come with later phases.
+//! (`run.rs`); `status` says what the daemon counted (`status.rs`); `use`
+//! chooses another exit (`choose.rs`); `check` says what of the way through
+//! it works (`check.rs`). So far for Linux, and for programs (the apps'
+//! mode): the whole machine and a network behind a router come with later
+//! phases.
 
 use std::ffi::OsString;
 
+mod check;
+mod choose;
 mod config;
 mod daemon;
 mod relay;
@@ -22,6 +26,8 @@ const USAGE: &str = "usage: fips-exit-client <command> [--config FILE]   (defaul
   up                      the namespace the carried programs run in (the service runs it)\n\
   run -- <program> ...    a program in that namespace, through the exit (as yourself)\n\
   status                  what the daemon counted\n\
+  use <npub>              go through this exit: written into the config, and the daemon told\n\
+  check                   what of the way through the exit works\n\
   down                    take the namespace away (stop the service first)";
 
 /// `[--config FILE]` and nothing else. A config of one's own is root's: a
@@ -62,6 +68,8 @@ fn main() {
         "down" => root().and_then(|()| config_only(rest)).and_then(|c| up::down(&c)),
         "run" => run::main(rest),
         "status" => config_only(rest).and_then(|c| status::show(&c)),
+        "use" => root().and_then(|()| choose::main(rest)),
+        "check" => root().and_then(|()| config_only(rest)).and_then(|c| check::check(&c)),
         "-h" | "--help" => {
             println!("{USAGE}");
             return;

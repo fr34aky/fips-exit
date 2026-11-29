@@ -1,7 +1,8 @@
 //! What the exit's daemon (`fips-exitd`) and the client's
 //! (`fips-exit-client`) share: the tunnel's two raw sockets and its TUN, the
 //! fips address of the mesh interface, the inner IPv4 address both ends
-//! derive, and the addresses that no reply of the internet's comes from.
+//! derive, the addresses that no reply of the internet's comes from, and the
+//! fips address that follows from an npub (`identity`).
 //!
 //! The tunnel is plain IP-in-IPv6 (RFC 2473): a packet is the payload of a
 //! mesh packet with next-header 4 (IPv4) or 41 (IPv6), from the client's fips
@@ -10,6 +11,8 @@
 //! Only what is the same on both ends is here. The TUN is opened on Linux
 //! alone so far; the other systems the client is meant for (FreeBSD, macOS)
 //! get theirs with their phase (`docs/client.md`), and say so until then.
+
+pub mod identity;
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};

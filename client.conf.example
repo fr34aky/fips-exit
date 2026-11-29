@@ -3,9 +3,10 @@
 # and down. Restart the service after changing anything but EXIT; EXIT is
 # read again on `systemctl reload fips-exit-client` (SIGHUP).
 
-# The exit: its fips address, which `fipsctl address <the exit's npub>`
-# prints. The exit's operator has to have this node on its list, or this
-# node a package there (fips-exit-pay).
+# The exit: its npub (or its fips address). `sudo fips-exit-client use
+# <npub>` writes it here; `fips-exit-pay find` lists exits that advertise.
+# The exit has to carry this node: open, or its operator has this node on
+# its list, or this node has a package there (fips-exit-pay).
 EXIT=
 
 # Programs, started with `fips-exit-client run -- <program>`. The whole
@@ -18,6 +19,9 @@ EXIT=
 
 # fips's own UDP port(s): never carried through the tunnel.
 #FIPS_PORTS=2121
+
+# What `fips-exit-client check` pings through the exit: a public address.
+#CHECK_TO=1.1.1.1
 
 # Rarely changed.
 #NETNS=fips-exit

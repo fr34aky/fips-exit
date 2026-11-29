@@ -28,6 +28,17 @@ its version, and that section becomes the release's notes
   `fips-exit-client run -- <program>` starts a program there, as yourself;
   `status` and `down`. The service `fips-exit-client`, `./install.sh client`
   installs it, and releases carry it.
+- Finding and choosing an exit (phase 3 of `docs/client.md`):
+  `fips-exit-pay find [--country CC] [--free | --paid]` lists the exits that
+  advertise on Nostr, each advert's signature checked, asked of public
+  relays (or `--relays`) only when it is run; the client's `EXIT` takes an
+  npub, whose fips address it works out itself; `sudo fips-exit-client use
+  <npub>` writes the exit into the config and tells the daemon;
+  `fips-exit-client check` says what of the way through the exit works (the
+  exit over the mesh, small and large packets through it, a name) and what
+  it means when something does not. `fips-exit-pay` with the exit left out
+  asks the exit the client goes through, and after a purchase says how to
+  go through it; the client never takes its exit from a user's wallet.
 
 ## [0.1.0] - 2026-11-29
 

@@ -58,8 +58,10 @@ if [ "${1:-}" = client ]; then
   # A config of one's own is kept: the example only where there is none.
   [ -e /etc/fips-exit/client.conf ] || sudo install -m 644 client.conf.example /etc/fips-exit/client.conf
   sudo systemctl daemon-reload
-  echo "installed. Name the exit in /etc/fips-exit/client.conf (EXIT=\$(fipsctl address <its npub>)), then"
+  echo "installed. Choose an exit (fips-exit-pay find lists those that advertise), then start it:"
+  echo "  sudo fips-exit-client use <the exit's npub>"
   echo "  sudo systemctl enable --now fips-exit-client"
+  echo "  sudo fips-exit-client check"
   echo "  fips-exit-client run -- <program>"
   echo "What an exit costs: fips-exit-pay terms <the exit's npub>"
   [ -z "$features" ] || echo "Paying by channel: fips-exit-pay channel <the exit's npub> open --token-file <file>"

@@ -39,9 +39,11 @@ pub fn show(config: &Config) -> Result<(), String> {
     };
     let n = |k: &str| s.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
     let now = n("updated");
+    let exit = s.get("exit").map_or("?", |v| v);
+    let npub = s.get("exit_npub").filter(|v| !v.is_empty());
     println!(
         "Through the exit {}, as {} and {}.",
-        s.get("exit").map_or("?", |v| v),
+        npub.map_or(exit.to_string(), |npub| format!("{npub} ({exit})")),
         s.get("inner_ipv4").map_or("?", |v| v),
         s.get("inner_ipv6").map_or("?", |v| v)
     );
@@ -60,6 +62,12 @@ pub fn show(config: &Config) -> Result<(), String> {
     match n("last_from_exit") {
         0 => println!("The exit has sent nothing yet."),
         t => println!("The exit last sent something {}.", ago(now, t)),
+    }
+    // Sent to, and silent since: an exit that does not carry this node, as
+    // likely as not. `check` says more.
+    let (sent, heard) = (n("last_to_exit"), n("last_from_exit"));
+    if sent > heard + 10 && now.saturating_sub(sent) < 60 {
+        println!("Nothing back from the exit lately: sudo fips-exit-client check says what still answers.");
     }
     if n("relay_queries") > 0 {
         println!("DNS: {} asked of the exit, {} answered.", n("relay_queries"), n("relay_answers"));

@@ -31,8 +31,9 @@ client among them, which `ip6tnl` cannot send), that nothing goes from
 another address or fips's port, names through the relay for a program
 started with `run`, that packets made by the exit to pass for a LAN host or
 a mesh node are refused and that nothing unasked reaches a program, SIGHUP,
-`status`, that the namespace reaches nothing while the daemon is stopped,
-and `down`. It needs `nsenter` (util-linux). Then
+`status`, `use` (by address and by npub, and refusing this node itself),
+`check` at the exit and at a node that carries nothing, that the namespace
+reaches nothing while the daemon is stopped, and `down`. It needs `nsenter` (util-linux). Then
 the same exit with `ACCESS=paid`, behind a stand-in for fips's firewall: no
 node without an account is carried, two members share an account counted to
 the byte and are cut off at the grant, a member reaches the internet and
@@ -69,7 +70,11 @@ installed, and nothing it gives out is worth anything. `payd/client` is
 does with an answer that is not an exit's, an invoice that asks for another
 amount than the price, text that would write to the terminal, and a lost
 answer is tested against a stand-in, and what it buys is tested against the
-payment service itself and that mint, in the service's own tests.
+payment service itself and that mint, in the service's own tests. Its
+`find` is tested against an advert that the exit's own publisher signed
+(every field of it changed, and it is not its author's any more), the
+newest advert of each exit, and the relay's address; the exit left out is
+tested against a client's config.
 `payd/channel` is what the two ends of a payment channel compute alike, by
 one revision of the draft ([`docs/paid-exit.md`](paid-exit.md), *Channels*): it is tested
 by the draft's own vectors, to the hash of what a closing swap's signatures

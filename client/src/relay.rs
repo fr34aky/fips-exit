@@ -114,8 +114,11 @@ pub fn spawn(state: Arc<State>, netns: String) -> io::Result<()> {
                 if now_there.is_none() || now_there != entered {
                     *listener.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     entered = None;
+                    // Looked for often: `up` makes the namespace just after
+                    // the daemon starts, and is done a moment later, when
+                    // what runs there may ask at once.
                     let Some(there) = now_there else {
-                        std::thread::sleep(Duration::from_secs(1));
+                        std::thread::sleep(Duration::from_millis(100));
                         continue;
                     };
                     let bound = enter(&netns).and_then(|()| {

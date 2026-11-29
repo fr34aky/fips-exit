@@ -414,7 +414,7 @@ ip -n c4 -6 route add fd00::/8 dev fips0
 no_offload c4 fips0
 cconf="$FIPS_EXIT_DIR/client.conf"
 mkdir -p "$FIPS_EXIT_DIR/netns-etc"
-printf 'EXIT=%s\nNETNS=c4apps\nSTATUS=%s\nNETNS_ETC=%s\nFIPS_FIREWALL=\n' \
+printf '# the client\nEXIT=%s\nNETNS=c4apps\nSTATUS=%s\nNETNS_ETC=%s\nFIPS_FIREWALL=\nCHECK_TO=8.8.8.2\n' \
   $E "$FIPS_EXIT_DIR/c4.status" "$FIPS_EXIT_DIR/netns-etc" > "$cconf"
 start_client() {
   ip netns exec c4 "$client" daemon --config "$cconf" 2>>"$FIPS_EXIT_DIR/client.log" &
@@ -562,6 +562,38 @@ sleep 3.5
   || fail "status: $("$client" status --config "$cconf")"
 ok "SIGHUP moves the client to the exit its config names, and status says where it is"
 
+# use: another exit, written into the config (by its npub where it is named
+# by one) and told to the daemon; the rest of the config as it was.
+cuse() { nsenter --net=/run/netns/c4 "$client" use "$@" --config "$cconf"; }
+cuse $C1 >/dev/null 2>>"$FIPS_EXIT_DIR/client.log" || fail "use: $(cat "$FIPS_EXIT_DIR/client.log")"
+[ "$(grep -c '^EXIT=' "$cconf")" = 1 ] && grep -qx "EXIT=$C1" "$cconf" && grep -qx "NETNS=c4apps" "$cconf" \
+  && head -1 "$cconf" | grep -qx "# the client" || fail "use wrote the config as: $(cat "$cconf")"
+[ "$(c4count exit)" = $C1 ] || fail "the daemon was not told: $(cat "$FIPS_EXIT_DIR/c4.status")"
+[ "$(ask c4apps 4 8.8.8.2 100)" = timeout ] || fail "the client kept sending to the old exit after use"
+NODE=npub19gvc005p4zwlf6qldnd8yvpumyqcn4xkhedjwrfqs43udk27gkmqu9p3yl   # fd14:af5b:b52d:a042:618:847d:f4e1:32dc
+cuse $NODE >/dev/null || fail "use by npub"
+grep -qx "EXIT=$NODE" "$cconf" || fail "use did not write the npub: $(cat "$cconf")"
+[ "$(c4count exit)" = fd14:af5b:b52d:a042:618:847d:f4e1:32dc ] && [ "$(c4count exit_npub)" = $NODE ] \
+  || fail "the daemon did not take the npub's address: $(cat "$FIPS_EXIT_DIR/c4.status")"
+"$client" status --config "$cconf" | grep -q "^Through the exit $NODE (fd14:af5b:b52d:a042:618:847d:f4e1:32dc)," \
+  || fail "status: $("$client" status --config "$cconf")"
+cuse $C4 >/dev/null 2>&1 && fail "use took this node itself for its exit"
+cuse 2001:db8::1 >/dev/null 2>&1 && fail "use took what is no fips address"
+cuse $E >/dev/null || fail "use, back"
+[ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "the client did not come back to the exit after use"
+ok "use moves the client to another exit and back, by its address or its npub, and leaves the rest of the config"
+
+# check: what of the way through works. All of it here; then, at a node that
+# answers on the mesh and is no exit, the way through is said to be shut.
+r=$(nsenter --net=/run/netns/c4 "$client" check --config "$cconf" 2>&1) || fail "check: $r"
+echo "$r" | grep -q "^All of it works\.$" || fail "check: $r"
+echo "$r" | grep -q "a large packet (1278 bytes, two fragments on the mesh): answers" || fail "check: $r"
+cuse $C1 >/dev/null || fail "use"
+r=$(nsenter --net=/run/netns/c4 "$client" check --config "$cconf" 2>&1) && fail "check said all is well at no exit: $r"
+echo "$r" | grep -q "carries nothing for this node" || fail "check, at no exit: $r"
+cuse $E >/dev/null || fail "use, back"
+ok "check says what works through the exit, and that a node that carries nothing does not"
+
 # The daemon stopped: the namespace stays, and reaches nothing at all. Back,
 # it is carried again.
 kill $client_pid; wait $client_pid 2>/dev/null || true
@@ -571,8 +603,11 @@ ip -n c4apps link show fipsexitc0 >/dev/null 2>&1 && fail "the TUN outlived the 
 r=$(ask c4apps 4 8.8.8.2 100 2>/dev/null || true)
 [ "$r" = 100 ] && fail "THE NAMESPACE REACHED THE INTERNET WITHOUT THE DAEMON"
 start_client
+# At once, as the service's start returns: names too, through a relay that
+# has entered the namespace by then.
+r=$(nsenter --net=/run/netns/c4 "$client" check --config "$cconf" 2>&1) || fail "check, just started: $r"
 [ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "the namespace is not carried again once the daemon is back"
-ok "with the daemon stopped the namespace reaches nothing; started again, it is carried again"
+ok "with the daemon stopped the namespace reaches nothing; started again, it is carried again, names at once"
 
 # down: refused while the daemon runs; then everything goes.
 nsenter --net=/run/netns/c4 "$client" down --config "$cconf" >/dev/null 2>&1 && fail "down while the daemon runs"

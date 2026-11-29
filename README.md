@@ -19,8 +19,9 @@ The client is [fips2go](https://github.com/fr34aky/fips2go) on a phone
   node.
 - **Can be paid as it goes**, through Cashu payment channels, in a build
   that asks for it.
-- **Buys from other exits** from a Linux node's command line,
-  `fips-exit-pay`.
+- **Finds and buys from other exits** from a Linux node's command line,
+  `fips-exit-pay`: the exits that advertise on Nostr, and packages at the
+  paid ones.
 - **Uses an exit from a Linux node**: the programs you start through it go
   out there, `fips-exit-client`; the rest keep the machine's own connection.
 

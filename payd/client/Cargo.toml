@@ -18,11 +18,18 @@ path = "src/main.rs"
 # internet and not over the mesh, and keeps what that takes: a key, and
 # proofs.
 [features]
+default = ["find"]
 channels = ["dep:fips-exit-channel", "dep:cashu", "dep:ureq", "dep:serde"]
+# Finding exits on Nostr (`fips-exit-pay find`): a WebSocket client, TLS for
+# the public relays, and the check of each advert's signature. Built without
+# it (`--no-default-features`), for a router whose target the TLS stack does
+# not build for, an exit is named by its npub, found on another device.
+find = ["dep:tungstenite", "dep:rustls", "dep:webpki-roots", "dep:secp256k1"]
 
 # Few, on purpose: this runs on a node that only wants to use an exit. No
-# wallet, no TLS, no runtime: it talks plain HTTP over the mesh, where fips
-# has encrypted and authenticated the connection already.
+# wallet and no runtime. It talks plain HTTP over the mesh to an exit, where
+# fips has encrypted and authenticated the connection already; TLS is for
+# the public relays `find` asks, and for nothing else.
 [dependencies]
 fips-exit-proto = { path = "../proto" }
 # What the exit's payment service says is JSON.
@@ -32,6 +39,15 @@ serde_json = "1"
 sha2 = "0.10"
 # An invoice or an address as a QR code, drawn in the terminal.
 qrcode = { version = "0.14", default-features = false }
+
+# Only with `find`. A relay is a WebSocket, one question at a time and no
+# runtime; a public one is reached over TLS (ring, and the Mozilla roots
+# built in: a router has no store of its own); an advert is listed only if
+# its author signed it (BIP-340, the C library Bitcoin's own nodes use).
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
+secp256k1 = { version = "0.29", default-features = false, features = ["std"], optional = true }
 
 # Only with `channels`. What both ends of a channel compute, and the Cashu
 # types a mint is asked in: the version the exit's wallet library is of.

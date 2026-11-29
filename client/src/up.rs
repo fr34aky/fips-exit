@@ -243,7 +243,7 @@ pub fn up(config: &Config) -> Result<(), String> {
     }
     command("nft", &["-f", "-"], Some(&host_ruleset(&config.mesh_if, &exit)))?;
 
-    println!("up: {ns} reaches the internet through the exit {exit}, as {own4} and {own6}.");
+    println!("up: {ns} reaches the internet through the exit {}, as {own4} and {own6}.", config.exit_shown());
     println!("Start a program there with: fips-exit-client run -- <program>");
     Ok(())
 }

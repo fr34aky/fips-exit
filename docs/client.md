@@ -1,9 +1,10 @@
 # A client for Linux, OpenWrt, FreeBSD and macOS: design
 
-**Status: phases 1 and 2 of eight are implemented**: the daemon, and the
-apps' mode, on Linux (`fips-exit-client`, in `client/`, with what it shares
-with the exit's daemon in `net/`; [Using an exit from
-Linux](using-an-exit.md) is its page). This document says what is to be built, in which
+**Status: phases 1 to 3 of eight are implemented**: the daemon, the apps'
+mode, and finding and choosing an exit, on Linux (`fips-exit-client`, in
+`client/`, with what it shares with the exit's daemon in `net/`, and
+`fips-exit-pay find`; [Using an exit from Linux](using-an-exit.md) is its
+page). This document says what is to be built, in which
 order, and what was decided against. Each phase will arrive
 as its own pull request, and move what it implements from here into the
 README, a page in `docs/` and `SECURITY-REVIEW.md`; where building a phase
@@ -57,7 +58,7 @@ questions*). A node that does not turn the client on is not changed by it.
 | DNS | The exit's resolver, port 53 on its fips address, through a relay in the daemon, as fips2go does. |
 | What the exit may send | Replies to what the client opened, from public addresses only. The exit cannot open connections to the client, nor send in packets that pass for the mesh or the LAN. |
 | Families | IPv4 and IPv6. The inner IPv6 source is the client's fips address, as the exit expects. |
-| Finding and paying | In `fips-exit-pay`: `find` beside `terms` and `buy`. `fips-exit-client use <npub>` chooses. |
+| Finding and paying | In `fips-exit-pay`: `find` beside `terms` and `buy`. `fips-exit-client use <npub>` chooses, as root; the client never takes an exit from what `fips-exit-pay` keeps for a user. |
 | Where it lives | This repository: a crate of its own, the pieces it shares with `fips-exitd` in a small crate both use, and a package per system. |
 
 ### Decided against
@@ -569,22 +570,61 @@ A paid exit counts what all of them use against this node's package.
 
 ## Finding and choosing
 
-- `fips-exit-pay find [--country CC] [--free | --paid]` asks the relays
-  named in its config (none by default; an exit's `ADVERT_RELAYS` is the
-  natural list) for adverts, checks each event's signature, and reads its
-  tags with `Advert::read`. It lists name, country, access, price and npub.
-  It asks only when it is run: a relay that is asked learns that this node
-  looked for an exit. It needs a WebSocket client and TLS, which
-  `fips-exit-pay` does not have yet, and are its first dependencies beyond
-  what it has. A relay on the mesh (`ws://<npub>.fips`) needs no TLS.
-- `fips-exit-client use <npub>` writes the exit into the config and tells
-  the daemon (SIGHUP). For a paid exit it shows what `fips-exit-pay terms`
-  says, including whether this node has a package there.
-- `fips-exit-client check` sends through the tunnel a small ping and one of
-  1278 bytes to a public address (`CHECK_TO` in the config), and a DNS
-  query through the relay, and says which came back. The large ping finds
-  a route that loses fragments, which fips2go shows as *the exit answers
-  but large packets are lost*.
+- **An exit is named by its npub.** `EXIT=npub1…` in the config: the
+  client works out its fips address itself (`fd` and the first 15 bytes of
+  the SHA-256 of the key, as fips does; `net/src/identity.rs`, with a
+  SHA-256 of its own, so that the client still needs no crate beyond
+  libc). A fips address (`fd…`) still does. The npub is what adverts,
+  fips2go and `fips-exit-pay` name an exit by, and what `status` shows.
+- `fips-exit-pay find [--country CC] [--free | --paid] [--relays "<url>
+  ..."]` asks relays for adverts: those named, or the three that exits are
+  told to publish to and fips2go asks (`relay.damus.io`, `nos.lol`,
+  `offchain.pub`). Running it is the consent: it asks only then, and a
+  relay that is asked learns that this address looked for an exit. Each
+  event counts only if its id is the hash of what it says and its
+  signature is its author's (BIP-340, through the `secp256k1` crate); of
+  each author only the newest counts, and only as `Advert::read` reads it.
+  It lists name, country, access, price, packages and npub, or a line of
+  JSON for each with `--json`; 100 at most, and how many more there were.
+  A relay on the mesh is asked only at the address that follows from its
+  npub, as `fips-exit-pay` asks an exit. Its WebSocket client (`tungstenite`) and
+  TLS (`rustls` with ring, and the Mozilla roots built in) are
+  `fips-exit-pay`'s first dependencies beyond plain HTTP over the mesh,
+  behind a feature (`find`, on by default) that a build for a router can
+  leave out. A relay on the mesh (`ws://<npub>.fips`) needs no TLS.
+- `fips-exit-client use <npub>` (root) writes `EXIT=` into the config,
+  leaving the rest of the file as it was, tells a running daemon (SIGHUP,
+  its process known from the status file and checked by its command line),
+  and does again what `up` puts the exit's address into. It does not ask
+  the exit's terms: that is `fips-exit-pay terms`, which asks the exit the
+  client goes through when no npub is named.
+- **Never from the wallet.** `fips-exit-pay` keeps orders and keys per user
+  (`~/.local/state/fips-exit-pay`), and the daemon runs as root for every
+  user, so it does not take its exit from there: any user could then choose
+  the exit for the others' programs, and with the whole machine's mode for
+  all of its traffic, and the exit sees what it carries. A purchase is not
+  a choice either: packages at two exits, a top-up at one not used, and a
+  free exit leaves nothing behind. The other way round is safe:
+  `/etc/fips-exit/client.conf` is root's and readable by everyone, so
+  `fips-exit-pay` with the exit left out asks the exit the client goes
+  through, and after a purchase or a `join` it says `sudo fips-exit-client
+  use <npub>` where the client goes elsewhere.
+- `fips-exit-client check` (root) asks five things, twice at most and two
+  seconds each, of the exit the daemon goes through (its status file's,
+  said beside the config's if they differ): from this node over the mesh,
+  whether the exit answers a
+  ping and one of 1280 bytes; from inside the namespace, through the
+  tunnel, whether `CHECK_TO` (a public address, `1.1.1.1` by default)
+  answers a ping and one of 1278 bytes, which goes as two fragments on the
+  mesh; and whether a name is answered, by the exit's resolver through the
+  relay or by `DNS`. It ends with one line that says what that means, what
+  came through the exit counting before what answered over the mesh (an
+  exit may drop pings): the exit not reached, large packets lost on the way (which fips2go shows as
+  *the exit answers but large packets are lost*), an exit that answers and
+  carries nothing for this node (not added, or no package: `fips-exit-pay
+  terms` says), fragments lost, or names not answered.
+- `status` says so when the exit has sent nothing since programs last sent
+  to it, and points at `check`.
 
 ## Packages and tests
 
@@ -663,7 +703,7 @@ Each is a small pull request with its tests and its changes to the docs and
 |---|---|
 | 1 | **Done.** **The daemon, on Linux.** The crate, with what it shares with `fips-exitd` in a small crate both use, and the TUN behind one function per system from the start (Linux's only, at first); `cargo check` for macOS and FreeBSD in CI from here on. The two loops for one exit, the checks on inner source and destination, the counts, SIGHUP. In `test/netns.sh` a client of the daemon beside the `ip6tnl` ones, carrying what they cannot (a 1278-byte UDP packet over IPv6, both ways), and refusing a packet from the exit with a mesh or LAN source. |
 | 2 | **Done.** **Apps, on Linux.** `up`, `down`, `run` and `status`: the namespace, its table, `/etc/netns/`, the relay, the drop-in for fips's firewall, the unit, `./install.sh client`. Tested in namespaces: a program in the client's namespace reaches the internet stand-in through the exit and nothing else; its names are answered by the exit; with the daemon stopped it reaches nothing; the exit cannot open a connection to it. |
-| 3 | **Finding and choosing.** `fips-exit-pay find`; `use` and `check`. Tests against the vectors, and a relay stand-in. |
+| 3 | **Done.** **Finding and choosing.** `EXIT` by npub; `fips-exit-pay find`, and the exit left out of `fips-exit-pay` the client's; `use` and `check`. Tests: an advert signed by the exit's own publisher, every field of it changed, the newest of each exit, the relay's address; `use` and `check` in `test/netns.sh`, at the exit and at a node that carries nothing. |
 | 4 | **The whole machine, on Linux.** The BPF mark and its drop-in (failing closed), the table, the rules, the LAN set, the firewall's guarantee, the blackhole, loose reverse paths, resolved's scope of its own, the check for a peer by address. Tested in namespaces for the routing, the guarantee and the blackhole (a stand-in for fips that marks its socket itself); the BPF program in the root CI job; resolved on systemd 252, 255 and 258. |
 | 5 | **A network: Linux routers and OpenWrt.** The rule, the NAT, the redirect; the OpenWrt package (fw4, netifd, UCI, procd). |
 | 6 | **FreeBSD.** Its TUN; apps by VNET jail; a network by FIB; the whole machine with fips in a FIB of its own. |
@@ -690,8 +730,12 @@ Each has the answer this design assumes until someone says otherwise.
   again by itself.
 - **TLS on routers.** `fips-exit-pay find` needs TLS for public relays, and
   the usual Rust TLS stacks do not build for every OpenWrt target (MIPS
-  among them). Assumed: there, an exit is chosen by its npub, found from
-  another device, or from a relay on the mesh.
+  among them). Assumed: there, `fips-exit-pay` is built without `find`, and
+  an exit is chosen by its npub, found from another device.
+- **Relays that cannot be reached.** An exit is found only on a relay it
+  published to, and a network may not reach a given public relay. A relay
+  on the mesh that exits publish to and `find` asks by default would not
+  depend on either side's network; none is named yet.
 - **pfSense and NixOS.** pfSense owns `pf` and rewrites its rules; a
   network's mode there would be pfSense's own gateway and policy routing,
   driven through its configuration. NixOS declares its network; a module,

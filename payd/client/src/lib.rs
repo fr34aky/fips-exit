@@ -10,6 +10,7 @@
 //! fips-exit-pay join    <exit>                       put this node into the package a key opens
 //! fips-exit-pay remove  <exit> <member>...           take members out of it
 //! fips-exit-pay leave   <exit>                       take this node out of the package it is in
+//! fips-exit-pay find    [--country CC] [--free|--paid] [--relays <urls>] [--json]  exits that advertise on Nostr
 //! ```
 //!
 //! A build with `--features channels` pays by payment channel as well
@@ -17,7 +18,9 @@
 //! money: what is said here of holding none is of the build without.
 //!
 //! `<exit>` is the exit's npub, which is its name on the mesh and the way
-//! to it. This program asks the exit's payment service what a browser
+//! to it. Left out, it is the exit `fips-exit-client` goes through, as
+//! `EXIT` names it in the client's config: a file root wrote, read and
+//! never written here. This program asks the exit's payment service what a browser
 //! would ask its page, over the mesh, as this node: fips has authenticated
 //! the connection, so the exit knows who is buying, and this program
 //! checks that the address it talks to is the one that follows from the
@@ -53,6 +56,11 @@ use show::{plain, text};
 
 /// The payment service's port, where an exit's config names no other.
 pub const PORT: u16 = 5170;
+/// Where `fips-exit-client` keeps its config, with the exit it goes through.
+pub const CLIENT_CONFIG: &str = "/etc/fips-exit/client.conf";
+/// The commands an exit may be left out of: those where nothing that could
+/// be an npub follows it (`remove` names members by their npubs).
+const EXIT_LEFT_OUT: [&str; 7] = ["terms", "buy", "order", "key", "package", "join", "leave"];
 /// The terms' format this program knows.
 const TERMS: u64 = 1;
 /// How long a question may take, and a token's purchase: the service takes
@@ -100,6 +108,11 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
   join    <exit>                     put this node into the package the key opens
   remove  <exit> <member>...         take members (npubs, or fips addresses) out of it
   leave   <exit>                     take this node out of the package it is in
+  find    [--country CC] [--free | --paid] [--relays \"<url> ...\"] [--json]
+                                     exits that advertise themselves on Nostr, asked of public relays
+                                     (relay.damus.io, nos.lol, offchain.pub) or of those named
+
+  <exit> left out: the exit fips-exit-client goes through (EXIT in /etc/fips-exit/client.conf), but for remove
 ";
 #[cfg(feature = "channels")]
 const USAGE_CHANNEL: &str = channel::USAGE;
@@ -131,6 +144,28 @@ pub struct Around<'a> {
     /// How long to wait between two looks, for a test; else as the kind of
     /// order has it.
     pub pace: Option<Duration>,
+    /// `fips-exit-client`'s config: [`CLIENT_CONFIG`], but for a test.
+    pub client_config: &'a str,
+}
+
+/// The exit `fips-exit-client` goes through, as the client's config names
+/// it (`EXIT=`, the last one): an npub or a fips address. `None` where
+/// there is no config, or no exit in it.
+pub fn clients_exit(path: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut exit = None;
+    for line in text.lines().map(str::trim).filter(|line| !line.starts_with('#')) {
+        if let Some((_, value)) = line.split_once('=').filter(|(key, _)| key.trim() == "EXIT") {
+            let value = value.trim();
+            let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+            // An empty one is none, and the one before it stands, as the
+            // client reads it.
+            if !value.is_empty() {
+                exit = Some(value.to_ascii_lowercase());
+            }
+        }
+    }
+    exit
 }
 
 /// What `name` and `port` are, as anything on this node resolves a name:
@@ -154,7 +189,11 @@ impl From<Failed> for Stop {
 }
 
 /// The flags there are, and whether each takes a value.
-const FLAGS: [(&str, bool); 18] = [
+const FLAGS: [(&str, bool); 22] = [
+    ("--country", true),
+    ("--relays", true),
+    ("--free", false),
+    ("--paid", false),
     ("--port", true),
     ("--connect", true),
     ("--state", true),
@@ -281,6 +320,28 @@ impl Asked {
                     return Err(Stop::Usage(format!("{} is neither an npub nor a fips address", plain(odd, 80))));
                 }
             }
+            #[cfg(feature = "find")]
+            "find" => {
+                let flags = ["--country", "--free", "--paid", "--relays", "--json"];
+                if let Some(odd) = self.flags.keys().find(|flag| !flags.contains(flag)) {
+                    return Err(Stop::Usage(format!("find takes no {odd}")));
+                }
+                if self.words.len() > 1 {
+                    return usage("find takes no exit: it finds them");
+                }
+                if self.has("--free") && self.has("--paid") {
+                    return usage("--free or --paid: one or the other");
+                }
+                if self.value("--country").is_some_and(|code| !find::country_ok(code)) {
+                    return usage("--country: a country's two letters, as ISO 3166-1 has them (DE, IE, ...)");
+                }
+            }
+            #[cfg(not(feature = "find"))]
+            "find" => {
+                return usage(
+                    "find: this fips-exit-pay is built without it (--no-default-features): name an exit by its npub",
+                );
+            }
             #[cfg(feature = "channels")]
             "channel" => self.channel_rightly()?,
             #[cfg(not(feature = "channels"))]
@@ -321,9 +382,11 @@ macro_rules! note {
     ($around:expr, $($arg:tt)*) => {{ let _ = writeln!($around.err, $($arg)*); }};
 }
 
-// Below the two macros, which it writes with.
+// Below the two macros, which they write with.
 #[cfg(feature = "channels")]
 mod channel;
+#[cfg(feature = "find")]
+pub mod find;
 
 /// Run what `args` ask for (without the program's own name). How it ended.
 pub fn run(args: &[String], around: &mut Around) -> u8 {
@@ -349,13 +412,38 @@ pub fn run(args: &[String], around: &mut Around) -> u8 {
 }
 
 fn command(args: &[String], around: &mut Around) -> Result<u8, Stop> {
-    let asked = Asked::of(args)?;
+    let mut asked = Asked::of(args)?;
     let name = asked.words.first().cloned().unwrap_or_default();
-    let npub = asked.words.get(1).cloned();
     // Asked wrongly, it is said so before any name is looked up.
     if asked.words.is_empty() {
         return Err(Stop::Usage("which command?".into()));
     }
+    #[cfg(feature = "find")]
+    if name == "find" {
+        asked.rightly()?;
+        return find::find(&asked, around);
+    }
+    // Left out, the exit is the one fips-exit-client goes through. A word
+    // that begins as an npub does is one, mistyped or not: it is said so.
+    let named = asked
+        .words
+        .get(1)
+        .is_some_and(|word| word.to_ascii_lowercase().starts_with("npub1") || identity::client(word).is_some());
+    if !named && EXIT_LEFT_OUT.contains(&name.as_str()) {
+        match clients_exit(around.client_config) {
+            Some(exit) if identity::npub_key(&exit).is_some() => asked.words.insert(1, exit),
+            Some(exit) => {
+                return Err(Stop::Usage(format!(
+                    "{name} of which exit? fips-exit-client names its exit by its address ({}) in {}: name the \
+                     exit's npub here, or choose it by its npub (sudo fips-exit-client use <npub>)",
+                    plain(&exit, 60),
+                    around.client_config
+                )));
+            }
+            None => {}
+        }
+    }
+    let npub = asked.words.get(1).cloned();
     asked.rightly()?;
     let npub = npub.ok_or_else(|| Stop::Usage(format!("{name} of which exit? Its npub is missing")))?;
     let exit = reach(&npub, &asked, around)?;
@@ -745,7 +833,10 @@ impl Run {
             say!(around, "paid: {paid} sat arrived{fee}{again}");
             match bought["added"].as_bool() {
                 Some(true) => say!(around, "added to package {id}"),
-                _ => say!(around, "package {id}"),
+                _ => {
+                    say!(around, "package {id}");
+                    self.use_hint(around);
+                }
             }
             if package.get("standing").is_some() {
                 self.package_shown(around, package);
@@ -931,7 +1022,10 @@ impl Run {
             }
             match added {
                 true => say!(around, "added to package {package}"),
-                false => say!(around, "package {package}, with this node in it"),
+                false => {
+                    say!(around, "package {package}, with this node in it");
+                    self.use_hint(around);
+                }
             }
             if order.get("request").is_some() {
                 let ends = date(order["expires"].as_u64().unwrap_or(0));
@@ -1116,7 +1210,22 @@ impl Run {
         let this = terms["you"]["address"]
             .as_str()
             .ok_or_else(|| Stop::Failed("the exit does not say who this node is".into()))?;
-        self.with_key(around, "/v1/package/members", json!({ "add": [this] }))
+        let ended = self.with_key(around, "/v1/package/members", json!({ "add": [this] }))?;
+        if ended == DONE && !self.json() {
+            self.use_hint(around);
+        }
+        Ok(ended)
+    }
+
+    /// How this node goes through the exit it is now in a package at, if
+    /// fips-exit-client does not already: the client's own step, as root.
+    fn use_hint(&self, around: &mut Around) {
+        let exit = &self.exit.npub;
+        let current = clients_exit(around.client_config);
+        let through = current.as_deref().and_then(identity::client).map(|(address, _)| address);
+        if through != identity::npub_key(exit).map(|key| identity::key_address(&key)) {
+            say!(around, "to go through it: sudo fips-exit-client use {exit}");
+        }
     }
 
     fn remove(&self, around: &mut Around) -> Result<u8, Stop> {
@@ -1240,6 +1349,7 @@ mod tests {
                 resolve: &unknown,
                 tty: false,
                 pace: None,
+                client_config: "/nonexistent/client.conf",
             },
         );
         (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -1297,6 +1407,7 @@ mod tests {
                     },
                     tty: false,
                     pace: None,
+                    client_config: "/nonexistent/client.conf",
                 },
             );
             let err = String::from_utf8(err).unwrap();
@@ -1306,6 +1417,75 @@ mod tests {
         // What is said of it is plain text, whatever was typed.
         let (_, _, err) = ran("terms npub1\x1b[2Jx");
         assert!(!err.contains('\x1b'), "{err:?}");
+    }
+
+    fn clients_exit_of(config: &str) -> Option<String> {
+        let dir = scratch(&format!("clients-exit-{}", config.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("client.conf"), config).unwrap();
+        clients_exit(dir.join("client.conf").to_str().unwrap())
+    }
+
+    /// Run `line` with fips-exit-client's config saying `config`: how it
+    /// ended, what it said beside, and the names it looked up.
+    fn with_client_config(line: &str, config: &str) -> (u8, String, Vec<String>) {
+        let dir = scratch(&format!("client-config-{}", line.len() + config.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("client.conf");
+        std::fs::write(&path, config).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let looked_up = std::cell::RefCell::new(Vec::new());
+        let ended = run(
+            &words(line),
+            &mut Around {
+                out: &mut out,
+                err: &mut err,
+                input: &mut std::io::empty(),
+                env: &|_| None,
+                resolve: &|name, port| {
+                    looked_up.borrow_mut().push(name.to_string());
+                    unknown(name, port)
+                },
+                tty: false,
+                pace: None,
+                client_config: path.to_str().unwrap(),
+            },
+        );
+        (ended, String::from_utf8(err).unwrap(), looked_up.into_inner())
+    }
+
+    #[test]
+    fn the_exit_left_out_is_the_clients() {
+        let config = format!("# the client\nEXIT=fd00::1\nEXIT=\"{}\"\nMODE=apps\n", NPUB.to_uppercase());
+        for line in ["terms", "package", "join", "leave", "order", "buy 1gb --invoice"] {
+            let (ended, err, looked_up) = with_client_config(line, &config);
+            assert_eq!(looked_up, vec![format!("{NPUB}.fips")], "{line}: {err}");
+            assert_eq!(ended, FAILED, "{line}: {err}");
+        }
+        // Named, it is the one named, whatever the client goes through.
+        let other = "npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+        let (ended, err, looked_up) = with_client_config(&format!("terms {other}"), &config);
+        assert!(ended == USAGE && looked_up.is_empty() && err.contains("is no npub"), "{err}");
+        // Named by its address: still named, and refused, since the exit is
+        // asked by its npub.
+        let (ended, err, looked_up) = with_client_config("terms fd00::1", &config);
+        assert!(ended == USAGE && looked_up.is_empty() && err.contains("is no npub"), "{err}");
+        // An empty EXIT after one: the one before stands, as the client reads it.
+        assert_eq!(clients_exit_of(&format!("EXIT={NPUB}\nEXIT=\n")), Some(NPUB.to_string()));
+        // Not for remove, where a member is named by its npub.
+        let (ended, err, looked_up) = with_client_config(&format!("remove {NPUB}"), &config);
+        assert!(ended == USAGE && looked_up.is_empty() && err.contains("needs more than that"), "{err}");
+        // A client that names its exit by its address: the npub is asked for.
+        let (ended, err, looked_up) = with_client_config("terms", "EXIT=fd00::1\n");
+        assert!(ended == USAGE && looked_up.is_empty() && err.contains("by its address (fd00::1)"), "{err}");
+        // No exit there, or no config: as before.
+        for config in ["EXIT=\n", "#EXIT=fd00::1\n"] {
+            let (ended, err, _) = with_client_config("terms", config);
+            assert!(ended == USAGE && err.contains("Its npub is missing"), "{err}");
+        }
+        let (ended, _, err) = ran("terms");
+        assert!(ended == USAGE && err.contains("Its npub is missing"), "{err}");
+        assert_eq!(clients_exit("/nonexistent/client.conf"), None);
     }
 
     #[test]
@@ -1322,6 +1502,7 @@ mod tests {
                     resolve,
                     tty: false,
                     pace: None,
+                    client_config: "/nonexistent/client.conf",
                 },
             );
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -1407,6 +1588,7 @@ mod tests {
                     resolve: &unknown,
                     tty: false,
                     pace: None,
+                    client_config: "/nonexistent/client.conf",
                 },
             )
         };
@@ -1435,6 +1617,7 @@ mod tests {
                 resolve: &unknown,
                 tty: true,
                 pace: Some(Duration::from_millis(20)),
+                client_config: "/nonexistent/client.conf",
             },
         );
         // The stand-in ends once it has given its last answer, a moment

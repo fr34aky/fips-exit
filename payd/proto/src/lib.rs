@@ -64,12 +64,12 @@ pub const VERSION: &str = "1";
 /// holds them equal).
 pub const DEFAULT_RELAYS: &[&str] = &[
     "ws://npub1lx2m36mtzpvae7caw6tphqzhuyufg82y63p8lvd8n6nvkdkw0thq08hdpz.fips",
-    "wss://relay.damus.io",
     "wss://nos.lol",
-    "wss://relay.primal.net",
     "wss://offchain.pub",
     "wss://relay.snort.social",
     "wss://relay.nostr.net",
+    "wss://nostr.bitcoiner.social",
+    "wss://relay.primal.net",
 ];
 
 /// The longest name and note, in characters.

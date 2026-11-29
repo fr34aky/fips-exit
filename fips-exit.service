@@ -11,10 +11,15 @@ Requires=fips.service
 # DNS_UPSTREAMS for the daemon's resolver, if the config sets it.
 # ACCESS=paid there makes the daemon open its control socket for accounts,
 # and CLIENT_COUNTS=on for the counts of the clients on the list, in the
-# directory below: root's, and gone with the service.
+# directory below: root's, and gone with the service. In paid mode the
+# daemon gives the socket (and only it) to the group fips-exit, which the
+# payment service is in; the directory is passable for that, and nothing in
+# it can be listed. It must stay root's: systemd puts a directory whose
+# owner was changed back to root, and everything in it, at the unit's next
+# command.
 EnvironmentFile=-/etc/fips-exit/config
 RuntimeDirectory=fips-exit
-RuntimeDirectoryMode=0750
+RuntimeDirectoryMode=0711
 ExecStart=/usr/local/sbin/fips-exitd
 ExecStartPost=/bin/sh -c 'for i in $(seq 80); do ip link show fipsexit0 >/dev/null 2>&1 && exec /usr/local/sbin/fips-exit up; sleep 0.5; done; exit 1'
 ExecStopPost=/usr/local/sbin/fips-exit down

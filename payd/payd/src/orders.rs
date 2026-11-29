@@ -1956,11 +1956,31 @@ mod tests {
         let wallets = Arc::new(Wallets::open(&dir, &[nowhere.clone(), w.mint.clone()]).await.unwrap());
         assert!(wallets.mints[0].reach().await.is_err());
         assert!(!wallets.ready());
+        // Never reached: what it sells for is not known, and is not said.
+        assert!(!wallets.mints[0].known() && !wallets.mints[1].known());
         let (parsed, _) = wallet::parse(&token).unwrap();
         let named = wallets.mint_of(&parsed).expect("an accepted mint, reached or not");
         assert!(!named.ready(), "not reached yet");
         wallets.mints[1].reach().await.unwrap();
         assert!(wallets.ready() && named.ready());
+        assert!(wallets.mints[1].known() && !wallets.mints[0].known());
+        // A start after that: the one reached is known before it is reached
+        // again, the other still is not.
+        drop(wallets);
+        let again = Wallets::open(&dir, &[nowhere.clone(), w.mint.clone()]).await.unwrap();
+        assert!(again.mints[1].known() && !again.mints[1].ready() && !again.mints[0].known());
+        drop(again);
+        // Reached last, longer ago than a mint is spoken of: no more.
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap().to_str().unwrap().starts_with("reached-"))
+            .expect("when it was reached is written down");
+        let long_ago = crate::sync::unix_now() - wallet::KNOWN_FOR - 60;
+        std::fs::write(&file, format!("{long_ago}\n")).unwrap();
+        let later = Wallets::open(&dir, &[nowhere.clone(), w.mint.clone()]).await.unwrap();
+        assert!(!later.mints[1].known());
+        drop(later);
         assert!(Wallets::open(&dir, &[w.mint.clone(), format!("{}/", w.mint)]).await.is_err(), "the same mint twice");
     }
 }

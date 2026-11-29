@@ -43,7 +43,7 @@ makes one does it over the daemon's socket, below.
 Accounts are made over a Unix socket, `/run/fips-exit/control.sock`, which
 the daemon opens only with `ACCESS=paid` or `CLIENT_COUNTS=on` (or
 `--control <path>`). With `ACCESS=paid`, at its default place, it is
-opened to the group `fips-exit` (mode 0660, its directory 0750), which the
+opened to the group `fips-exit` (mode 0660; its directory stays root's, 0711), which the
 payment service is in: whoever is in that group can make accounts.
 Otherwise, or with `--control`, it is root's alone. Opened for the counts
 alone it takes no accounts. One command a line; every answer ends in a line that begins `ok` or

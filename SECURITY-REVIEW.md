@@ -346,10 +346,14 @@ IPv4 address derived from the client's fips address.
   `<npub>.fips`, and starts at all, only when that npub's fips address is
   one this node has; a stale key file is not believed.
 - **The daemon's socket given away further than meant.** In paid mode the
-  daemon gives the socket, and the directory systemd made for it, to the
-  group `fips-exit`. Only that socket at its own place: one put anywhere
-  else with `--control` stays root's, and so does its directory, which may
-  be shared with others (`/run` itself).
+  daemon gives the socket to the group `fips-exit`. Only that socket at its
+  own place: one put anywhere else with `--control` stays root's. Its
+  directory, which systemd makes, stays root's and is passable by anyone
+  (0711), so nothing in it can be listed and the socket's own mode decides.
+  It is not given to the group: systemd puts a runtime directory whose
+  owner was changed back to the unit's, with everything in it, the next
+  time it starts one of the unit's commands, which took the socket back
+  from the group a moment after it was given.
 - **The payment service making accounts it should not.** It is in the
   daemon's admission now: whatever it puts is carried. It must put a
   package's members, for the package's bytes and end, only while the

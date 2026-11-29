@@ -52,8 +52,9 @@ pub struct Config {
     /// nothing is sold at that mint. 0: as much as there is.
     pub wallet_cap: u64,
     /// Where what the wallet holds is sent on, if anywhere: a Lightning
-    /// address of the operator's. And above how much at a mint, in sat.
-    pub sweep_to: Option<String>,
+    /// address of the operator's, a BOLT12 offer, or a BIP-353 name. And
+    /// above how much at a mint, in sat.
+    pub sweep_to: Option<Payee>,
     pub sweep_above: u64,
     /// The mints, of those in `mints`, at which a payment channel is
     /// taken: mints the operator does not run. Read in every build; only
@@ -70,6 +71,76 @@ pub const DEFAULT_WALLET_CAP: u64 = 500_000;
 /// not above how much (`SWEEP_ABOVE`), and the least that may be.
 pub const DEFAULT_SWEEP_ABOVE: u64 = 20_000;
 pub const LEAST_SWEEP_ABOVE: u64 = 100;
+
+/// Where what the wallet holds is sent on (`SWEEP_TO`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Payee {
+    /// A Lightning address, `name@host`: its host is asked for an invoice
+    /// of the amount (LNURL-pay).
+    Address(String),
+    /// A BOLT12 offer that names no amount, `lno1…`: it is paid as it is,
+    /// for whatever amount, and asks no host for anything.
+    Offer(String),
+    /// A BIP-353 name, `₿name@domain`: a TXT record of the domain's, signed
+    /// by DNSSEC, says the offer it is paid by.
+    Name(String),
+}
+
+impl Payee {
+    /// `text` as one of the three, written as the config writes it; or
+    /// why it is none of them.
+    pub fn of(text: &str) -> Result<Payee, String> {
+        if let Some(name) = text.strip_prefix('₿') {
+            // Looked up as <user>.user._bitcoin-payment.<domain>: every label
+            // of that is 63 bytes at the most, and all of it 253.
+            let fits = name.split_once('@').is_some_and(|(user, domain)| {
+                user.len() + domain.len() + "..user._bitcoin-payment.".len() <= 253
+                    && std::iter::once(user).chain(domain.split('.')).all(|label| label.len() <= 63)
+            });
+            return match is_lightning_address(name) && fits {
+                true => Ok(Payee::Name(text.to_string())),
+                false => Err("a BIP-353 name is ₿name@domain, in small letters, and short enough for DNS".into()),
+            };
+        }
+        let lower = text.to_ascii_lowercase();
+        if lower.starts_with("lno1") {
+            let offer: lightning::offers::offer::Offer =
+                lower.parse().map_err(|e| format!("that is no BOLT12 offer ({e:?})"))?;
+            if offer.amount().is_some() {
+                return Err("the offer names an amount: one that names none is what takes whatever is sent".into());
+            }
+            // One that ends, or is for another chain, would be paid until it
+            // ends, or never: the wallet would fill up meanwhile.
+            if offer.absolute_expiry().is_some() {
+                return Err("the offer ends: one that does not is what the wallet can be sent on to for good".into());
+            }
+            let bitcoin =
+                lightning::bitcoin::constants::ChainHash::using_genesis_block(lightning::bitcoin::Network::Bitcoin);
+            if !offer.supports_chain(bitcoin) {
+                return Err("the offer is for another chain than bitcoin's".into());
+            }
+            return Ok(Payee::Offer(lower));
+        }
+        match is_lightning_address(text) {
+            true => Ok(Payee::Address(text.to_string())),
+            false => Err("a Lightning address is name@host in small letters (you@example.org)".into()),
+        }
+    }
+
+    /// As it is written, and kept with what is sent there.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Payee::Address(text) | Payee::Offer(text) | Payee::Name(text) => text,
+        }
+    }
+}
+
+impl std::fmt::Display for Payee {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // pad: so that a precision ({:.80}) shortens an offer in the log.
+        f.pad(self.as_str())
+    }
+}
 
 /// Is `text` written as a Lightning address is: a name, an `@`, and a host
 /// with a dot in it? Whether it is one is found out when it is paid.
@@ -210,12 +281,12 @@ impl Config {
         let wallet_cap = sat("WALLET_CAP", DEFAULT_WALLET_CAP)?;
         let sweep_to = match get("SWEEP_TO") {
             "" => None,
-            address if is_lightning_address(address) => Some(address.to_string()),
-            address => {
-                return Err(Wrong(format!(
-                    "SWEEP_TO={address}: a Lightning address, name@host in small letters (you@example.org)"
-                )));
-            }
+            text => Some(Payee::of(text).map_err(|why| {
+                Wrong(format!(
+                    "SWEEP_TO={text:.200}: {why}. It takes a Lightning address (you@example.org), a BOLT12 offer \
+                     that names no amount (lno1…), or a BIP-353 name (₿you@example.org)"
+                ))
+            })?),
         };
         let sweep_above = sat("SWEEP_ABOVE", DEFAULT_SWEEP_ABOVE)?;
         if sweep_above < LEAST_SWEEP_ABOVE {
@@ -279,9 +350,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            (said.wallet_cap, said.sweep_to.as_deref(), said.sweep_above),
-            (0, Some("me+exit@pay.example.org"), 5000)
+            (said.wallet_cap, said.sweep_to.clone(), said.sweep_above),
+            (0, Some(Payee::Address("me+exit@pay.example.org".into())), 5000)
         );
+        // An offer that names no amount, in either case; a BIP-353 name.
+        let offer = fips_exit_test_mint::offer(None);
+        for written in [offer.clone(), offer.to_ascii_uppercase()] {
+            let said = config(&format!("{base}SWEEP_TO={written}\n")).unwrap().unwrap();
+            assert_eq!(said.sweep_to, Some(Payee::Offer(offer.clone())));
+        }
+        let said = config(&format!("{base}SWEEP_TO=₿me@example.org\n")).unwrap().unwrap();
+        assert_eq!(said.sweep_to, Some(Payee::Name("₿me@example.org".into())));
+        // An offer that names an amount would refuse what is sent on.
+        let fixed = fips_exit_test_mint::offer(Some(1000));
+        let refused = config(&format!("{base}SWEEP_TO={fixed}\n")).unwrap_err();
+        assert!(refused.to_string().contains("names an amount"), "{refused}");
         for wrong in [
             "WALLET_CAP=lots",
             "WALLET_CAP=-1",
@@ -293,6 +376,10 @@ mod tests {
             "SWEEP_TO=me@example.org.",
             "SWEEP_TO=https://example.org/x@y",
             "SWEEP_TO=me@example.org/path",
+            "SWEEP_TO=lno1notanoffer",
+            "SWEEP_TO=₿Me@example.org",
+            "SWEEP_TO=₿example.org",
+            "SWEEP_TO=₿aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.org",
             "SWEEP_ABOVE=99",
             // Full before it is sent on: it would sell nothing, for good.
             "SWEEP_TO=me@example.org\nSWEEP_ABOVE=500000",

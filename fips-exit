@@ -27,8 +27,9 @@ arrives in a wallet of the service's own:
   fips-exit channels                                     the payment channels, where the service takes them
 
 What the wallet holds is taken out of it by these, and by nothing a buyer
-does. SWEEP_TO in the config (a Lightning address) sends it on by itself,
-above SWEEP_ABOVE sat at a mint; at WALLET_CAP sat a mint sells nothing more:
+does. SWEEP_TO in the config (a Lightning address, a BOLT12 offer or a
+BIP-353 name) sends it on by itself, above SWEEP_ABOVE sat at a mint; at
+WALLET_CAP sat a mint sells nothing more:
 
   fips-exit wallet token <sat> [mint]                    a Cashu token of that much: its text is the money
   fips-exit wallet tokens                                the tokens handed out that nobody has redeemed
@@ -36,6 +37,9 @@ above SWEEP_ABOVE sat at a mint; at WALLET_CAP sat a mint sells nothing more:
   fips-exit wallet pay <invoice> [mint] [--yes]          pay a Lightning invoice out of the wallet (asks first);
                                                          ends with 0 when it is paid, 1 when not, 3 when the
                                                          mint has not said yet
+  fips-exit wallet pay <offer> [mint] [--sat <n>] [--yes]
+                                                         the same for a BOLT12 offer (lno1…), at a mint that
+                                                         pays them (NUT-25): --sat for one that names no amount
   fips-exit wallet sweep [mint]                          send on to SWEEP_TO now, whatever is held; ends alike
   fips-exit wallet out                                   what left the wallet, and what it cost
 
@@ -1566,19 +1570,31 @@ def wallet_take_back(name):
 
 
 def wallet_pay(invoice, *more):
-    """Pay a Lightning invoice out of the wallet: what it takes is asked of
-    the mint and shown, and it is paid when the operator says so."""
+    """Pay a Lightning invoice, or a BOLT12 offer, out of the wallet: what it
+    takes is asked of the mint and shown, and it is paid when the operator
+    says so. An offer that names no amount is paid --sat."""
+    more = list(more)
     yes = "--yes" in more
+    amount = None
+    if "--sat" in more:
+        at = more.index("--sat")
+        if at + 1 >= len(more):
+            raise TypeError
+        amount = more[at + 1]
+        if not (amount.isascii() and amount.isdigit() and 0 < int(amount) < 21 * 10**14):
+            die(f"--sat {shown(amount, 40)}: a number of sat, more than none")
+        del more[at:at + 2]
     mints = [word for word in more if word != "--yes"]
-    if len(mints) > 1:
+    if len(mints) > 1 or any(word.startswith("--") for word in mints):
         raise TypeError
-    invoice = word_of(invoice.strip().removeprefix("lightning:"), "an invoice")
-    asked = payd(f"quote {invoice}" + (f" {word_of(mints[0], 'a mint')}" if mints else ""), wait=60)
+    invoice = word_of(invoice.strip().removeprefix("lightning:"), "an invoice or an offer")
+    mint_word = word_of(mints[0], "a mint") if mints else "-"
+    asked = payd(f"quote {invoice} {mint_word}" + (f" {amount}" if amount else ""), wait=60)
     try:
         _, quote, sat, fee_most, _expires, mint = asked[0].split()
         sat, fee_most = int(sat), int(fee_most)
     except (ValueError, IndexError):
-        die("the payment service did not say what the invoice takes")
+        die("the payment service did not say what paying it takes")
     print(f"This pays {sat} sat out of the wallet at {shown(mint, 256)}. The mint may take up to {fee_most} sat\n"
           "more for it, and gives back what it does not use.")
     if not yes:
@@ -1650,11 +1666,15 @@ def cmd_wallet(*args):
         cap, sweep_to, above = int(said[2]), said[3], int(said[4])
         print(f"It may hold {cap} sat at a mint (WALLET_CAP): from there on nothing is sold at that mint."
               if cap else "It may hold any amount (WALLET_CAP=0).")
-        print(f"Above {above} sat at a mint it is sent on to {shown(sweep_to, 320)} (SWEEP_TO, SWEEP_ABOVE)."
+        # An offer is long: its beginning and its end say which it is.
+        to = shown(sweep_to, 2048)
+        if to.lower().startswith("lno1"):
+            to = f"the offer {to[:24]}…{to[-16:]}"
+        print(f"Above {above} sat at a mint it is sent on to {to} (SWEEP_TO, SWEEP_ABOVE)."
               if sweep_to != "-" else "It is sent on nowhere by itself (SWEEP_TO is not set).")
     print("What the wallet holds is whoever's has its seed: the file `seed` in the service's state directory\n"
           "(/var/lib/fips-exit-payd, or /var/lib/private/fips-exit-payd). Keep a copy of it, and keep it safe.\n"
-          "To take out what it holds: fips-exit wallet token <sat>, or fips-exit wallet pay <invoice>.")
+          "To take out what it holds: fips-exit wallet token <sat>, or fips-exit wallet pay <invoice or offer>.")
 
 
 def cmd_orders():

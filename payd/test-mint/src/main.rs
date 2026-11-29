@@ -43,6 +43,15 @@ fn main() {
                 println!("{}", fips_exit_test_mint::invoice(sat, fate));
                 Ok(())
             }
+            ["offer", ref sat @ ..] => {
+                let sat = match sat {
+                    [] => None,
+                    [sat] => Some(sat.parse().map_err(|_| format!("{sat}: sat"))?),
+                    _ => return Err("an offer of so many sat, or of any amount".to_string()),
+                };
+                println!("{}", fips_exit_test_mint::offer(sat));
+                Ok(())
+            }
             ["redeem", mint, token] => {
                 let wallet = fips_exit_test_mint::wallet(mint).await?;
                 let got = wallet.receive(token, Default::default()).await.map_err(|e| e.to_string())?;
@@ -60,7 +69,7 @@ fn main() {
             _ => {
                 Err("usage: fips-exit-test-mint serve <[address]:port> [fee-ppk] | token <mint URL> <sat> [with-fee] \
                       | hold <mint URL> | pay <mint URL> <invoice> | last <mint URL> \
-                      | invoice <sat> [fails|hangs] | redeem <mint URL> <token> \
+                      | invoice <sat> [fails|hangs] | offer [sat] | redeem <mint URL> <token> \
                       | deposit <mint URL> <address> <sat>"
                     .to_string())
             }

@@ -49,8 +49,8 @@ use cdk::mint_url::MintUrl;
 use cdk::nuts::nut00::KnownMethod;
 use cdk::nuts::nut04::MintMethodOptions;
 use cdk::nuts::{
-    BlindedMessage, CheckStateRequest, CurrencyUnit, MeltQuoteState, MintQuoteState, PaymentMethod, PreMintSecrets,
-    ProofsMethods, PublicKey, RestoreRequest, SecretKey, State, Token,
+    BlindedMessage, CheckStateRequest, CurrencyUnit, MeltOptions, MeltQuoteState, MintQuoteState, PaymentMethod,
+    PreMintSecrets, ProofsMethods, PublicKey, RestoreRequest, SecretKey, State, Token,
 };
 use cdk::wallet::types::{
     KeysetLoadPolicy, OperationData, ReceiveSagaState, SendSagaState, TransactionDirection, TransactionId,
@@ -254,6 +254,46 @@ fn bolt11() -> PaymentMethod {
     PaymentMethod::Known(KnownMethod::Bolt11)
 }
 
+fn bolt12() -> PaymentMethod {
+    PaymentMethod::Known(KnownMethod::Bolt12)
+}
+
+/// Does a mint's description of itself say that it pays BOLT12 offers in
+/// sat (NUT-05, for the method `bolt12`: NUT-25)?
+fn pays_offers(info: &cdk::nuts::MintInfo) -> bool {
+    let melting = &info.nuts.nut05;
+    !melting.disabled && melting.get_settings(&CurrencyUnit::Sat, &bolt12()).is_some()
+}
+
+/// Is `request` a BOLT12 offer, rather than an invoice? Either is written
+/// in either case.
+pub fn is_offer(request: &str) -> bool {
+    request.trim().to_ascii_lowercase().starts_with("lno1")
+}
+
+/// The amount `offer` names, in millisatoshi, if it names one; or why it
+/// cannot be paid from here.
+fn offer_amount(offer: &str) -> Result<Option<u64>, String> {
+    use lightning::offers::offer::{Amount, Offer};
+    let read: Offer = offer.parse().map_err(|e| format!("that is no BOLT12 offer ({e:?})"))?;
+    if read.is_expired() {
+        return Err("the offer has ended".into());
+    }
+    let bitcoin = lightning::bitcoin::constants::ChainHash::using_genesis_block(lightning::bitcoin::Network::Bitcoin);
+    if !read.supports_chain(bitcoin) {
+        return Err("the offer is for another chain than bitcoin's".into());
+    }
+    match read.amount() {
+        None => Ok(None),
+        // The wallet pays whole sat.
+        Some(Amount::Bitcoin { amount_msats }) if amount_msats % 1000 != 0 => Err(format!(
+            "the offer names {amount_msats} msat, which is no whole number of sat: it is not paid from here"
+        )),
+        Some(Amount::Bitcoin { amount_msats }) => Ok(Some(amount_msats)),
+        Some(Amount::Currency { .. }) => Err("the offer names an amount in another currency than bitcoin".into()),
+    }
+}
+
 fn said(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -327,6 +367,8 @@ pub struct Mint {
     lightning: std::sync::Mutex<Option<Lightning>>,
     /// And of payments on the chain, if it takes any for sat.
     chain: std::sync::Mutex<Option<Chain>>,
+    /// Whether it said that it pays BOLT12 offers (NUT-25).
+    offers: AtomicBool,
     /// What the wallet held here when that was last asked, in sat; and the
     /// most it may hold (0: any amount), from where on nothing is sold.
     held: AtomicU64,
@@ -370,6 +412,7 @@ impl Mint {
             *self.version.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = version;
             *self.lightning.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Lightning::of(&info);
             *self.chain.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Chain::of(&info);
+            self.offers.store(pays_offers(&info), Ordering::Relaxed);
             if self.count_first.load(Ordering::Relaxed) || self.look_ahead.load(Ordering::Relaxed) {
                 let _turn = self.turn.lock().await;
                 if self.count_first.load(Ordering::Relaxed) || self.behind().await? {
@@ -689,10 +732,46 @@ impl Mint {
         }
     }
 
-    /// What it takes to pay `invoice` from the wallet, as the mint quotes
-    /// it. Nothing is paid by asking. The caller holds [`Mint::turn`].
-    pub async fn payable(&self, invoice: &str) -> Result<Payable, String> {
-        let quote = within(self.wallet.melt_quote(bolt11(), invoice, None, None)).await?;
+    /// Did the mint say, when it was last reached, that it pays BOLT12
+    /// offers (NUT-25)?
+    pub fn pays_offers(&self) -> bool {
+        self.offers.load(Ordering::Relaxed)
+    }
+
+    fn offers_paid_here(&self) -> Result<(), String> {
+        match self.pays_offers() {
+            true => Ok(()),
+            false => Err(format!("{} does not say that it pays BOLT12 offers (NUT-25)", self.name)),
+        }
+    }
+
+    /// What it takes to pay `request` from the wallet, as the mint quotes
+    /// it: a Lightning invoice, or a BOLT12 offer. An offer that names no
+    /// amount is paid `sat`; one that does, that amount (and `sat`, if it
+    /// is said, must be it); an invoice, what it names. Nothing is paid by
+    /// asking. The caller holds [`Mint::turn`].
+    pub async fn payable(&self, request: &str, sat: Option<u64>) -> Result<Payable, String> {
+        let request = request.trim();
+        let quote = if is_offer(request) {
+            let offer = request.to_ascii_lowercase();
+            let msat = sat.map(|sat| sat.checked_mul(1000).ok_or("too much")).transpose()?;
+            let options = match (offer_amount(&offer)?, msat) {
+                (Some(_), None) => None,
+                (Some(named), Some(msat)) if named == msat => None,
+                (Some(named), Some(_)) => {
+                    return Err(format!("the offer names {} sat, and is paid that or nothing", named / 1000));
+                }
+                (None, Some(msat)) => Some(MeltOptions::new_amountless(msat)),
+                (None, None) => return Err("the offer names no amount: say how much".into()),
+            };
+            self.offers_paid_here()?;
+            within(self.wallet.melt_quote(bolt12(), offer, options, None)).await?
+        } else {
+            if sat.is_some() {
+                return Err("an invoice names its amount itself: an amount is said for an offer only".into());
+            }
+            within(self.wallet.melt_quote(bolt11(), request, None, None)).await?
+        };
         Ok(Payable {
             quote: quote.id,
             sat: quote.amount.to_u64(),
@@ -701,18 +780,49 @@ impl Mint {
         })
     }
 
-    /// The same for `sat` sent to a Lightning address: its host is asked
-    /// for an invoice of that much (and nothing else is asked of it), which
-    /// the library checks to be for that much and for that address.
-    pub async fn payable_to(&self, address: &str, sat: u64) -> Result<Payable, String> {
+    /// The same for `sat` sent to `payee`:
+    ///
+    /// - a Lightning address: its host is asked for an invoice of that much
+    ///   (and nothing else is asked of it), which the library checks to be
+    ///   for that much and for that address;
+    /// - a BOLT12 offer: paid that much as it is;
+    /// - a BIP-353 name: the offer its DNSSEC-signed TXT record names,
+    ///   which the library proves (asking Google's public resolvers for the
+    ///   proof), paid that much.
+    ///
+    /// The library checks the mint's quote to be for that much. Besides the
+    /// payable, what is paid: the payee as it is written, and for a name
+    /// the offer it stood for this time (`₿name@domain:lno1…`), which its
+    /// domain may change between one payment and the next.
+    pub async fn payable_to(&self, payee: &crate::config::Payee, sat: u64) -> Result<(Payable, String), String> {
+        use crate::config::Payee;
         let msat = sat.checked_mul(1000).ok_or("too much")?;
-        let quote = within(self.wallet.melt_lightning_address_quote(address, cdk::Amount::from(msat))).await?;
-        Ok(Payable {
+        let quote = match payee {
+            Payee::Address(address) => {
+                within(self.wallet.melt_lightning_address_quote(address, cdk::Amount::from(msat))).await?
+            }
+            Payee::Offer(offer) => {
+                self.offers_paid_here()?;
+                let options = Some(MeltOptions::new_amountless(msat));
+                within(self.wallet.melt_quote(bolt12(), offer, options, None)).await?
+            }
+            Payee::Name(name) => {
+                self.offers_paid_here()?;
+                let asked = self.wallet.melt_bip353_quote(name, cdk::Amount::from(msat), bitcoin::Network::Bitcoin);
+                within(asked).await?
+            }
+        };
+        let to_whom = match payee {
+            Payee::Name(name) => format!("{name}:{}", quote.request.to_ascii_lowercase()),
+            other => other.as_str().to_string(),
+        };
+        let payable = Payable {
             quote: quote.id,
             sat: quote.amount.to_u64(),
             fee_most: quote.fee_reserve.to_u64(),
             expires: quote.expiry,
-        })
+        };
+        Ok((payable, to_whom))
     }
 
     /// What the wallet's file knows of `quote`, a payment it asked a price
@@ -1047,6 +1157,7 @@ impl Wallets {
                 again: again.clone(),
                 lightning: std::sync::Mutex::new(lightning),
                 chain: std::sync::Mutex::new(chain),
+                offers: AtomicBool::new(remembered.as_ref().is_some_and(pays_offers)),
                 held: AtomicU64::new(0),
                 cap: AtomicU64::new(0),
                 out: std::sync::Mutex::new(Vec::new()),

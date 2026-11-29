@@ -1177,13 +1177,16 @@ pub mod testing {
         }
         let mut desk = Desk::new(wallets, control);
         desk.give_up = give_up;
-        // What is sent on goes to an invoice of the tests' own making,
-        // which meets the fate the test says.
+        // What is sent on to a Lightning address goes to an invoice of the
+        // tests' own making, which meets the fate the test says: no host of
+        // an address is asked. An offer is paid as it is, by the mint.
         let fate = Arc::new(Mutex::new(fips_exit_test_mint::Fate::Paid));
         let its_fate = fate.clone();
-        desk.sweeping.source = crate::payouts::Source::Invoices(Box::new(move |sat| {
-            fips_exit_test_mint::invoice(sat, *its_fate.lock().unwrap())
-        }));
+        if matches!(config.sweep_to, None | Some(crate::config::Payee::Address(_))) {
+            desk.sweeping.source = crate::payouts::Source::Invoices(Box::new(move |sat| {
+                fips_exit_test_mint::invoice(sat, *its_fate.lock().unwrap())
+            }));
+        }
         desk.sweeping.pay_time = Duration::from_secs(3);
         desk.invoices.at_once(0);
         let mut site = Site::new(config, exit, Arc::new(Store::in_memory()), Seats::default(), Arc::default());

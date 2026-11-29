@@ -227,7 +227,7 @@ pub async fn start_with(listen: SocketAddr, input_fee_ppk: u64, invoice_seconds:
         paying: paying.clone(),
     };
     let backend = Arc::new(backend);
-    for method in [KnownMethod::Bolt11, KnownMethod::Onchain] {
+    for method in [KnownMethod::Bolt11, KnownMethod::Bolt12, KnownMethod::Onchain] {
         builder
             .add_payment_processor(
                 CurrencyUnit::Sat,
@@ -254,7 +254,7 @@ pub async fn start_with(listen: SocketAddr, input_fee_ppk: u64, invoice_seconds:
         .map_err(said)?;
     mint.set_quote_ttl(QuoteTTL::new(invoice_seconds, 3600)).await.map_err(said)?;
     mint.start().await.map_err(said)?;
-    let ways = vec!["bolt11".to_string(), "onchain".to_string()];
+    let ways = vec!["bolt11".to_string(), "bolt12".to_string(), "onchain".to_string()];
     let router = cdk_axum::create_mint_router(Arc::new(mint), ways).await.map_err(said)?;
     // What a test says of the mint's invoices, beside what a mint answers.
     let (holding, payer, asked, chain) = (paying.clone(), paying.clone(), paying.clone(), paying);
@@ -378,6 +378,21 @@ pub fn invoice(sat: u64, fate: Fate) -> String {
     };
     let says = serde_json::to_string(&says).expect("a description");
     cdk_fake_wallet::create_fake_invoice(sat * 1000, says).to_string()
+}
+
+/// A BOLT12 offer for a mint of these tests to pay: of `sat`, or of any
+/// amount (`None`), as a wallet that is paid gives one. The fake backend
+/// pays any offer. Nobody is paid by it.
+pub fn offer(sat: Option<u64>) -> String {
+    use lightning::bitcoin::secp256k1::{Secp256k1, SecretKey};
+    let key = SecretKey::from_slice(&random::<32>()).expect("a key");
+    let builder = lightning::offers::offer::OfferBuilder::new(key.public_key(&Secp256k1::new()))
+        .description("a test's own".to_string());
+    let builder = match sat {
+        Some(sat) => builder.amount_msats(sat * 1000),
+        None => builder,
+    };
+    builder.build().expect("an offer").to_string()
 }
 
 /// A wallet at `mint`, in memory, with a seed of its own.

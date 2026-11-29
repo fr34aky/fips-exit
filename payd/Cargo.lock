@@ -566,6 +566,7 @@ dependencies = [
  "async-trait",
  "bitreq",
  "cashu",
+ "dnssec-prover",
  "futures",
  "futures-channel",
  "getrandom 0.4.3",
@@ -576,6 +577,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "thiserror",
+ "tokio",
  "tokio-tungstenite 0.26.2",
  "tracing",
  "url",
@@ -928,6 +930,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9468f1a08c50bd1e5ad91b151e11ce8e806f8fa1c1eb9b07f66c7011de45a2e"
 dependencies = [
  "bitcoin_hashes 0.14.101",
+ "tokio",
 ]
 
 [[package]]
@@ -1046,6 +1049,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "lightning",
  "qrcode",
  "rusqlite",
  "serde",
@@ -1072,6 +1076,7 @@ dependencies = [
  "cdk-fake-wallet",
  "cdk-sqlite",
  "futures",
+ "lightning",
  "serde_json",
  "tokio",
  "tokio-stream",

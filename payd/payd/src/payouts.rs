@@ -6,9 +6,11 @@
 //!
 //! ```text
 //! a token            ecash of the wallet's as text, for whoever is given it
-//! an invoice paid    the mint pays a Lightning invoice with what the wallet holds
-//! sent on            the same, by itself, to the operator's Lightning address
-//!                    (SWEEP_TO) once a mint holds more than SWEEP_ABOVE
+//! an invoice paid    the mint pays a Lightning invoice, or a BOLT12 offer
+//!                    (NUT-25), with what the wallet holds
+//! sent on            the same, by itself, to the operator's Lightning address,
+//!                    BOLT12 offer or BIP-353 name (SWEEP_TO), once a mint
+//!                    holds more than SWEEP_ABOVE
 //! ```
 //!
 //! And a wallet that holds as much as it may (`WALLET_CAP`) sells nothing
@@ -56,10 +58,11 @@ fn fee_bound(sat: u64) -> u64 {
     sat / 20 + 20
 }
 
-/// Where an invoice for what is sent on comes from.
+/// Where what is sent on is quoted.
 pub enum Source {
-    /// The Lightning address in the config: its host is asked.
-    Address,
+    /// `SWEEP_TO` in the config: a Lightning address's host is asked for an
+    /// invoice, an offer is paid as it is, a BIP-353 name is looked up.
+    Config,
     /// Whatever a test says.
     #[cfg(test)]
     Invoices(Box<dyn Fn(u64) -> String + Send + Sync>),
@@ -79,7 +82,7 @@ pub struct Sweeping {
 
 impl Default for Sweeping {
     fn default() -> Self {
-        Sweeping { source: Source::Address, after: Mutex::default(), every: EVERY, pay_time: PAY_TIME }
+        Sweeping { source: Source::Config, after: Mutex::default(), every: EVERY, pay_time: PAY_TIME }
     }
 }
 
@@ -336,8 +339,12 @@ fn as_kept(invoice: &str) -> String {
 
 /// An invoice is paid once: not one that a withdrawal paid already, or is
 /// paying. A mint, and the Lightning node behind it, would refuse it too;
-/// this does not wait for them to.
+/// this does not wait for them to. An offer is made to be paid again and
+/// again, and is not held to it.
 fn not_paid_before(site: &Site, invoice: &str) -> Result<(), String> {
+    if crate::wallet::is_offer(invoice) {
+        return Ok(());
+    }
     match stored(site.store.withdrawal_to(&as_kept(invoice)))? {
         Some(before) => Err(format!(
             "that invoice was paid out of this wallet already, or is being paid: withdrawal {} ({})",
@@ -347,13 +354,19 @@ fn not_paid_before(site: &Site, invoice: &str) -> Result<(), String> {
     }
 }
 
-/// What paying `invoice` from the wallet at a mint would take. Nothing is
-/// paid by asking.
-pub async fn quote(site: &Site, named: Option<&str>, invoice: &str) -> Result<(String, Payable), String> {
+/// What paying `invoice` from the wallet at a mint would take: a Lightning
+/// invoice, or a BOLT12 offer, of `sat` where the offer names no amount.
+/// Nothing is paid by asking.
+pub async fn quote(
+    site: &Site,
+    named: Option<&str>,
+    invoice: &str,
+    sat: Option<u64>,
+) -> Result<(String, Payable), String> {
     let mint = mint_named(desk(site)?, named)?;
     not_paid_before(site, invoice)?;
     let _turn = mint.turn.lock().await;
-    let payable = mint.payable(invoice).await?;
+    let payable = mint.payable(invoice, sat).await?;
     Ok((mint.name.clone(), payable))
 }
 
@@ -406,7 +419,7 @@ pub async fn pay_quoted(site: &Site, named: Option<&str>, quote: &str) -> Result
         return Err("that quote has ended: ask what the invoice takes again".into());
     }
     if stored(site.store.withdrawals(usize::MAX))?.iter().any(|w| w.quote.as_deref() == Some(quote)) {
-        return Err("that quote was paid from already: an invoice is paid once".into());
+        return Err("that quote was paid from already: a quote is paid once".into());
     }
     not_paid_before(site, &invoice)?;
     pay(site, mint, &payable, INVOICE, &as_kept(&invoice)).await
@@ -528,7 +541,7 @@ pub async fn sweep(site: &Site, desk: &Desk, mint: &Mint, whatever: bool) -> Res
         let tries = if fits { tries } else { tries + 1 };
         let mut after = desk.sweeping.after.lock().unwrap_or_else(|p| p.into_inner());
         after.insert(mint.name.clone(), (Instant::now() + AFTER_A_FAILURE, tries));
-        eprintln!("fips-exit-payd: {}: {holds} sat were not sent on to {to}: {why}", mint.name);
+        eprintln!("fips-exit-payd: {}: {holds} sat were not sent on to {to:.80}: {why}", mint.name);
         Err(why)
     };
     let sat = holds.saturating_sub(left_for_fees(holds, tries));
@@ -536,11 +549,11 @@ pub async fn sweep(site: &Site, desk: &Desk, mint: &Mint, whatever: bool) -> Res
         return failed("too little to send on, after what the mint may take".into(), true);
     }
     let asked = match &desk.sweeping.source {
-        Source::Address => mint.payable_to(to, sat).await,
+        Source::Config => mint.payable_to(to, sat).await,
         #[cfg(test)]
-        Source::Invoices(make) => mint.payable(&make(sat)).await,
+        Source::Invoices(make) => mint.payable(&make(sat), None).await.map(|payable| (payable, to.to_string())),
     };
-    let payable = match asked {
+    let (payable, to_whom) = match asked {
         Ok(payable) => payable,
         Err(e) => return failed(format!("no price for it: {e}"), true),
     };
@@ -553,7 +566,7 @@ pub async fn sweep(site: &Site, desk: &Desk, mint: &Mint, whatever: bool) -> Res
     if payable.sat.saturating_add(payable.fee_most) > holds {
         return failed(format!("it takes up to {} sat more than the wallet holds", payable.fee_most), false);
     }
-    let (id, left) = pay(site, mint, &payable, SWEEP, to).await?;
+    let (id, left) = pay(site, mint, &payable, SWEEP, &to_whom).await?;
     match &left {
         // What did not fit after all (the mint takes for what goes in,
         // too): more is left for it next time. Any other failure (no way
@@ -904,11 +917,11 @@ mod tests {
         let w = world(0, GIVE_UP).await;
         sold(&w).await;
         // What it takes is asked first, and asking pays nothing.
-        let (mint, payable) = quote(&w.site, None, &fips_exit_test_mint::invoice(500, Fate::Paid)).await.unwrap();
+        let (mint, payable) = quote(&w.site, None, &fips_exit_test_mint::invoice(500, Fate::Paid), None).await.unwrap();
         assert_eq!((mint.as_str(), payable.sat), (w.mint.as_str(), 500));
         assert!((1..=25).contains(&payable.fee_most), "{payable:?}");
         assert!(withdrawals(&w).is_empty() && w.holds().await == 1564);
-        assert!(quote(&w.site, None, "not an invoice").await.is_err());
+        assert!(quote(&w.site, None, "not an invoice", None).await.is_err());
         // Paid: what left is what was paid and what the mint took.
         let (id, left) = pay_quoted(&w.site, None, &payable.quote).await.unwrap();
         let Left::Paid { sat: 500, fee, .. } = left else { panic!("{left:?}") };
@@ -925,20 +938,72 @@ mod tests {
         // An invoice is paid once: not by its quote again, and not by a
         // new quote for it, however it is written.
         assert!(pay_quoted(&w.site, None, &payable.quote).await.unwrap_err().contains("paid from already"));
-        let again = quote(&w.site, None, &paid.to_whom.to_ascii_uppercase()).await.unwrap_err();
+        let again = quote(&w.site, None, &paid.to_whom.to_ascii_uppercase(), None).await.unwrap_err();
         assert!(again.contains("paid out of this wallet already") && again.contains(&id), "{again}");
         assert!(pay_quoted(&w.site, None, "no-such-quote").await.unwrap_err().contains("no such quote"));
         // More than the wallet holds is not begun.
-        let (_, too_much) = quote(&w.site, None, &fips_exit_test_mint::invoice(holds, Fate::Paid)).await.unwrap();
+        let (_, too_much) = quote(&w.site, None, &fips_exit_test_mint::invoice(holds, Fate::Paid), None).await.unwrap();
         assert!(pay_quoted(&w.site, None, &too_much.quote).await.unwrap_err().contains("the wallet holds"));
         assert_eq!(withdrawals(&w).len(), 1);
         // A payment that fails takes nothing.
-        let (_, fails) = quote(&w.site, None, &fips_exit_test_mint::invoice(100, Fate::Fails)).await.unwrap();
+        let (_, fails) = quote(&w.site, None, &fips_exit_test_mint::invoice(100, Fate::Fails), None).await.unwrap();
         let (_, left) = pay_quoted(&w.site, None, &fails.quote).await.unwrap();
         assert!(matches!(left, Left::Not(_)), "{left:?}");
         assert_eq!(w.holds().await, holds);
         let failed = withdrawals(&w).into_iter().find(|out| out.sat == 100).unwrap();
         assert_eq!((failed.state.as_str(), failed.cost_sat), ("failed", 0));
+        the_books_agree(&w).await;
+    }
+
+    /// A BOLT12 offer (NUT-25) is paid like an invoice: of the amount said,
+    /// where it names none, and again and again, being made for that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_offer_is_paid_from_the_wallet() {
+        let w = world(0, GIVE_UP).await;
+        sold(&w).await;
+        assert!(w.the_mint().pays_offers(), "the tests' mint says it pays offers");
+        let any = fips_exit_test_mint::offer(None);
+        // One that names no amount is paid what is said, and needs it said.
+        assert!(quote(&w.site, None, &any, None).await.unwrap_err().contains("names no amount"));
+        let (_, payable) = quote(&w.site, None, &any, Some(300)).await.unwrap();
+        assert_eq!(payable.sat, 300);
+        let (id, left) = pay_quoted(&w.site, None, &payable.quote).await.unwrap();
+        assert!(matches!(left, Left::Paid { sat: 300, .. }), "{left:?}");
+        let paid = withdrawals(&w).into_iter().find(|out| out.id == id).unwrap();
+        assert_eq!((paid.kind.as_str(), paid.state.as_str(), paid.to_whom.as_str()), (INVOICE, "done", any.as_str()));
+        // And again, however it is written: an offer is not paid once.
+        let (_, again) = quote(&w.site, None, &any.to_ascii_uppercase(), Some(100)).await.unwrap();
+        assert!(matches!(pay_quoted(&w.site, None, &again.quote).await.unwrap().1, Left::Paid { sat: 100, .. }));
+        // Its quote is, all the same.
+        assert!(pay_quoted(&w.site, None, &again.quote).await.unwrap_err().contains("paid from already"));
+        // One that names an amount is paid that, and not another.
+        let fixed = fips_exit_test_mint::offer(Some(200));
+        assert_eq!(quote(&w.site, None, &fixed, None).await.unwrap().1.sat, 200);
+        assert_eq!(quote(&w.site, None, &fixed, Some(200)).await.unwrap().1.sat, 200);
+        assert!(quote(&w.site, None, &fixed, Some(150)).await.unwrap_err().contains("names 200 sat"));
+        // An invoice names its own.
+        let invoice = fips_exit_test_mint::invoice(50, Fate::Paid);
+        assert!(quote(&w.site, None, &invoice, Some(50)).await.unwrap_err().contains("names its amount"));
+        assert!(quote(&w.site, None, "lno1notanoffer", Some(50)).await.unwrap_err().contains("no BOLT12 offer"));
+        the_books_agree(&w).await;
+    }
+
+    /// The wallet is sent on to an offer (SWEEP_TO=lno1…) by the mint, with
+    /// no host asked for anything.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_wallet_is_sent_on_to_an_offer() {
+        let offer = fips_exit_test_mint::offer(None);
+        let w = world_with(0, GIVE_UP, 3600, "", &format!("SWEEP_TO={offer}\nSWEEP_ABOVE=1000\n")).await;
+        let desk = w.site.desk.as_ref().unwrap();
+        w.buy(BUYER, "big", &w.token(1500).await, None).await.unwrap();
+        let Some((id, Left::Paid { sat, .. })) = sweep(&w.site, desk, w.the_mint(), false).await.unwrap() else {
+            panic!("nothing was sent on")
+        };
+        assert_eq!(sat, 1500 - (1500 / 50 + 4), "what is held, less what is left for the mint to take");
+        let [sent] = &withdrawals(&w)[..] else { panic!("one withdrawal") };
+        assert_eq!((sent.id.as_str(), sent.kind.as_str(), sent.state.as_str()), (id.as_str(), SWEEP, "done"));
+        assert_eq!((sent.sat, sent.to_whom.as_str()), (sat, offer.as_str()));
+        assert!(w.holds().await < 40);
         the_books_agree(&w).await;
     }
 
@@ -951,7 +1016,7 @@ mod tests {
         sold(&w).await;
         // The answer alone lost: the wallet asks the mint what became of
         // it, and it is paid.
-        let (_, payable) = quote(&w.site, None, &fips_exit_test_mint::invoice(200, Fate::Paid)).await.unwrap();
+        let (_, payable) = quote(&w.site, None, &fips_exit_test_mint::invoice(200, Fate::Paid), None).await.unwrap();
         w.proxy.lose_melt_answers();
         let (_, left) = pay_quoted(&w.site, None, &payable.quote).await.unwrap();
         assert!(matches!(left, Left::Paid { sat: 200, .. }), "{left:?}");
@@ -959,7 +1024,7 @@ mod tests {
         let held = w.holds().await;
         // The answer lost and the mint away: not known, which is not
         // failed.
-        let (_, payable) = quote(&w.site, None, &fips_exit_test_mint::invoice(500, Fate::Paid)).await.unwrap();
+        let (_, payable) = quote(&w.site, None, &fips_exit_test_mint::invoice(500, Fate::Paid), None).await.unwrap();
         w.proxy.lose_a_melt_answer_and_go_away();
         let (id, left) = pay_quoted(&w.site, None, &payable.quote).await.unwrap();
         assert_eq!(left, Left::Pending);
@@ -998,7 +1063,7 @@ mod tests {
     async fn a_payment_under_way_keeps_the_wallet_from_being_sent_on() {
         let w = world_with(0, GIVE_UP, 3600, "", "SWEEP_TO=me@example.org\nSWEEP_ABOVE=100\n").await;
         sold(&w).await;
-        let (_, hangs) = quote(&w.site, None, &fips_exit_test_mint::invoice(500, Fate::Hangs)).await.unwrap();
+        let (_, hangs) = quote(&w.site, None, &fips_exit_test_mint::invoice(500, Fate::Hangs), None).await.unwrap();
         let (_, left) = pay_quoted(&w.site, None, &hangs.quote).await.unwrap();
         assert_eq!(left, Left::Pending);
         assert_eq!(settle(&w.site, w.the_mint()).await, 1, "and it is still under way when asked");

@@ -658,12 +658,14 @@ class Command(unittest.TestCase):
             "tokens": "token 01a2-name https://mint.example.org cashuBtokentext asked\n"
                       "token 02b3-name https://b.example cashuBothertext unasked\nok 2\n",
             "take-back 01a2-name": "back 1000\nok\n",
-            f"quote {invoice}": "quote q-1 500 10 1800000000 https://mint.example.org\nok\n",
+            f"quote {invoice} -": "quote q-1 500 10 1800000000 https://mint.example.org\nok\n",
+            "quote lno1exampleoffer - 300": "quote q-3 300 10 1800000000 https://mint.example.org\nok\n",
+            "pay q-3 https://mint.example.org": "paid w6123456789abcdef 300 1 -\nok\n",
             "pay q-1 https://mint.example.org": "paid w1123456789abcdef 500 1 -\nok\n",
             "sweep": "paid w2123456789abcdef 900 2 -\nnothing https://b.example\nok\n",
             "sweep https://c.example": "paid w3123456789abcdef 900 2 -\nerror https://c.example is not reached\nok\n",
             "sweep https://d.example": "pending w4123456789abcdef\nok\n",
-            "quote lnbc7fails": "quote q-7 500 10 1800000000 https://mint.example.org\nok\n",
+            "quote lnbc7fails -": "quote q-7 500 10 1800000000 https://mint.example.org\nok\n",
             "pay q-7 https://mint.example.org": "failed w5123456789abcdef no way to the payee\nok\n",
             "withdrawals": "withdrawal w1123456789abcdef done 1800000000 invoice 500 501 https://mint.example.org "
                            + invoice + "x" * 60 + "\nwithdrawal w0123456789abcdef back 1800000000 token 1000 0 "
@@ -692,6 +694,15 @@ class Command(unittest.TestCase):
         self.assertIn("--yes", str(status))
         self.assertNotIn("paid:", out)
         self.assertIn("not an invoice", str(self.run_wallet("pay", "lnbc1 pay q-2", "--yes")[0]))
+        # An offer that names no amount is paid what --sat says; --sat is a number, and has one.
+        status, out, _ = self.run_wallet("pay", "lno1exampleoffer", "--sat", "300", "--yes")
+        self.assertEqual(status, 0)
+        self.assertIn("This pays 300 sat out of the wallet", out)
+        self.assertIn("paid: 300 sat", out)
+        for not_sat in ("0", "-5", "many", "٥"):
+            self.assertIn("a number of sat", str(self.run_wallet("pay", "lno1exampleoffer", "--sat", not_sat)[0]))
+        with self.assertRaises(TypeError):  # the usage, which the command's top level prints
+            self.run_wallet("pay", "lno1exampleoffer", "--sat")
         status, out, _ = self.run_wallet("sweep")
         self.assertEqual(status, 0)
         self.assertIn("paid: 900 sat", out)

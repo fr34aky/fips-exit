@@ -807,6 +807,15 @@ class Command(unittest.TestCase):
                     x.publish({}, x.DEFAULT_RELAYS[0])
             self.assertEqual(connected, [(its, 80)])
 
+    def test_a_run_that_takes_too_long_tries_no_more_relays(self):
+        relay = Relay(lambda e: [["OK", e["id"], True, ""]])
+        self.addCleanup(relay.close)
+        self.configure(ADVERT_RELAYS=relay.url)
+        with unittest.mock.patch.object(x, "RUN_BUDGET", -1):
+            status, out = self.run_advert()
+        self.assertNotEqual(status, 0)
+        self.assertIn(f"{relay.url}: not tried, the run took too long", out)
+
     def test_one_relay_down_is_said_and_the_other_counts(self):
         relay = Relay(lambda e: [["OK", e["id"], True, ""]])
         self.addCleanup(relay.close)

@@ -857,6 +857,10 @@ MAX_LIFETIME = 31 * 86400
 # out by itself.
 ADVERT_TTL = 3 * 3600
 RELAY_TIMEOUT = 10
+# A run starts no relay after this many seconds: its unit stops it at ten
+# minutes, and a relay whose addresses all fail one by one takes
+# RELAY_TIMEOUT for each.
+RUN_BUDGET = 8 * 60
 # ISO 3166-1 alpha-2, as assigned. The same list as payd/proto's.
 COUNTRIES = (
     "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI "
@@ -1329,7 +1333,11 @@ def cmd_advert(what="publish"):
         print(json.dumps(event, ensure_ascii=False))
         return
     accepted = 0
+    started = time.monotonic()
     for url in urls:
+        if time.monotonic() - started > RUN_BUDGET:
+            print(f"{url}: not tried, the run took too long (the next one tries it again)")
+            continue
         try:
             remark = publish(event, url)
             accepted += 1

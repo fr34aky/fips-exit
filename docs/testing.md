@@ -4,8 +4,8 @@ What the tests are, what they need, and what each checks. The
 [README](../README.md) has the commands.
 
 ```sh
-cargo test                      # the daemon's admission and routing rules
-cargo build --release && unshare -Urnm test/netns.sh
+cargo test --workspace          # the daemon's admission and routing rules, and the client's
+cargo build --release --workspace && unshare -Urnm test/netns.sh
 cargo test --manifest-path payd/Cargo.toml   # the advert's tags, the price, the payment service
 python3 -I -m unittest discover -s test      # the script's advert
 ```
@@ -23,7 +23,16 @@ The second runs the daemon and the script against the real kernel, without
 root and without fips: network namespaces stand in for two clients, the
 exit and the internet, and a 1280-byte link stands in for the mesh. It
 checks both families, NAT, full-size packets in both directions, TCP, the
-binding of a client to its addresses, isolation, removal and teardown. Then
+binding of a client to its addresses, isolation, removal and teardown. A
+third client is `fips-exit-client`: its daemon in the node's namespace and
+`up` making the namespace its programs run in. It checks that only the
+tunnel is there, both families, full-size packets both ways (IPv6 from the
+client among them, which `ip6tnl` cannot send), that nothing goes from
+another address or fips's port, names through the relay for a program
+started with `run`, that packets made by the exit to pass for a LAN host or
+a mesh node are refused and that nothing unasked reaches a program, SIGHUP,
+`status`, that the namespace reaches nothing while the daemon is stopped,
+and `down`. It needs `nsenter` (util-linux). Then
 the same exit with `ACCESS=paid`, behind a stand-in for fips's firewall: no
 node without an account is carried, two members share an account counted to
 the byte and are cut off at the grant, a member reaches the internet and

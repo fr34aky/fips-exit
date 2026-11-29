@@ -11,15 +11,9 @@ fips-exit-pay terms npub1…                       # what the exit costs
 fips-exit-pay buy npub1… 1gb --invoice           # a Lightning invoice, with a QR code
 ```
 
-The tunnel itself is the kernel's `ip6tnl`: the commands are in
-`test/netns.sh` ([Running an exit](running-an-exit.md), *What the operator
-and the client should know*, has the settings). A client of this
-repository's own, for Linux, OpenWrt, FreeBSD and macOS, is designed in
-[the client's design](client.md). Its daemon is in place (phase 1); what
-sets it up for programs, with its firewall and DNS, comes with phase 2.
-Until then it is not for the host's own default route: that would send
-fips's own traffic to its peers into the tunnel, where the daemon refuses
-it, and the node would lose its peers and with them the exit.
+The tunnel itself is `fips-exit-client`, which `./install.sh client`
+installs too: programs started through it go out at the exit
+([Using an exit from Linux](using-an-exit.md)).
 
 ## In detail
 

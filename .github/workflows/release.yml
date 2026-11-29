@@ -84,15 +84,15 @@ jobs:
       - name: build
         run: |
           set -euo pipefail
-          cargo build --release --locked
+          cargo build --release --locked -p fips-exitd -p fips-exit-client
           cargo build --release --locked --manifest-path payd/Cargo.toml -p fips-exit-payd -p fips-exit-pay
       - name: pack
         run: |
           set -euo pipefail
           name="fips-exit-$VERSION-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          install -m 755 target/release/fips-exitd payd/target/release/fips-exit-payd payd/target/release/fips-exit-pay fips-exit install.sh "dist/$name/"
-          install -m 644 fips-exit.service fips-exit-advert.service fips-exit-advert.timer fips-exit-payd.service LICENSE README.md "dist/$name/"
+          install -m 755 target/release/fips-exitd target/release/fips-exit-client payd/target/release/fips-exit-payd payd/target/release/fips-exit-pay fips-exit install.sh "dist/$name/"
+          install -m 644 fips-exit.service fips-exit-advert.service fips-exit-advert.timer fips-exit-payd.service fips-exit-client.service client.conf.example LICENSE README.md "dist/$name/"
           # What is packed is what was tagged: the daemon says the tag's version.
           [[ $("dist/$name/fips-exitd" --version) == "fips-exitd $VERSION" ]] || { echo "::error::fips-exitd --version says $("dist/$name/fips-exitd" --version)"; exit 1; }
           tar -C dist -czf "dist/$name.tar.gz" "$name"

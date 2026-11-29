@@ -116,8 +116,10 @@ carried from it and to it. `status` then shows a line for each.
 - fips2go also ships an exit node of its own, a Docker container
   (`exit-node/` there). It speaks the same contract and needs none of this
   repository; the two differ in what they offer, not in what a client sends.
-- Other Linux fips nodes can be clients with the kernel's `ip6tnl`
-  (`mode any`, `encaplimit none`, remote = the exit's fips address; the
-  commands are in `test/netns.sh`). A kernel client cannot send a non-TCP
-  IPv6 packet over 1240 bytes, for the reason in
-  [How it works](how-it-works.md#packet-sizes).
+- Other Linux fips nodes are clients with `fips-exit-client`
+  ([Using an exit from Linux](using-an-exit.md)). The kernel's `ip6tnl`
+  speaks the same contract too (`mode any`, `encaplimit none`, remote = the
+  exit's fips address; the commands are in `test/netns.sh`), but cannot send
+  a non-TCP IPv6 packet over 1240 bytes, for the reason in
+  [How it works](how-it-works.md#packet-sizes), and filters nothing the
+  exit sends.

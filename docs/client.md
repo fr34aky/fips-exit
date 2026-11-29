@@ -1,8 +1,9 @@
 # A client for Linux, OpenWrt, FreeBSD and macOS: design
 
-**Status: phase 1 of eight is implemented**: the daemon, on Linux
-(`fips-exit-client daemon`, in `client/`, with what it shares with the
-exit's daemon in `net/`). This document says what is to be built, in which
+**Status: phases 1 and 2 of eight are implemented**: the daemon, and the
+apps' mode, on Linux (`fips-exit-client`, in `client/`, with what it shares
+with the exit's daemon in `net/`; [Using an exit from
+Linux](using-an-exit.md) is its page). This document says what is to be built, in which
 order, and what was decided against. Each phase will arrive
 as its own pull request, and move what it implements from here into the
 README, a page in `docs/` and `SECURITY-REVIEW.md`; where building a phase
@@ -236,10 +237,12 @@ The same on every system, except where said.
   both directions; the client clamps it too, so that it does not rest on
   the exit.
 - **The DNS relay.** Queries go to port 53 of the exit's fips address from
-  a socket of the host's, and answers back to the asker. Where the asker is
-  in a namespace or a jail, a child of the daemon listens on `127.0.0.1:53`
-  in there and hands the queries to the daemon over a socket pair: the
-  same on every system that has one. The relay parses nothing but the
+  a socket of the host's, bound to the fips address, and answers back to
+  the asker. Where the asker is in a namespace, a thread of the daemon
+  enters it (`setns`, which on Linux a thread can do alone) and listens on
+  `127.0.0.1:53` there, entering it again when it is made again; a jail is
+  entered by a process, so on FreeBSD a child of the daemon will listen
+  there and hand the queries over a socket pair. The relay parses nothing but the
   header's ID, holds a bounded number of queries at once, and answers none
   itself. `DNS=<address>` in the config sends the queries through the
   tunnel to a resolver of the user's choice instead, as ordinary traffic.
@@ -265,14 +268,18 @@ it needs raw sockets and a TUN, and moves nothing but packets.
 `fips-exit-client up` with `MODE=apps` (the default on Linux):
 
 - makes the namespace, and moves the daemon's TUN into it. The TUN gets the
-  inner IPv4 address and the fips address, and the namespace a default
-  route for each family through it, and `lo`. Nothing else: no veth, no
-  route to the host, no way to the mesh.
+  inner IPv4 address and the fips address, and no link-local one
+  (`addrgenmode none`), and the namespace a default route for each family
+  through it, and `lo`. Nothing else: no veth, no route to the host, no way
+  to the mesh. (A kernel with tunnel modules loaded puts their fallback
+  devices, `ip6tnl0` and the like, in every new namespace, down and with
+  no address.)
 - loads an nftables table in the namespace: from the TUN, `established`
   and `related` only; TCP's MSS clamped both ways.
 - writes `/etc/netns/<namespace>/resolv.conf` (the relay) and
-  `/etc/netns/<namespace>/nsswitch.conf`, which `ip netns exec` mounts over
-  their places in `/etc` for what it starts. The second is a copy of the
+  `/etc/netns/<namespace>/nsswitch.conf` (`NETNS_ETC` names another place
+  than `/etc/netns`), which `run` mounts over their places in `/etc`, as `ip
+  netns exec` does for what it starts. The second is a copy of the
   host's with one line changed, `hosts: files dns`: a host's `hosts:` line
   names `resolve` (systemd-resolved, asked through a socket that is a file
   and so reachable from the namespace) and often `mdns`, and either would
@@ -288,12 +295,22 @@ it needs raw sockets and a TUN, and moves nothing but packets.
 `fips-exit-client run -- <program> [args]`, run as the user, starts a
 program in the namespace as that user. It takes what a desktop program
 needs from the caller's environment (`WAYLAND_DISPLAY`, `DISPLAY`,
-`XAUTHORITY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`) and hands only
-those to its privileged half, which it runs through sudo: sudo would drop
-them. The privileged half enters the namespace and a mount namespace of its
-own, covers the sockets through which a name could still be looked up on
-the host (`/run/nscd`, which glibc asks before it reads `nsswitch.conf`;
-systemd-resolved's and Avahi's), and starts the program as the user. The
+`XAUTHORITY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, and `TERM`,
+`COLORTERM`, `LANG`, `LC_ALL`, `PATH`) and hands only those to its
+privileged half, which it runs through sudo: sudo would drop them. The
+privileged half looks the user up and takes on its groups while the host's
+directory can still be asked, enters the namespace and a mount namespace of
+its own, covers the sockets through which a name could still be looked up
+on the host (`/run/nscd` always, which glibc asks before it reads
+`nsswitch.conf`, made first where nscd is not running; systemd-resolved's
+and Avahi's where they are), mounts the namespace's two files over
+`/etc`'s (where `/etc/resolv.conf` leads into a covered directory, the file
+is made inside the cover), and starts the program as the user who called
+sudo (or doas, or pkexec; root itself names one with `--user`). Under such
+a tool every command reads the default config only, so that a user cannot
+name a namespace or files of their own; and the program cannot gain
+privileges (`PR_SET_NO_NEW_PRIVS`), so that no setuid program inside reads
+those files with root's rights. The
 Wayland socket, the session bus and the X11 socket under `/tmp/.X11-unix`
 are files, and reach the desktop from a namespace; X11's abstract socket
 and a session bus at an abstract address do not.
@@ -302,7 +319,9 @@ When the daemon stops, its TUN goes, and with it the namespace's routes:
 what runs there reaches nothing until it is back. `fips-exit-client up`
 runs again when the daemon starts (from its unit), and puts the TUN back
 into the namespace. A program inside keeps running through the gap; its
-connections may not.
+connections may not. So the unit has no `ExecStopPost=down`: the namespace
+outlives the daemon, and `down` is run by hand once the service is stopped
+(it refuses while the daemon's status file is fresh).
 
 What it does not do: carry the mesh into the namespace. A program in it
 reaches the internet through the exit and nothing else, not `.fips` names
@@ -643,7 +662,7 @@ Each is a small pull request with its tests and its changes to the docs and
 | # | What |
 |---|---|
 | 1 | **Done.** **The daemon, on Linux.** The crate, with what it shares with `fips-exitd` in a small crate both use, and the TUN behind one function per system from the start (Linux's only, at first); `cargo check` for macOS and FreeBSD in CI from here on. The two loops for one exit, the checks on inner source and destination, the counts, SIGHUP. In `test/netns.sh` a client of the daemon beside the `ip6tnl` ones, carrying what they cannot (a 1278-byte UDP packet over IPv6, both ways), and refusing a packet from the exit with a mesh or LAN source. |
-| 2 | **Apps, on Linux.** `up`, `down`, `run` and `status`: the namespace, its table, `/etc/netns/`, the relay, the drop-in for fips's firewall, the unit, `./install.sh client`. Tested in namespaces: a program in the client's namespace reaches the internet stand-in through the exit and nothing else; its names are answered by the exit; with the daemon stopped it reaches nothing; the exit cannot open a connection to it. |
+| 2 | **Done.** **Apps, on Linux.** `up`, `down`, `run` and `status`: the namespace, its table, `/etc/netns/`, the relay, the drop-in for fips's firewall, the unit, `./install.sh client`. Tested in namespaces: a program in the client's namespace reaches the internet stand-in through the exit and nothing else; its names are answered by the exit; with the daemon stopped it reaches nothing; the exit cannot open a connection to it. |
 | 3 | **Finding and choosing.** `fips-exit-pay find`; `use` and `check`. Tests against the vectors, and a relay stand-in. |
 | 4 | **The whole machine, on Linux.** The BPF mark and its drop-in (failing closed), the table, the rules, the LAN set, the firewall's guarantee, the blackhole, loose reverse paths, resolved's scope of its own, the check for a peer by address. Tested in namespaces for the routing, the guarantee and the blackhole (a stand-in for fips that marks its socket itself); the BPF program in the root CI job; resolved on systemd 252, 255 and 258. |
 | 5 | **A network: Linux routers and OpenWrt.** The rule, the NAT, the redirect; the OpenWrt package (fw4, netifd, UCI, procd). |

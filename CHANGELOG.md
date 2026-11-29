@@ -21,6 +21,13 @@ its version, and that section becomes the release's notes
   state: letting in only replies is the firewall's, which phase 2 sets up
   with `fips-exit-client up`, as it sets the routes. Its counts are in a
   status file; SIGHUP reads the exit from its config again.
+- Programs through an exit from a Linux node (phase 2 of `docs/client.md`,
+  `docs/using-an-exit.md`): `fips-exit-client up` makes a network namespace
+  whose only way out is the daemon's TUN, with a firewall that lets in only
+  replies and a resolver that is the daemon's relay to the exit's;
+  `fips-exit-client run -- <program>` starts a program there, as yourself;
+  `status` and `down`. The service `fips-exit-client`, `./install.sh client`
+  installs it, and releases carry it.
 
 ## [0.1.0] - 2026-11-29
 

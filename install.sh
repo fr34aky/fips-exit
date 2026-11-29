@@ -1,8 +1,9 @@
 #!/bin/sh
 # Build the daemon and install it, the control script and the service.
 #   ./install.sh            (asks sudo for the install step)
-#   ./install.sh client     on a node that only uses exits: fips-exit-pay,
-#                           to buy and manage packages there, and nothing else
+#   ./install.sh client     on a node that only uses exits: fips-exit-client,
+#                           which runs programs through one (and its service),
+#                           and fips-exit-pay, to buy and manage packages there
 #   ./install.sh client channels
 #                           the same, with a fips-exit-pay that pays by payment
 #                           channel too: that one holds money, and asks a mint
@@ -19,7 +20,7 @@ cd "$(dirname "$0")"
 release=false
 if [ ! -f ./Cargo.toml ]; then
   release=true
-  for program in fips-exitd fips-exit-payd fips-exit-pay fips-exit; do
+  for program in fips-exitd fips-exit-payd fips-exit-pay fips-exit-client fips-exit; do
     [ -f "./$program" ] && [ -x "./$program" ] || {
       echo "./$program is missing or not executable: unpack the whole release with tar xzf" >&2
       exit 1
@@ -41,16 +42,26 @@ if [ "${1:-}" = client ]; then
     *) echo "usage: ./install.sh [client [channels]|channels]" >&2; exit 2 ;;
   esac
   [ $# -le 2 ] || { echo "usage: ./install.sh [client [channels]|channels]" >&2; exit 2; }
-  pay=payd/target/release/fips-exit-pay
+  pay=payd/target/release/fips-exit-pay client=target/release/fips-exit-client
   if $release; then
     [ -z "$features" ] || no_channels
-    pay=./fips-exit-pay
+    pay=./fips-exit-pay client=./fips-exit-client
   else
     # shellcheck disable=SC2086  # one flag and its value, or nothing
     cargo build --release --manifest-path payd/Cargo.toml -p fips-exit-pay $features
+    cargo build --release -p fips-exit-client
   fi
   sudo install -m 755 "$pay" /usr/local/bin/fips-exit-pay
-  echo "installed. What an exit costs: fips-exit-pay terms <the exit's npub>"
+  sudo install -m 755 "$client" /usr/local/bin/fips-exit-client
+  sudo install -m 644 fips-exit-client.service /etc/systemd/system/fips-exit-client.service
+  sudo install -d -m 755 /etc/fips-exit
+  # A config of one's own is kept: the example only where there is none.
+  [ -e /etc/fips-exit/client.conf ] || sudo install -m 644 client.conf.example /etc/fips-exit/client.conf
+  sudo systemctl daemon-reload
+  echo "installed. Name the exit in /etc/fips-exit/client.conf (EXIT=\$(fipsctl address <its npub>)), then"
+  echo "  sudo systemctl enable --now fips-exit-client"
+  echo "  fips-exit-client run -- <program>"
+  echo "What an exit costs: fips-exit-pay terms <the exit's npub>"
   [ -z "$features" ] || echo "Paying by channel: fips-exit-pay channel <the exit's npub> open --token-file <file>"
   exit 0
 fi

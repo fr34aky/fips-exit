@@ -58,6 +58,16 @@ sudo systemctl restart fips-exit
 sudo systemctl enable --now fips-exit-payd
 ```
 
+To be found by fips2go, add relays to the config and start the advert:
+
+```sh
+ADVERT_RELAYS="wss://relay.damus.io wss://nos.lol wss://offchain.pub"
+```
+
+```sh
+sudo systemctl enable --now fips-exit-advert.timer
+```
+
 Then copy the wallet's seed (`/var/lib/fips-exit-payd/seed`) somewhere
 safe: it is the money the exit takes. [Selling access](docs/selling-access.md)
 has the rest.

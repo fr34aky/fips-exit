@@ -9,7 +9,7 @@ exit nodes* lists it.
    `/etc/fips-exit/config`:
 
    ```sh
-   ADVERT_RELAYS="wss://relay.damus.io wss://nos.lol"
+   ADVERT_RELAYS="wss://relay.damus.io wss://nos.lol wss://offchain.pub"
    ADVERT_NAME="An exit"
    COUNTRY=DE
    ```
@@ -59,6 +59,11 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   with any connection. A relay on the mesh is `ws://<npub>.fips`. fips2go
   looks on `wss://relay.damus.io`, `wss://nos.lol` and `wss://offchain.pub`
   unless its user changed that, and on the mesh relays its user named.
+  Publish to more than one of them: a relay that is down, or that a
+  phone's network does not reach, hides an exit that is only there.
+- With `ACCESS=paid` and a payment service that sells nothing (it does
+  not run, or no mint in `MINTS` was ever reached), the advert says
+  `allow-list`, and `fips-exit advert` says so.
 - The key is read from `/etc/fips/fips.key` (`FIPS_KEY=` in the config if it
   is elsewhere), so this runs as root, like the rest. A node that keeps no
   identity on disk cannot advertise: its npub is another one after every

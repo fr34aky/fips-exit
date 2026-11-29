@@ -18,19 +18,39 @@ do that part.
    MINTS="https://mint.example.org"
    ```
 
-3. Restart the exit and start the payment service:
+   A mint's address is the whole of it, as a wallet shows it: some have a
+   path (Minibits' is `https://mint.minibits.cash/Bitcoin`).
+
+3. Restart the exit (it opens its socket for the payment service only when
+   it starts in paid mode) and start the payment service:
 
    ```sh
    sudo systemctl restart fips-exit
    sudo systemctl enable --now fips-exit-payd
    sudo fips-exit status
+   sudo journalctl -u fips-exit-payd -n 20   # "<mint>: reached, tokens of this mint are taken"
    ```
+
+   A mint that is never reached sells nothing, and the advert says
+   nothing of it. A `Permission denied` on `/run/fips-exit/control.sock`
+   means the exit was started before the config said paid, or was
+   installed by an older `install.sh`: run it again and restart both.
 
 4. **Copy the wallet's seed somewhere safe, once:** the 24 words in
    `/var/lib/fips-exit-payd/seed` (see *The wallet is money on this
    machine*, below).
 5. Optionally, [be found](being-found.md): with `ACCESS=paid` the advert
-   says `paid`, with the price and the packages.
+   says `paid`, with the price and the packages. Name more than one relay,
+   so that a phone that cannot reach one still finds it:
+
+   ```sh
+   ADVERT_RELAYS="wss://relay.damus.io wss://nos.lol wss://offchain.pub"
+   ```
+
+   ```sh
+   sudo fips-exit advert show        # ["access","paid"], and the ways to pay
+   sudo systemctl enable --now fips-exit-advert.timer
+   ```
 
 Buyers then open `http://<the exit's npub>.fips:5170/` on the mesh, or use
 fips2go (*Buy access at the selected exit*) or

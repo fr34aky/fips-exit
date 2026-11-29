@@ -350,6 +350,10 @@ pub struct Mint {
     /// Whether tokens are taken at it: it has been reached, and its keys
     /// are known.
     ready: AtomicBool,
+    /// Whether it has ever been reached by this wallet: now, or by an
+    /// earlier run, whose file remembers what it said of itself. A mint
+    /// named wrongly, or never there, has not.
+    known: AtomicBool,
     /// The seed was here and the wallet's file was not: what the seed has
     /// at the mint is counted again before anything else is done there. A
     /// file says so until it is done, since the wallet's file is there from
@@ -388,6 +392,12 @@ pub struct Mint {
 impl Mint {
     pub fn ready(&self) -> bool {
         self.ready.load(Ordering::Relaxed)
+    }
+
+    /// Whether it was ever reached: what the exit says it sells for may
+    /// rest on it while it is away for a while, and not before.
+    pub fn known(&self) -> bool {
+        self.known.load(Ordering::Relaxed)
     }
 
     /// Reach the mint: its description and its keys, and what an earlier
@@ -439,6 +449,9 @@ impl Mint {
         }
         .await;
         let was = self.ready.swap(reached.is_ok(), Ordering::Relaxed);
+        if reached.is_ok() {
+            self.known.store(true, Ordering::Relaxed);
+        }
         match &reached {
             Ok(()) if !was => eprintln!("fips-exit-payd: {}: reached, tokens of this mint are taken", self.name),
             Err(e) if was => eprintln!("fips-exit-payd: {}: not reached any more ({e})", self.name),
@@ -1151,6 +1164,7 @@ impl Wallets {
                 db: db.clone(),
                 seed,
                 ready: AtomicBool::new(false),
+                known: AtomicBool::new(remembered.is_some()),
                 count_first: AtomicBool::new(marker(name).exists()),
                 marker: marker(name),
                 look_ahead: AtomicBool::new(true),

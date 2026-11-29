@@ -341,10 +341,13 @@ pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
         // whether or not its mints answer at this moment.
         ["terms"] => {
             // What each mint said when it was last reached, whether or not
-            // it answers at this moment.
-            let mints = site.desk.as_ref().map(|desk| desk.wallets.mints.as_slice());
+            // it answers at this moment; and only of a mint that was ever
+            // reached. One that never was (its address wrong, say) sells
+            // nothing, and the advert must not say it does.
+            let mints: Option<Vec<&Arc<crate::wallet::Mint>>> =
+                site.desk.as_ref().map(|desk| desk.wallets.mints.iter().filter(|mint| mint.known()).collect());
             let mut methods: Vec<&str> = Vec::new();
-            if let Some(mints) = mints {
+            if let Some(mints) = mints.filter(|mints| !mints.is_empty()) {
                 methods.push("cashu");
                 if mints.iter().any(|mint| mint.gives_invoices(None)) {
                     methods.push("bolt11");

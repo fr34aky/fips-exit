@@ -1267,6 +1267,12 @@ def cmd_advert(what="publish"):
         # names a way to pay. Until then who is served is who the operator
         # put there, on the list or in a package, and that is what is said.
         terms = offered() if paid(config) else None
+        if paid(config) and terms is None:
+            # Said, since the advert then says allow-list: which a buyer
+            # looking for a paid exit would not take for one.
+            print("fips-exit: ACCESS=paid, but the payment service sells nothing now (not running, or no mint "
+                  "in MINTS was ever reached: sudo journalctl -u fips-exit-payd): advertised as allow-list",
+                  file=sys.stderr)
         tags = advert_tags({
             "access": "paid" if terms else "allow-list",
             "name": " ".join(config.get("ADVERT_NAME", "").split()),

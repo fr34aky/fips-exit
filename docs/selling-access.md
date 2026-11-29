@@ -1,0 +1,379 @@
+# Selling access
+
+A paid exit sells data packages to anyone on the mesh, for Cashu tokens,
+Lightning or bitcoin on the chain, through the payment service
+`fips-exit-payd`. It runs no Lightning or Bitcoin node: the mints you name
+do that part.
+
+## Set up
+
+1. Install the exit as in [Running an exit](running-an-exit.md).
+2. In `/etc/fips-exit/config`, switch to paid mode, and name a price,
+   packages and at least one Cashu mint you trust:
+
+   ```sh
+   ACCESS=paid
+   PRICE_MSAT_PER_GB=2000000
+   PACKAGES="1gb:1GB:1500:30 5gb:5GB:6000:90"
+   MINTS="https://mint.example.org"
+   ```
+
+3. Restart the exit and start the payment service:
+
+   ```sh
+   sudo systemctl restart fips-exit
+   sudo systemctl enable --now fips-exit-payd
+   sudo fips-exit status
+   ```
+
+4. **Copy the wallet's seed somewhere safe, once:** the 24 words in
+   `/var/lib/fips-exit-payd/seed` (see *The wallet is money on this
+   machine*, below).
+5. Optionally, [be found](being-found.md): with `ACCESS=paid` the advert
+   says `paid`, with the price and the packages.
+
+Buyers then open `http://<the exit's npub>.fips:5170/` on the mesh, or use
+fips2go (*Buy access at the selected exit*) or
+[`fips-exit-pay`](buying-from-linux.md).
+
+## The payment service
+
+`fips-exit-payd` runs beside the exit, as a user of its own with no
+privilege, and answers at `http://<npub>.fips:5170/`, the exit's npub being
+its name on the mesh. It says what the exit costs, sells packages for Cashu
+tokens of the mints you name, for Lightning invoices those mints give and
+for bitcoin on the chain where they take it, and keeps the packages you
+give away:
+
+```sh
+ACCESS=paid
+PRICE_MSAT_PER_GB=2000000                   # millisatoshi a GB of 10^9 bytes: 2000 sat
+PACKAGES="1gb:1GB:1500:30 5gb:5GB:6000:90"  # optional: id:size:sat:days, sizes in bytes, MB, GB or TB
+MINTS="https://mint.example.org"            # optional: the Cashu mints whose tokens are taken; none, nothing is sold
+PAY_PORT=5170                               # optional, the default
+WALLET_CAP=500000                           # optional, the default: the most the wallet may hold at a mint, in sat (0: any amount)
+SWEEP_TO="you@example.org"                  # optional: a Lightning address of yours that the wallet is sent on to
+SWEEP_ABOVE=20000                           # optional, the default: above how many sat at a mint it is sent on
+```
+
+```sh
+sudo systemctl enable --now fips-exit-payd
+```
+
+- `http://<npub>.fips:5170/v1/terms` is the exit's terms as JSON, and `/`
+  the same as a page for a browser on the mesh: price, packages, mints, name
+  and country, and who is asking, with its package if it is in one. A caller
+  is known by the address its connection comes from, which fips
+  authenticates. `methods` says how one can pay right now: `cashu` while a
+  mint named in `MINTS` is reached, and nothing otherwise.
+- The npub is the only way to the exit: a node reaches a fips address only
+  once it has resolved the npub it belongs to. The service answers requests
+  for `<npub>.fips:5170` and for nothing else, not the bare address, and
+  does not start without the node's npub (`/etc/fips/fips.pub`) or with one
+  that is not this node's.
+- In paid mode `fips-exit up` opens that port in fips's firewall and in ufw,
+  to this node's address, for the whole mesh, while the service listens
+  there, and only then: nothing else that listens on the port is to be
+  reached. The service's unit runs `up` when it starts and stops, so the
+  port follows it. `status` says whether it answers.
+- The service reads the config when it starts: restart it after a change.
+  With `ACCESS` other than `paid` it says so and stops.
+- Only so much at a time: 64 connections, 8 from one address, a header of
+  16 KiB within 5 seconds, a body of 32 KiB within 15, a minute for a
+  connection.
+
+### A package for a token
+
+On the exit's page a buyer picks a package and pastes a Cashu token; a
+program sends the same as JSON:
+
+```text
+POST /v1/orders  {"package": "1gb", "token": "cashuB…"}                the package, and its key
+POST /v1/orders  {"package": "1gb", "token": "cashuB…", "key": "…"}    added to the package that key opens
+```
+
+- The token is of a mint in `MINTS`, in sat, and worth the package's price
+  after the fee its mint takes for redeeming it. One that is worth less, or
+  over a tenth more, is refused, and so is one of any other mint: such a
+  token is not touched, and the answer says so. What a token is worth over
+  the price, up to that tenth, is kept. Nothing is given back. (A tenth of
+  a price under 10 sat is nothing: such a package takes its price exactly.)
+- What is bought is a package of its own, with the device that asked in it
+  and its key in the answer, shown once. With the `key` of a package there
+  already is, the bytes and the days are added to that one, and nobody is
+  put in or taken out.
+- A token is one purchase. Sent again by the device that bought with it, it
+  is answered with that purchase again, and with a new key for the package
+  if it made one: the answer that carried the first key may not have
+  arrived. The key before it then opens nothing. Sent by anyone else, it is
+  refused.
+- A package is granted when its price has arrived in the wallet, and not
+  before. If the mint's answer was lost, the mint is asked two things, at
+  once and then every twenty seconds: what it signed for this wallet, and
+  whether the token is spent. Signed and spent, the order is paid. Spent
+  and not signed, someone else spent the token, and nothing is granted.
+  Neither, the order stays open (`202`, and the code `not-yet`) for as long
+  as the wallet's request may still arrive, ten minutes at least. Sending
+  the same token again asks what became of it and takes nothing twice; a
+  token that could not be taken to the mint at all is answered `503`,
+  `try-again`, and is not touched.
+- Not sold to: a device on the exit's own list, which is carried as it is;
+  a device that another client's inner IPv4 address clashes with ([Accounts](accounts.md)), which would be carried over IPv6 only; anyone while
+  the exit's daemon is not running. Their tokens are not touched either.
+- A mint is taken only if it says what it has signed (NUT-07 and NUT-09):
+  that is what is gone by after a lost answer.
+- At most 10 tokens in a burst and one more every six seconds are taken to
+  a mint, for all buyers together, 8 at once and one at a time for an
+  address. Past that the answer is `429`, and the token is not touched.
+  (The wallet library itself asks a mint no more than 20 things at once
+  and one every three seconds after that.)
+
+### A package for a Lightning invoice
+
+Where a mint in `MINTS` gives invoices (it says so of itself: NUT-04, for
+`bolt11` in sat), the page has a second button, "Pay with Lightning", and a
+program asks the same way, without a token:
+
+```text
+POST /v1/orders              {"package": "1gb", "method": "bolt11"}               201: the order, with its invoice
+POST /v1/orders              {"package": "1gb", "method": "bolt11", "key": "…"}   to be added to the package that key opens
+GET  /v1/orders/<order>                                                         what became of it: waiting, checking, paid, expired
+POST /v1/orders/<order>/key  {}                                                 a key for the package it made
+```
+
+- The exit runs no Lightning node. The invoice is the mint's (a quote,
+  NUT-23), for the package's price exactly; it is read here before anyone
+  sees it, and one that is not for that price is not shown. When it is paid
+  the wallet mints ecash for it, so what is paid arrives in the wallet as a
+  token's worth does. The package is granted then, and not before.
+- An order is its buyer's. The device that asked sees it, by its name;
+  nobody else is told that it is there. Its page shows the invoice as text,
+  as a `lightning:` link and as a QR code (drawn by the service: no script,
+  nothing fetched), and looks again by itself every few seconds. The same
+  asked again within a minute (a form sent twice) is the same order.
+- The package is there once the payment has arrived, with the device that
+  asked in it, whether or not anyone is looking at the page. Nobody was
+  shown its key. Its buyer asks for one (the last line above, or "Show a
+  key for it" on the order's page), and each key asked for takes the place
+  of the one before, so a key that did not arrive is no loss. With the
+  `key` of a package there already is, the bytes and the days are added to
+  that one instead.
+- **What is paid after an invoice has ended is lost to whoever paid it.**
+  The page says when that is, and an invoice is shown only while it can be
+  paid: one that would end within a minute is not given to anyone, and once
+  it has ended the order says `checking`, with nothing to pay, until the
+  mint has said what became of it. The mint is asked about one invoice at a
+  time, at most every three seconds: about an order whose buyer is asking,
+  and every other time about whichever was not asked about for longest, so
+  that those who ask do not keep the others waiting; more seldom the older
+  an order is. An order is given up (`expired`) only when the mint, asked
+  ten minutes after the invoice has ended, says it is not paid. One paid
+  while the service was not running is found when it starts again. An
+  order that was given up can be asked about for a day.
+- Leave a mint in `MINTS` while `fips-exit orders` shows an invoice of it
+  open. With the mint taken out, such an order cannot be asked about: it
+  says `checking`, the log says so, and what is paid for it meanwhile is
+  at that mint, granted only once the mint is named again.
+- If the mint minted and its answer did not arrive, the mint says so of the
+  quote, and that is the payment: a quote is minted for the wallet that
+  knows it and holds its key (NUT-20, where the mint has it), and what was
+  minted is found again from the seed. If the wallet's file is lost while
+  an invoice waits, the order is enough to claim what is paid: the quote
+  and its key are kept with it.
+- Not sold to: whoever a token would not buy for either (above). At most 3
+  invoices wait to be paid for one address. An invoice is asked of a mint
+  from the same budget as a token is taken there, 10 in a burst and one
+  more every six seconds for everyone together. Past either the answer is
+  `429`.
+- The mint asked is the first in `MINTS` that is reached and gives an
+  invoice for that price. A program may name another of them
+  (`"mint": "https://…"`).
+
+### A package for bitcoin on the chain
+
+Where a mint in `MINTS` takes payments on the chain (it says so of itself:
+NUT-04, for `onchain` in sat; NUT-30), the page has a button "Pay on the
+chain", and a program asks the same way:
+
+```
+POST /v1/orders              {"package": "1gb", "method": "onchain"}               201: the order, with its address
+POST /v1/orders              {"package": "1gb", "method": "onchain", "key": "…"}   to be added to the package that key opens
+GET  /v1/orders/<order>      what became of it: "waiting", "paid" (with "paid_sat": what has arrived), "checking", "expired"
+POST /v1/orders/<order>/key  {}                                                    a key for the package it made
+```
+
+- The exit runs no Bitcoin node. The address is the mint's (a quote, as
+  for an invoice), and what arrives there is ecash in the exit's wallet
+  once the mint has seen it confirmed as often as it wants. Nothing is
+  granted before that: an unconfirmed payment buys nothing yet.
+- **What arrives buys at the package's rate, whatever it is.** An address
+  names no amount and a payment on the chain cannot be refused, so the
+  price is not a condition: half the price buys half the bytes and half the
+  days, twice the price twice as much, and a few sat less (a wallet that
+  takes its fee out of what it sends) a little less. The first payment
+  that arrives makes the package, with the device that ordered in it (or
+  goes to the package whose key was sent); what arrives at the same
+  address after that is added to the same package. Nothing is given back.
+- **What is confirmed after the order's end is lost to whoever sent it.**
+  The end is the mint's for its address, and two days after the order at
+  the most. The page says when that is, beside the address, and shows the
+  address only until then; so does `"expires"` for a program. A payment
+  sent with a fee too small to be confirmed by then is lost the same way.
+- The page shows the address as text, as a `bitcoin:` link that names the
+  price and as a QR code of that link, and what the mint says of how often
+  it wants a payment confirmed and how little or much it takes at once.
+  It looks again every half minute. Once something has arrived it says
+  what that bought, and goes on showing the address until the order ends.
+- The mint is asked about an address more seldom than about an invoice:
+  every half minute while its buyer is asking, and otherwise more seldom
+  the older the order is, every quarter of an hour at the most (every ten
+  minutes once something has arrived). So a payment nobody is waiting for
+  is credited up to a quarter of an hour after the mint counts it.
+- At most 3 addresses nothing has arrived at wait for one buyer, and 64 in
+  all: counted apart from the invoices, so that neither keeps the other
+  from being given. The same asked again is the same address, for as long
+  as nothing has arrived at it, it is good for another day, and the
+  package costs what it did.
+- As with an invoice, the order is its buyer's alone, its package's key is
+  asked for by its buyer, the order is enough to claim what arrives if the
+  wallet's file is lost, and a mint has to stay in `MINTS` while
+  `fips-exit orders` shows an order of it `open`, or `more`: that is an
+  address something has arrived at, which is good for more until its end,
+  up to two days after it was given.
+- An order at whose address nothing arrived is kept for ninety days after
+  its end, with the quote and the key that claim what is confirmed there
+  after all: the service does not look there any more, and whoever wants
+  to make a late payer whole can, by hand. One whose mint does not say
+  what arrived, or will not mint for it, is asked about for a week after
+  its end, and then ended and kept, with a line in the log.
+- `WALLET_CAP` keeps new addresses from being given, and does not bound
+  what arrives at one that was: what is sent is the sender's to choose.
+  Set `SWEEP_TO` if that matters.
+
+```sh
+sudo fips-exit wallet    # what the wallet holds at each mint, what was sold there, whether it gives invoices and takes payments on the chain
+sudo fips-exit orders    # what was paid, with a token, by invoice or on the chain, by whom, for which package
+```
+
+**The wallet is money on this machine.** What is paid is ecash in a wallet
+the service keeps in `/var/lib/fips-exit-payd` (`wallet.db`), and whoever
+has its seed, 24 words in the file `seed` beside it, has all of it. Copy the
+seed somewhere safe, once: with it the wallet's contents are found again at
+the mints if the machine is lost, here (a start with the seed and no
+`wallet.db` counts again) or in any Cashu wallet that restores from a seed.
+The two belong together: the service does not start with a `wallet.db` and
+no seed, and a `wallet.db` that is older than its seed's use (an old copy
+put back) is found out when a mint is reached, and counts again before
+anything is sold. One wallet for a seed, ever: a second one running on a
+copy of it makes each ask the mint for what it signed for the other.
+Ecash is the mint's promise and nothing more: a mint that goes away takes
+what the wallet holds there with it, so name mints you would trust with
+that, or your own.
+
+### Taking what was paid out of the wallet
+
+A wallet on a server is protected by holding little. Nothing a buyer does
+takes anything out of it; you do, or your config does:
+
+```sh
+sudo fips-exit wallet token 5000                 # a Cashu token of 5000 sat: its text is the money
+sudo fips-exit wallet tokens                     # the tokens handed out that nobody has redeemed, with their text
+sudo fips-exit wallet take-back <name>           # one of those, back into the wallet
+sudo fips-exit wallet pay lnbc…                  # pay a Lightning invoice out of it: says what it takes, then asks
+sudo fips-exit wallet sweep                      # send on to SWEEP_TO now, whatever is held
+sudo fips-exit wallet out                        # what left the wallet, and what each cost
+```
+
+- **A token** is ecash for whoever has its text: redeem it in a wallet of
+  your own, at the same mint. It is worth what you asked for to whoever
+  redeems it, as near as the mint's fee for that lets it be, and that fee
+  is taken out of the exit's wallet with it. The command prints the text
+  alone, so that it can be piped; what else it says goes to standard error.
+  Until somebody redeems it the service keeps its text (`wallet tokens`,
+  also while its mint cannot be asked), and it can be taken back by the
+  name it is listed under, which makes that text worthless. A token that
+  is out stays its holder's when the wallet counts again from its seed.
+- **An invoice** is paid by the mint with what the wallet holds (a melt,
+  NUT-05). The mint is asked what it takes first: the amount, and the most
+  the mint may keep on top for the payment's fee (what it does not use
+  comes back). It is paid when you say so: `--yes` for a script, which can
+  go by how the command ends: 0 when it is paid, 1 when it is not, 3 when
+  that is not known yet (the mint has not said, or the service did not
+  answer in time and goes on with it: `wallet out` says what became of
+  it). An invoice is paid once: one that a
+  withdrawal paid, or is paying, is not quoted again. If the mint has not
+  said after a minute what became of a payment, it is written down as
+  begun, counts as gone, and the mint is asked about it every minute until
+  it says.
+- **`SWEEP_TO`** is a Lightning address of yours (`name@host`). Once a
+  minute each mint's holdings are looked at, and what is over `SWEEP_ABOVE`
+  starts a payment of all that is held there, less a fiftieth and 4 sat
+  left for the mint's fee: the address's host is asked for an invoice of
+  that much, the wallet library checks that the invoice is for that much
+  (and for nothing else: who an invoice pays is its host's word), and the
+  mint pays it. A mint that asks for more
+  than a twentieth and 20 sat for it is not paid by itself. After a failure
+  nothing is sent on from that mint for a quarter of an hour, and while a
+  payment is under way there, nothing else is. The service then talks to
+  that host as well as to its mints, and to nobody else.
+- **`WALLET_CAP`** is the most the wallet may hold at one mint: from there
+  on nothing is sold at that mint, by token, by invoice or on the chain
+  (`503`, the code `wallet-full`), until something has left it. Half a
+  million sat when the config says nothing; 0 for any amount. Invoices and
+  addresses given before it was reached are still honoured, so it can end
+  over: a little for an invoice, and by whatever is sent for an address.
+  With `SWEEP_TO`, `SWEEP_ABOVE` has to be under it.
+- **Everything that leaves is written down** before the mint is asked
+  (`wallet out`), with the most it may cost, and then with what it did
+  cost, or that it came to nothing. `fips-exit wallet` shows for each mint
+  what it holds, what was sold there and what was paid out: the first is
+  the second less the third.
+
+The seed is still the way to everything the wallet holds, and the way of
+last resort: restored in another wallet, with the service stopped for good
+(two wallets on one seed get in each other's way).
+
+### Packages given away
+
+Packages the operator gives away, for nothing:
+
+```sh
+sudo fips-exit grant 5GB 30 npub1…,npub1… a friend   # 5 GB for 30 days (0: no end), for these devices
+sudo fips-exit packages                               # each package: what is left, until when, who is in it
+sudo fips-exit top-up <package> 1GB 7                 # more bytes, and more days
+sudo fips-exit members <package> npub1…               # who shares it, in place of who did
+sudo fips-exit revoke <package>                       # taken back
+```
+
+- A package is an account in the daemon, kept as the service says: its
+  members are carried until its bytes are used up or its time is over, and
+  carried again when it is topped up. A device is in one package at a time.
+- `grant` prints the package's key once, and the service keeps only its
+  hash. Whoever has the key manages the package: on the exit's page
+  (*A package of yours*), or as JSON:
+
+  ```text
+  POST /v1/package          {"key": "…"}                                  the package, and who is in it
+  POST /v1/package/members  {"key": "…", "add": ["npub1…"], "remove": []}   the same, changed
+  POST /v1/leave            {}                                            this device out of its package
+  ```
+
+  The key holder sees who is in the package and can take them out. A
+  device is put in by nobody but itself: it asks, from its own address,
+  with the key (the page's *Add this device*), and is moved out of
+  whatever package it was in. To add a phone, give the key to the phone.
+  A device can always take itself out, with no key at all. So a key holder
+  cannot keep a stranger's device in its package, take one out of the
+  package it paid for, or learn whether one has a package here. Members
+  are shown by the npub they were named by. The operator's `grant` and
+  `members` can put any device in.
+- A request that changes something is JSON, or a form from the exit's own
+  page (its `Origin`): a page on another site cannot make a device leave
+  its package.
+- The service keeps its packages in `/var/lib/fips-exit-payd`, and what the
+  daemon counts is written there every two seconds: a restart of the daemon
+  or of the service loses at most those seconds, in the members' favour.
+- The service is in the group `fips-exit`, which `install.sh` makes; the
+  daemon opens its control socket to that group in paid mode. The operator's
+  commands go to the service's own socket, `/run/fips-exit-payd/admin.sock`,
+  which only root and the service can open.

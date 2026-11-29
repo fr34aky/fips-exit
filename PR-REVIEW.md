@@ -39,7 +39,7 @@ Do this before reading a single diff hunk.
    that review is section B below, done by a person with
    `SECURITY-REVIEW.md` open.
 3. **Base freshness.** Is the branch behind `main`?
-4. **Project guidance.** `README.md` says what the exit does to the machine
+4. **Project guidance.** `README.md` and its pages in `docs/` say what the exit does to the machine
    it runs on; `SECURITY-REVIEW.md` maps the trust boundaries, the known
    gaps, and the deliberate choices that are not findings.
 5. **The other side of the contract.** fips2go's `shim/src/exit.rs` and
@@ -105,7 +105,8 @@ Do this before reading a single diff hunk.
 10. **`down` removes what `up` made**, and only that: this script's table,
     its routes, its tagged rules in fips's firewall and in ufw. Other
     people's rules are not touched.
-11. **What it does to the machine is said in the README.** Forwarding,
+11. **What it does to the machine is said in the docs**
+    (`docs/running-an-exit.md`, `docs/accounts.md`). Forwarding,
     `accept_ra`, the firewalls it opens. An operator must be able to read
     what running this changes before running it.
 12. **The PR states how it was verified.** `cargo test` and
@@ -117,7 +118,7 @@ Do this before reading a single diff hunk.
 
 13. **Existing clients and installs.** Does an upgrade change a client's
     address, need a step from the operator, or leave old state behind? Say
-    so in the commit message and the README.
+    so in the commit message and the docs.
 14. **The install path still works.** `install.sh`, the unit file's start
     and stop commands, and the paths they name stay in step.
 

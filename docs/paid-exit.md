@@ -1,15 +1,17 @@
 # Paid public exits: design
 
-**Status: phases 1 to 4 of ten are implemented** (accounts in the daemon
-and `ACCESS=paid` in the script; the advert, with a country; the payment
-service, which tells what the exit costs, keeps the packages the operator
-gives away, and lets whoever holds a package's key manage it. The README's
-*Accounts*, *Being found* and *The payment service* sections are what they
-do now). Everything from taking a payment on is design. This document says what is to
-be built, in which order, and what was decided against. Each phase arrives
-as its own pull request and moves the parts it implements from here into the
-README and `SECURITY-REVIEW.md`; where building a phase changed the design,
-the text here was changed with it.
+**Status: all ten phases are implemented**, the tenth (payment channels)
+in builds that ask for it. The pages in `docs/` say what the exit does
+now: [Accounts and paid mode](accounts.md), [Being found](being-found.md),
+[Selling access](selling-access.md), [Paying as it goes](channels.md) and
+[Buying from a Linux node](buying-from-linux.md). The phone's side is in
+fips2go 0.14.0: it finds paid exits and buys access at one, paid from a
+wallet of the user's; an in-app wallet and paying by channel are there
+behind build features. This document says what was to be built, in which
+order, and what was decided against. Each phase arrived as its own pull
+request and moved the parts it implemented from here into the README, its
+pages in `docs/` and `SECURITY-REVIEW.md`; where building a phase changed
+the design, the text here was changed with it.
 
 ## What this is for
 
@@ -155,7 +157,7 @@ daemon passed on.
 
 - The daemon counts before the kernel's firewall decides. A packet to a
   destination the exit refuses (`BLOCKED_V4`, `BLOCKED_V6`, port 25) is
-  billed and then dropped. The README has to say so.
+  billed and then dropped. The docs have to say so.
 - Nothing arrives for a client that it did not ask for: `to_client` in the
   script's table carries only established and related traffic.
 - DNS through the daemon's resolver is answered for static clients and for
@@ -551,7 +553,7 @@ wallet in the phone.
    only).
 2. The container's advert gains `country`.
 3. **The phone reassembles fragments of the outer packet.** This exit sends
-   an inner packet of 1241 to 1280 bytes as two fragments (README, *Packet
+   an inner packet of 1241 to 1280 bytes as two fragments (`docs/how-it-works.md`, *Packet
    sizes*); the phone takes next header 4 only and drops the rest. Today that
    is lost QUIC. With metering it would be lost QUIC that was paid for.
 4. `shim/src/exitfind.rs` takes adverts that say `paid`, with a limit per
@@ -579,7 +581,7 @@ wallet in the phone.
   swept out.
 - **The operator's address** carries strangers' traffic. Port 25 is closed,
   `BLOCK_CIDRS` adds destinations, and that is all: what a stranger does
-  through the exit comes back to its operator. The README will say this
+  through the exit comes back to its operator. The docs will say this
   first, not last.
 - **What the exit learns**, beyond what any VPN endpoint learns: which npubs
   share a package. **What the mint learns:** the amounts of the invoices,
@@ -599,7 +601,7 @@ wallet in the phone.
 
 ## Phases
 
-Each is a small pull request with its tests and its changes to the README
+Each is a small pull request with its tests and its changes to the docs
 and `SECURITY-REVIEW.md`.
 
 | # | What |

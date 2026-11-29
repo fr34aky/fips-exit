@@ -577,10 +577,12 @@ A paid exit counts what all of them use against this node's package.
   libc). A fips address (`fd…`) still does. The npub is what adverts,
   fips2go and `fips-exit-pay` name an exit by, and what `status` shows.
 - `fips-exit-pay find [--country CC] [--free | --paid] [--relays "<url>
-  ..."]` asks relays for adverts: those named, or the three that exits are
-  told to publish to and fips2go asks (`relay.damus.io`, `nos.lol`,
-  `offchain.pub`). Running it is the consent: it asks only then, and a
-  relay that is asked learns that this address looked for an exit. Each
+  ..."]` asks relays for adverts: those named, or the list an exit
+  publishes to when its `ADVERT_RELAYS` says `default`, which fips2go asks
+  too (a relay on the mesh, then six public ones; `default` among those
+  named stands for it). Running it is the consent: it asks only then, and a
+  relay that is asked learns that this address looked for an exit (one on
+  the mesh: this node's npub). Each
   event counts only if its id is the hash of what it says and its
   signature is its author's (BIP-340, through the `secp256k1` crate); of
   each author only the newest counts, and only as `Advert::read` reads it.
@@ -733,9 +735,12 @@ Each has the answer this design assumes until someone says otherwise.
   among them). Assumed: there, `fips-exit-pay` is built without `find`, and
   an exit is chosen by its npub, found from another device.
 - **Relays that cannot be reached.** An exit is found only on a relay it
-  published to, and a network may not reach a given public relay. A relay
-  on the mesh that exits publish to and `find` asks by default would not
-  depend on either side's network; none is named yet.
+  published to, and a network may not reach a given public relay (some
+  refuse a whole address that many nodes ask from). Decided: a relay on the
+  mesh first in the default list, which exits publish to and clients ask
+  over fips alone, and six public relays after it; the list is in the
+  `fips-exit` script and `payd/client/src/find.rs`, held equal, and in
+  fips2go.
 - **pfSense and NixOS.** pfSense owns `pf` and rewrites its rules; a
   network's mode there would be pfSense's own gateway and policy routing,
   driven through its configuration. NixOS declares its network; a module,

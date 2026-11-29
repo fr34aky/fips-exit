@@ -40,11 +40,10 @@ do that part.
    `/var/lib/fips-exit-payd/seed` (see *The wallet is money on this
    machine*, below).
 5. Optionally, [be found](being-found.md): with `ACCESS=paid` the advert
-   says `paid`, with the price and the packages. Name more than one relay,
-   so that a phone that cannot reach one still finds it:
+   says `paid`, with the price and the packages, on the relays clients ask:
 
    ```sh
-   ADVERT_RELAYS="wss://relay.damus.io wss://nos.lol wss://offchain.pub"
+   ADVERT_RELAYS=default
    ```
 
    ```sh

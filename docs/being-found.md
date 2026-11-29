@@ -9,7 +9,7 @@ exit nodes* lists it.
    `/etc/fips-exit/config`:
 
    ```sh
-   ADVERT_RELAYS="wss://relay.damus.io wss://nos.lol wss://offchain.pub"
+   ADVERT_RELAYS=default
    ADVERT_NAME="An exit"
    COUNTRY=DE
    ```
@@ -28,7 +28,7 @@ in the config it publishes an advert on Nostr, signed with the node's fips
 key, which is what a fips2go phone's *Find exit nodes* reads:
 
 ```sh
-ADVERT_RELAYS="wss://relay.example.org ws://npub1….fips"   # where to say it
+ADVERT_RELAYS="default wss://relay.example.org"   # where to say it: default, and any others
 ADVERT_NAME="An exit"                    # optional, up to 40 characters
 ADVERT_ABOUT="In a rack in Frankfurt"    # optional, up to 200
 COUNTRY=DE                               # optional: where the exit is, ISO 3166-1 alpha-2
@@ -55,12 +55,22 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
 - It is valid for three hours and published again every hour. An exit that
   stops drops out of the lists within three hours; nothing takes the advert
   back sooner.
+- **`default`** is the list clients ask: `fips-exit-pay find`, and fips2go
+  unless its user changed it. It changes with releases, so an exit that
+  says `default` publishes where the clients of its time look. Today it is
+  a relay on the mesh,
+  `ws://npub1lx2m36mtzpvae7caw6tphqzhuyufg82y63p8lvd8n6nvkdkw0thq08hdpz.fips`,
+  which a phone reaches without the internet and which no public relay's
+  limits on a network can keep from it, and six public ones:
+  `relay.damus.io`, `nos.lol`, `relay.primal.net`, `offchain.pub`,
+  `relay.snort.social` and `relay.nostr.net`. Relays may be named beside
+  it (`default wss://relay.example.org`), twelve in all; each is published
+  to once.
 - A relay on the internet (`wss://`) also learns this host's address, as
-  with any connection. A relay on the mesh is `ws://<npub>.fips`. fips2go
-  looks on `wss://relay.damus.io`, `wss://nos.lol` and `wss://offchain.pub`
-  unless its user changed that, and on the mesh relays its user named.
-  Publish to more than one of them: a relay that is down, or that a
-  phone's network does not reach, hides an exit that is only there.
+  with any connection; one on the mesh (`ws://<npub>.fips`) learns this
+  node's npub, which the advert names anyway. Publish to more than one: a
+  relay that is down, or that a phone's network does not reach, hides an
+  exit that is only there.
 - With `ACCESS=paid` and a payment service that sells nothing (it does
   not run, or no mint in `MINTS` was ever reached), the advert says
   `allow-list`, and `fips-exit advert` says so.

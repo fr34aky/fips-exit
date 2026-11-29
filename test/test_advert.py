@@ -239,9 +239,23 @@ class Relays(unittest.TestCase):
 
     def test_the_list_needs_one_relay_and_has_a_ceiling(self):
         self.assertEqual(x.parse_relays("wss://a.example, ws://b.example"), ["wss://a.example", "ws://b.example"])
-        for bad in ("", " , ", " ".join(f"wss://r{i}.example" for i in range(9)), "wss://a.example nonsense"):
+        self.assertEqual(len(x.parse_relays(" ".join(f"wss://r{i}.example" for i in range(x.MAX_RELAYS)))), x.MAX_RELAYS)
+        for bad in ("", " , ", " ".join(f"wss://r{i}.example" for i in range(x.MAX_RELAYS + 1)),
+                    "wss://a.example nonsense"):
             with self.assertRaises(x.AdvertError, msg=bad):
                 x.parse_relays(bad)
+
+    def test_default_is_the_list_in_its_place_and_each_relay_once(self):
+        self.assertEqual(x.parse_relays("default"), x.DEFAULT_RELAYS)
+        self.assertEqual(x.parse_relays("wss://mine.example default wss://relay.damus.io"),
+                         ["wss://mine.example", *x.DEFAULT_RELAYS])
+        self.assertEqual(x.parse_relays("default, default"), x.DEFAULT_RELAYS)
+        # The mesh relay first, every one of them a relay, and room for more.
+        self.assertTrue(x.DEFAULT_RELAYS[0].startswith("ws://npub1") and x.DEFAULT_RELAYS[0].endswith(".fips"))
+        for url in x.DEFAULT_RELAYS:
+            x.parse_relay(url)
+        self.assertLess(len(x.DEFAULT_RELAYS), x.MAX_RELAYS)
+        self.assertEqual(len(set(x.DEFAULT_RELAYS)), len(x.DEFAULT_RELAYS))
 
 
 def frame(opcode, payload, last=True):

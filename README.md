@@ -73,7 +73,7 @@ sudo systemctl enable --now fips-exit-payd
 To be found by fips2go, add relays to the config and start the advert:
 
 ```sh
-ADVERT_RELAYS="wss://relay.damus.io wss://nos.lol wss://offchain.pub"
+ADVERT_RELAYS=default      # the relays clients ask: one on the mesh, and public ones
 ```
 
 ```sh

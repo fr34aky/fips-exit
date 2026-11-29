@@ -109,8 +109,9 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
   remove  <exit> <member>...         take members (npubs, or fips addresses) out of it
   leave   <exit>                     take this node out of the package it is in
   find    [--country CC] [--free | --paid] [--relays \"<url> ...\"] [--json]
-                                     exits that advertise themselves on Nostr, asked of public relays
-                                     (relay.damus.io, nos.lol, offchain.pub) or of those named
+                                     exits that advertise themselves on Nostr, asked of the relays exits
+                                     publish to (a relay on the mesh, and six public ones), or of those
+                                     named (`default` among them stands for that list)
 
   <exit> left out: the exit fips-exit-client goes through (EXIT in /etc/fips-exit/client.conf), but for remove
 ";

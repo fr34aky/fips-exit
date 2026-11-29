@@ -103,8 +103,10 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   name cannot move the cursor or hide what is next to it.
 - **Finding exits:** `fips-exit-pay find [--country CC] [--free | --paid]
   [--relays "<url> ..."]` lists the exits that advertise on Nostr, asked of
-  `relay.damus.io`, `nos.lol` and `offchain.pub` or of the relays named
-  (`wss://`, or `ws://<npub>.fips` on the mesh), only when it is run. An
+  the relays exits publish to by default (a relay on the mesh, and six
+  public ones; [Being found](being-found.md)) or of the relays named
+  (`wss://`, or `ws://<npub>.fips` on the mesh; `default` among them stands
+  for that list), only when it is run. An
   advert counts only if its author signed it, and its author is the exit;
   everything else in it is the operator's word, and a paid exit is asked
   for its own terms before anything is paid. It is the one command that

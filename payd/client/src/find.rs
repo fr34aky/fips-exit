@@ -29,10 +29,25 @@ use tungstenite::Message;
 use crate::show::{ascii, plain};
 use crate::{Around, Asked, DONE, Stop, identity, now};
 
-/// Asked where `--relays` names none: the relays exits are told to publish
-/// to (`docs/being-found.md`), and fips2go asks.
-pub const RELAYS: &str = "wss://relay.damus.io wss://nos.lol wss://offchain.pub";
-const MAX_RELAYS: usize = 8;
+/// Asked where `--relays` names none, and what `default` stands for in it:
+/// the relays exits publish to by default, and fips2go asks.
+pub use fips_exit_proto::DEFAULT_RELAYS;
+const MAX_RELAYS: usize = 12;
+
+/// The relays named, in order and each once, with `default` standing for
+/// [`DEFAULT_RELAYS`] where it is written.
+fn named_relays(text: &str) -> Vec<&str> {
+    let mut urls: Vec<&str> = Vec::new();
+    for word in text.split(|c: char| c == ',' || c.is_whitespace()).filter(|word| !word.is_empty()) {
+        let words = if word == "default" { DEFAULT_RELAYS.to_vec() } else { vec![word] };
+        for url in words {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+    }
+    urls
+}
 /// A relay is waited for this long to connect, and this long in all.
 const CONNECT: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(10);
@@ -386,15 +401,16 @@ fn described(advert: &Advert) -> String {
 
 /// `find [--country CC] [--free | --paid] [--relays "<url> ..."] [--json]`.
 pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
-    let named = asked.value("--relays").unwrap_or(RELAYS);
-    let relays: Vec<Relay> = named
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|url| !url.is_empty())
+    let relays: Vec<Relay> = named_relays(asked.value("--relays").unwrap_or("default"))
+        .into_iter()
         .map(relay)
         .collect::<Result<_, _>>()
         .map_err(Stop::Usage)?;
     if relays.is_empty() || relays.len() > MAX_RELAYS {
-        return Err(Stop::Usage(format!("--relays: one to {MAX_RELAYS} relays")));
+        return Err(Stop::Usage(format!(
+            "--relays: one to {MAX_RELAYS} relays (default is {} of them)",
+            DEFAULT_RELAYS.len()
+        )));
     }
     let country = asked.value("--country").map(str::to_ascii_uppercase);
     let access = match (asked.has("--free"), asked.has("--paid")) {
@@ -741,6 +757,17 @@ mod tests {
             .collect();
         let (found, all) = select(&events, NOW, None, None);
         assert_eq!((found.len(), all), (MAX_LISTED, MAX_LISTED + 5));
+    }
+
+    #[test]
+    fn default_is_the_exits_list_in_its_place() {
+        // fips-exit-proto holds the list equal to the script's.
+        assert!(DEFAULT_RELAYS.iter().all(|url| relay(url).is_ok()) && DEFAULT_RELAYS.len() < MAX_RELAYS);
+        assert!(!relay(DEFAULT_RELAYS[0]).unwrap().tls, "the mesh relay first");
+        assert_eq!(named_relays("default"), DEFAULT_RELAYS);
+        let mut mine = vec!["wss://mine.example"];
+        mine.extend(DEFAULT_RELAYS);
+        assert_eq!(named_relays("wss://mine.example, default wss://nos.lol default"), mine);
     }
 
     #[test]

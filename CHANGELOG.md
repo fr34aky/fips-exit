@@ -7,6 +7,15 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- `ADVERT_RELAYS=default`, the relays clients ask, which change with
+  releases: first a relay on the mesh (`ws://npub1lx2m….fips`), which a
+  client reaches without the internet and which no public relay's limits on
+  a network can keep from it, then six public relays. Relays may be named
+  beside it, twelve in all. `fips-exit-pay find` asks the same list unless
+  `--relays` names others, and takes `default` in it too.
+
 ## [0.2.0] - 2026-11-29
 
 A client for a Linux fips node, `fips-exit-client`, in the same release as

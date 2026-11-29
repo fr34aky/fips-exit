@@ -834,7 +834,22 @@ MAX_NAME, MAX_ABOUT = 40, 200
 MAX_PRICE = 10**12
 MAX_MINTS, MAX_MINT_BYTES = 4, 256
 MAX_PACKAGES = 8
-MAX_RELAYS = 8
+MAX_RELAYS = 12
+# Where an advert goes when ADVERT_RELAYS says `default`, and what
+# `fips-exit-pay find` and fips2go ask unless told otherwise. First a relay
+# on the mesh, which a client reaches without the internet and which no
+# public relay's limits on a network can keep from it; then public relays
+# that took adverts when this list was made. Held equal to DEFAULT_RELAYS in
+# payd/proto/src/lib.rs (which fips-exit-pay and fips2go read) by its tests.
+DEFAULT_RELAYS = [
+    "ws://npub1lx2m36mtzpvae7caw6tphqzhuyufg82y63p8lvd8n6nvkdkw0thq08hdpz.fips",
+    "wss://relay.damus.io",
+    "wss://nos.lol",
+    "wss://relay.primal.net",
+    "wss://offchain.pub",
+    "wss://relay.snort.social",
+    "wss://relay.nostr.net",
+]
 MAX_LIFETIME = 31 * 86400
 # The timer publishes every hour; an advert is valid for three, so one missed
 # hour does not drop the exit from the lists, and an exit that is gone drops
@@ -1103,11 +1118,17 @@ def parse_relay(url):
 
 
 def parse_relays(text):
-    urls = text.replace(",", " ").split()
+    """The relays named, in order and each once; `default` stands for
+    DEFAULT_RELAYS, where it is written."""
+    urls = []
+    for word in text.replace(",", " ").split():
+        for url in DEFAULT_RELAYS if word == "default" else [word]:
+            if url not in urls:
+                urls.append(url)
     if not urls:
-        raise AdvertError("ADVERT_RELAYS is empty: name at least one relay to publish to")
+        raise AdvertError("ADVERT_RELAYS is empty: name at least one relay to publish to, or default")
     if len(urls) > MAX_RELAYS:
-        raise AdvertError(f"ADVERT_RELAYS: at most {MAX_RELAYS} relays")
+        raise AdvertError(f"ADVERT_RELAYS: at most {MAX_RELAYS} relays (default is {len(DEFAULT_RELAYS)} of them)")
     for url in urls:
         parse_relay(url)
     return urls

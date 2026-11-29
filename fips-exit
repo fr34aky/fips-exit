@@ -171,8 +171,9 @@ def parse_client(text):
 def inner_ipv4(address):
     """The client's IPv4 address inside the tunnel: 100.64.0.0/10 with the
     low 22 bits of the three bytes after the fd of its fips address. The
-    client derives the same value; fips-exitd (src/main.rs) and fips2go
-    (shim/src/exit.rs) must agree with this, byte for byte."""
+    client derives the same value; fips-exitd and fips-exit-client
+    (net/src/lib.rs) and fips2go (shim/src/exit.rs) must agree with this,
+    byte for byte."""
     a = address.packed
     bits = (a[1] << 16 | a[2] << 8 | a[3]) & 0x3FFFFF
     return ipaddress.IPv4Address(0x64400000 | bits)
@@ -201,7 +202,8 @@ def load_clients():
 # so "out of the uplink" alone lets a client reach the operator's router,
 # NAS and printer. The same list as fips2go's exit container
 # (exit-node/exitctl.py, BLOCKED_V4), plus its IPv6 counterpart, since this
-# exit forwards IPv6 too.
+# exit forwards IPv6 too. fips-exit-client refuses a packet from the exit
+# whose source is in them (net/src/lib.rs, held equal to these by a test).
 BLOCKED_V4 = [
     "0.0.0.0/8",        # "this network"
     "10.0.0.0/8",       # private

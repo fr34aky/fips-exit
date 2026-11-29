@@ -65,6 +65,17 @@ root:
   it is handed is the mint's. Those are its caller's to decide and to
   vouch for.
 
+- `fips-exit-client` (`client/`, Rust, libc only): not part of an exit
+  either. It is the other end of the tunnel, for a node that sends its
+  traffic through somebody's exit (`docs/client.md`; so far phase 1, the
+  daemon, on Linux). It runs as root, with two raw sockets for protocols 4
+  and 41 bound to the node's fips address and a TUN, and decides what
+  passes between them. Its adversaries are the exit, every other node of
+  the mesh, and what runs on the node and writes to its TUN. What it shares
+  with `fips-exitd` (the sockets, the TUN, the inner address, the lists of
+  blocked addresses) is in `fips-exit-net` (`net/`), which `fips-exitd`
+  uses unchanged.
+
 Clients are fips2go phones and other fips nodes. The wire contract is shared
 with fips2go (`shim/src/exit.rs`) and its exit container
 (`exit-node/exitctl.py`): plain IP-in-IPv6, next header 4 or 41, and an inner
@@ -275,6 +286,30 @@ IPv4 address derived from the client's fips address.
     of mode 0600 and to the state file, and is not printed, with `--json`
     either.
 
+17. **Tunnel packets at a client** (`fips-exit-client`). Any node can send
+    protocol 4, 41 or 44 to a client's fips address, and the exit can send
+    anything inside. The daemon carries a datagram only from the exit's
+    address (which fips vouches for), only if its inner packet is of the
+    family the outer header names, whole, addressed to the node's inner
+    address, and from an address outside the exit's own blocked lists
+    (`fips_exit_net::BLOCKED_V4`, `_V6`, held equal to the script's by a
+    test). No reply of the internet's has such a source; one that does is a
+    packet made to pass for a mesh node or a LAN host, which connection
+    tracking would not tell from a real one, since it does not look at the
+    interface.
+18. **Packets from the client's TUN**, from the node's own programs. Sent to
+    the exit only from the node's own inner addresses, and never from one
+    of fips's own transports' ports (`FIPS_PORTS`, by default 2121), so that
+    fips's traffic routed into the tunnel by mistake is not carried inside
+    the mesh that carries it. A port is read only from a TCP or UDP header
+    that is there: in IPv4 the first fragment's, in IPv6 behind up to eight
+    extension headers (a fragment header only with offset 0). IPv6 from a
+    link-local or the unspecified address, which the kernel sends on the TUN
+    itself, is dropped and counted apart. The daemon keeps no connection
+    state: that only replies reach the node's programs is the firewall's in
+    front of the TUN, which `fips-exit-client up` loads from phase 2 on;
+    until then the node has none there (fips's own firewall is on `fips0`).
+
 ## Things that would be serious in this codebase
 
 - **Admission bypass.** A packet reaching the TUN from a node that is
@@ -284,6 +319,11 @@ IPv4 address derived from the client's fips address.
   own" means two things: the address derived from the sender's, and held by
   the sender. A member admitted for IPv6 only derives the address of the
   client that holds it.
+- **A client letting the exit in.** `fips-exit-client` writing to its TUN a
+  packet that came from another node than its exit, that is not addressed
+  to its own inner address, or whose source is in the blocked lists; or
+  sending to the exit a packet from another source than its own, or from
+  fips's own port.
 - **Carried and not counted, or counted wrong.** A member's packet passed on
   without being added to its account, counted twice, or counted when it was
   not passed on; a member carried after its account's count has reached the

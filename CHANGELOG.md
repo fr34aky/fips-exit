@@ -12,6 +12,15 @@ its version, and that section becomes the release's notes
 - The repository is mirrored on Nostr (ngit), and `mirror-ngit-prs.sh`
   brings pull requests opened there to a GitHub fork, so CI runs on them
   (`docs/nostr-mirror.md`).
+- `fips-exit-client daemon`, the client's end of the tunnel for a Linux
+  node (phase 1 of `docs/client.md`): two raw sockets and a TUN, carrying
+  what the kernel's `ip6tnl` cannot (a 1280-byte IPv6 packet, as two outer
+  fragments). It takes from the exit only packets from public addresses to
+  its own inner address, and nothing from other nodes, and sends only from
+  its own addresses and never from fips's port. It keeps no connection
+  state: letting in only replies is the firewall's, which phase 2 sets up
+  with `fips-exit-client up`, as it sets the routes. Its counts are in a
+  status file; SIGHUP reads the exit from its config again.
 
 ## [0.1.0] - 2026-11-29
 

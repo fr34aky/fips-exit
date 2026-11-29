@@ -46,57 +46,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Issue an ioctl with a platform-correct request argument.
-///
-/// `libc::ioctl`'s request parameter is `c_ulong` on glibc and `c_int` on musl,
-/// while the consts (`TUNSETIFF`, `SIOCSIFMTU`, …) are unsigned. Casting at each
-/// call site either truncates on musl or fails to compile on glibc, so every
-/// call goes through here and this is the only place that knows the difference.
-#[cfg(target_env = "musl")]
-#[inline]
-fn ioctl_req(request: libc::c_ulong) -> libc::c_int {
-    request as libc::c_int
-}
-
-#[cfg(not(target_env = "musl"))]
-#[inline]
-fn ioctl_req(request: libc::c_ulong) -> libc::c_ulong {
-    request
-}
-
-const PROTO_IPV4: i32 = 4; // IPPROTO_IPIP
-const PROTO_IPV6: i32 = 41; // IPPROTO_IPV6
-
-/// The largest inner packet: the TUN's MTU, and the IPv6 minimum.
-const TUN_MTU: i32 = 1280;
-
-/// The IPv4 address a client has inside the tunnel: `100.64.0.0/10` with
-/// the low 22 bits of the three bytes after the `fd` of its fips address.
-/// The client derives the same; this is the contract with fips2go
-/// (`shim/src/exit.rs`, `inner_ipv4`) and its exit container, and must not
-/// change on one side only.
-///
-/// ```text
-/// inner = 0x64400000 | ((a[1] << 16 | a[2] << 8 | a[3]) & 0x3fffff)
-/// ```
-///
-/// Carrier-grade NAT space rather than `10/8`: a client's address must not
-/// fall inside a LAN the exit or the client is on, and `10/8` is the range
-/// most LANs use.
-fn inner_ipv4(fips_addr: &[u8; 16]) -> [u8; 4] {
-    let bits = (u32::from(fips_addr[1]) << 16
-        | u32::from(fips_addr[2]) << 8
-        | u32::from(fips_addr[3]))
-        & 0x003f_ffff;
-    (0x6440_0000 | bits).to_be_bytes()
-}
+use fips_exit_net::{PROTO_IPV4, PROTO_IPV6, inner_ipv4, mesh_address, open_tun, raw_socket, sockaddr};
 
 /// What an account may use and what it has used. An account is how
 /// something outside this daemon lets addresses that are not on the
@@ -654,130 +611,6 @@ impl Clients {
     }
 }
 
-fn last_error(what: &str) -> io::Error {
-    let e = io::Error::last_os_error();
-    io::Error::new(e.kind(), format!("{what}: {e}"))
-}
-
-#[repr(C)]
-struct IfReq {
-    name: [u8; libc::IFNAMSIZ],
-    /// The union: flags (i16) or MTU (i32) in its first bytes.
-    data: [u8; 24],
-}
-
-impl IfReq {
-    fn new(name: &str) -> io::Result<Self> {
-        if name.is_empty() || name.len() >= libc::IFNAMSIZ {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "interface name too long"));
-        }
-        let mut req = Self { name: [0; libc::IFNAMSIZ], data: [0; 24] };
-        req.name[..name.len()].copy_from_slice(name.as_bytes());
-        Ok(req)
-    }
-}
-
-/// Create the TUN device (no packet-info header), set its MTU, bring it up.
-fn open_tun(name: &str) -> io::Result<OwnedFd> {
-    const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
-    let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(last_error("open /dev/net/tun"));
-    }
-    let tun = unsafe { OwnedFd::from_raw_fd(fd) };
-    let mut req = IfReq::new(name)?;
-    let flags = (libc::IFF_TUN | libc::IFF_NO_PI) as i16;
-    req.data[..2].copy_from_slice(&flags.to_ne_bytes());
-    if unsafe { libc::ioctl(tun.as_raw_fd(), ioctl_req(TUNSETIFF), &req) } < 0 {
-        return Err(last_error("create TUN device"));
-    }
-
-    let ctl = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    if ctl < 0 {
-        return Err(last_error("control socket"));
-    }
-    let ctl = unsafe { OwnedFd::from_raw_fd(ctl) };
-    let mut req = IfReq::new(name)?;
-    req.data[..4].copy_from_slice(&TUN_MTU.to_ne_bytes());
-    if unsafe { libc::ioctl(ctl.as_raw_fd(), ioctl_req(libc::SIOCSIFMTU), &req) } < 0 {
-        return Err(last_error("set TUN MTU"));
-    }
-    let mut req = IfReq::new(name)?;
-    if unsafe { libc::ioctl(ctl.as_raw_fd(), ioctl_req(libc::SIOCGIFFLAGS), &mut req) } < 0 {
-        return Err(last_error("read TUN flags"));
-    }
-    let flags = i16::from_ne_bytes([req.data[0], req.data[1]]) | libc::IFF_UP as i16;
-    req.data[..2].copy_from_slice(&flags.to_ne_bytes());
-    if unsafe { libc::ioctl(ctl.as_raw_fd(), ioctl_req(libc::SIOCSIFFLAGS), &req) } < 0 {
-        return Err(last_error("bring TUN up"));
-    }
-    Ok(tun)
-}
-
-/// The fips address (`fd…`) of interface `name`, if it has one yet.
-fn mesh_address(name: &str) -> Option<[u8; 16]> {
-    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return None;
-    }
-    let mut found = None;
-    let mut at = list;
-    while !at.is_null() {
-        let entry = unsafe { &*at };
-        at = entry.ifa_next;
-        if entry.ifa_addr.is_null()
-            || unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_bytes() != name.as_bytes()
-            || i32::from(unsafe { (*entry.ifa_addr).sa_family }) != libc::AF_INET6
-        {
-            continue;
-        }
-        let addr = unsafe { (*(entry.ifa_addr as *const libc::sockaddr_in6)).sin6_addr.s6_addr };
-        if addr[0] == 0xfd {
-            found = Some(addr);
-            break;
-        }
-    }
-    unsafe { libc::freeifaddrs(list) };
-    found
-}
-
-fn sockaddr(addr: &[u8; 16]) -> libc::sockaddr_in6 {
-    let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-    sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-    sa.sin6_addr.s6_addr = *addr;
-    sa
-}
-
-/// A raw IPv6 socket for one next-header value, bound to this node's fips
-/// address: it receives only what the mesh delivers to that address, each
-/// datagram whole (the kernel reassembles), and what it sends is fragmented
-/// by the kernel when it exceeds the mesh's MTU.
-fn raw_socket(proto: i32, local: &[u8; 16]) -> io::Result<OwnedFd> {
-    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_RAW | libc::SOCK_CLOEXEC, proto) };
-    if fd < 0 {
-        return Err(last_error("raw socket"));
-    }
-    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
-    let sa = sockaddr(local);
-    let len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
-    if unsafe { libc::bind(fd, (&raw const sa).cast(), len) } < 0 {
-        return Err(last_error("bind raw socket to the mesh address"));
-    }
-    // Room for a burst: the default is a few hundred packets.
-    let size: libc::c_int = 4 << 20;
-    for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                option,
-                (&raw const size).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-    }
-    Ok(socket)
-}
 
 #[derive(Default)]
 struct Counters {

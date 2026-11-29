@@ -119,6 +119,8 @@ daemon="$here/target/release/fips-exitd"
 payd="$here/payd/target/release/fips-exit-payd"
 [ -x "$payd" ] || fail "build the payment service first: cargo build --release --manifest-path payd/Cargo.toml"
 [ -x "$daemon" ] || fail "build the daemon first: cargo build --release"
+client="$here/target/release/fips-exit-client"
+[ -x "$client" ] || fail "build the client first: cargo build --release -p fips-exit-client"
 
 # --- without the daemon, the script says so and applies nothing ----------------
 "$here/fips-exit" up 2>&1 | grep -q "fips-exitd is not running" || fail "up without the daemon"
@@ -394,6 +396,136 @@ kill $dns_pid
 r=$(resolve c2 $C2 example.com)
 [ "${r% size=*}" = "answers=0 rcode=2 tc=0" ] || fail "DNS with the upstream down: $r"
 ok "with no upstream answering, a client gets SERVFAIL instead of silence"
+
+# --- the client's own daemon (fips-exit-client) --------------------------------
+# A Linux client of this repository's own in place of ip6tnl (docs/client.md,
+# phase 1). The routes are set by hand here; `fips-exit-client up` sets them
+# from phase 2 on.
+C4=fd44:5566:7788:99aa::4 C4V4=100.68.85.102
+ip netns add c4
+ip link add vc4 type veth peer name fips0 netns c4
+ip link set vc4 mtu 1280 master fips0 up
+ip -n c4 link set lo up
+ip -n c4 link set fips0 mtu 1280 up
+ip -n c4 -6 addr add $C4/128 dev fips0 nodad
+ip -n c4 -6 route add fd00::/8 dev fips0
+no_offload c4 fips0
+printf 'EXIT=%s\nSTATUS=%s\n' $E "$FIPS_EXIT_DIR/c4.status" > "$FIPS_EXIT_DIR/client.conf"
+ip netns exec c4 "$client" daemon --config "$FIPS_EXIT_DIR/client.conf" 2>"$FIPS_EXIT_DIR/client.log" &
+client_pid=$!
+for i in 1 2 3 4 5 6 7 8 9 10; do ip -n c4 link show fipsexitc0 >/dev/null 2>&1 && break; sleep 0.2; done
+ip -n c4 link show fipsexitc0 >/dev/null 2>&1 || fail "the client's daemon made no TUN: $(cat "$FIPS_EXIT_DIR/client.log")"
+ip -n c4 addr add $C4V4/32 dev fipsexitc0
+ip -n c4 route add default dev fipsexitc0
+ip -n c4 -6 route add default dev fipsexitc0 src $C4
+"$here/fips-exit" add $C4 laptop >/dev/null
+[ "$(ask c4 4 8.8.8.2 100)" = 100 ] || fail "IPv4 through the client's daemon: $(cat "$FIPS_EXIT_DIR/client.log")"
+[ "$(ask c4 6 2001:4860:1::2 100)" = 100 ] || fail "IPv6 through the client's daemon"
+[ "$(fetch c4 8.8.8.2)" = 200000 ] || fail "TCP over IPv4 through the client's daemon"
+[ "$(fetch c4 2001:4860:1::2)" = 200000 ] || fail "TCP over IPv6 through the client's daemon"
+ok "the client's daemon carries both families, UDP and TCP"
+
+# Full-size packets both ways. From the client, a 1280-byte IPv6 packet is
+# what the kernel's ip6tnl cannot send (it does not fragment the outer
+# packet); the daemon's raw socket does.
+[ "$(ask c4 4 8.8.8.2 1252)" = 1252 ] || fail "1280-byte IPv4 packet towards the client's daemon"
+[ "$(ask c4 6 2001:4860:1::2 1232)" = 1232 ] || fail "1280-byte IPv6 packet towards the client's daemon"
+ip netns exec c4 python3 -c '
+import socket
+for fam, to, size in ((socket.AF_INET6, "2001:4860:1::2", 1232), (socket.AF_INET, "8.8.8.2", 1252)):
+    s = socket.socket(fam, socket.SOCK_DGRAM); s.settimeout(2)
+    for _ in range(3):
+        s.sendto(b"100".ljust(size), (to, 4444))
+        try: print(len(s.recv(4096))); break
+        except socket.timeout: pass
+    else: print("timeout")' | tr '\n' ' ' | grep -qx "100 100 " || fail "1280-byte packets from the client's daemon"
+ok "1280-byte packets go both ways through the client's daemon, IPv6 from the client among them"
+
+# Only from its own addresses, and never from fips's own port. The exit
+# would refuse the first too, so what proves it is the daemon's own count,
+# one packet each. (The kernel's own IPv6 on the TUN, from its link-local
+# address, is counted apart: it must not be what makes these move.)
+c4count() { sed -n "s/^$1=//p" "$FIPS_EXIT_DIR/c4.status"; }
+sleep 3.5
+not_ours=$(c4count tun_not_ours) fips_port=$(c4count tun_fips_port)
+ip -n c4 addr add 100.64.9.9/32 dev fipsexitc0
+ip netns exec c4 python3 -c '
+import socket
+for source in (("100.64.9.9", 0), ("0.0.0.0", 2121)):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(source); s.settimeout(1.5)
+    s.sendto(b"100", ("8.8.8.2", 4444))
+    try: s.recv(4096); print("CARRIED")
+    except socket.timeout: print("dropped")' | tr '\n' ' ' | grep -qx "dropped dropped " \
+  || fail "the client's daemon carried a packet from another address, or from fips's port"
+ip -n c4 addr del 100.64.9.9/32 dev fipsexitc0
+sleep 3.5
+[ "$(c4count tun_not_ours)" = $((not_ours + 1)) ] || fail "tun_not_ours went from $not_ours to $(c4count tun_not_ours)"
+[ "$(c4count tun_fips_port)" = $((fips_port + 1)) ] || fail "tun_fips_port went from $fips_port to $(c4count tun_fips_port)"
+ok "the client's daemon carries only its own addresses, and never fips's port"
+
+# What it takes from the mesh: from the exit only, to its own address only,
+# and only from an address that a reply of the internet's could have. A
+# listener in c4 writes down whom it hears; the packets are made by hand,
+# tunnelled to c4 from the exit (the namespace this test runs in) and from
+# another client.
+ip netns exec c4 python3 -c '
+import select, socket, sys
+s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s4.bind(("0.0.0.0", 7777))
+s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1); s6.bind(("::", 7777))
+log = open(sys.argv[1], "w")
+while True:
+    for s in select.select([s4, s6], [], [])[0]:
+        log.write(s.recvfrom(4096)[1][0] + "\n"); log.flush()' "$FIPS_EXIT_DIR/c4.heard" &
+heard_pid=$!
+cat > "$FIPS_EXIT_DIR/inject.py" <<'PY'
+# inner-source inner-destination outer-destination: one UDP packet to port
+# 7777, tunnelled to the outer destination from this namespace's fips address.
+import ipaddress, socket, struct, sys
+src, dst = (ipaddress.ip_address(a) for a in sys.argv[1:3])
+def csum(data):
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while total >> 16: total = (total & 0xffff) + (total >> 16)
+    return ~total & 0xffff
+udp = struct.pack("!HHHH", 5555, 7777, 12, 0) + b"hiya"
+if src.version == 4:
+    head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 32, 0, 0, 64, 17, 0, src.packed, dst.packed)
+    inner, proto = head[:10] + struct.pack("!H", csum(head)) + head[12:] + udp, 4
+else:
+    c = csum(src.packed + dst.packed + struct.pack("!IHBB", len(udp), 0, 0, 17) + udp)
+    udp = udp[:6] + struct.pack("!H", c) + udp[8:]
+    inner, proto = struct.pack("!IHBB", 0x60000000, len(udp), 17, 64) + src.packed + dst.packed + udp, 41
+socket.socket(socket.AF_INET6, socket.SOCK_RAW, proto).sendto(inner, (sys.argv[3], 0))
+PY
+sleep 0.3
+python3 "$FIPS_EXIT_DIR/inject.py" 8.8.8.2 $C4V4 $C4          # a reply from the internet: carried
+python3 "$FIPS_EXIT_DIR/inject.py" 2001:4860:1::2 $C4 $C4     # the same in IPv6: carried
+python3 "$FIPS_EXIT_DIR/inject.py" 192.168.77.2 $C4V4 $C4     # passing for a LAN host
+python3 "$FIPS_EXIT_DIR/inject.py" $C2 $C4 $C4                # passing for a mesh node
+python3 "$FIPS_EXIT_DIR/inject.py" 8.8.8.2 100.64.0.7 $C4     # for another inner address
+ip netns exec c1 python3 "$FIPS_EXIT_DIR/inject.py" 8.8.8.2 $C4V4 $C4   # from a node that is not the exit
+sleep 3.5
+grep -qx 8.8.8.2 "$FIPS_EXIT_DIR/c4.heard" || fail "a reply from the internet, sent by the exit, did not reach c4: $(cat "$FIPS_EXIT_DIR/c4.heard")"
+grep -qx 2001:4860:1::2 "$FIPS_EXIT_DIR/c4.heard" || fail "an IPv6 reply from the internet did not reach c4"
+grep -q "192.168.77.2\|$C2" "$FIPS_EXIT_DIR/c4.heard" && fail "THE EXIT PASSED A PACKET OFF AS A LAN HOST OR A MESH NODE: $(cat "$FIPS_EXIT_DIR/c4.heard")"
+[ "$(grep -c . "$FIPS_EXIT_DIR/c4.heard")" = 2 ] || fail "A PACKET FROM A NODE THAT IS NOT THE EXIT GOT IN: $(cat "$FIPS_EXIT_DIR/c4.heard")"
+grep -qx "from_exit_blocked_source=2" "$FIPS_EXIT_DIR/c4.status" || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
+grep -qx "from_exit_not_to_us=1" "$FIPS_EXIT_DIR/c4.status" || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
+grep -qx "not_from_exit=[1-9][0-9]*" "$FIPS_EXIT_DIR/c4.status" || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
+kill $heard_pid
+ok "the client's daemon takes from the exit only replies from the internet to itself, and nothing from other nodes"
+
+# SIGHUP: another exit from the config, without taking the TUN down.
+printf 'EXIT=%s\nSTATUS=%s\n' $C1 "$FIPS_EXIT_DIR/c4.status" > "$FIPS_EXIT_DIR/client.conf"
+kill -HUP $client_pid; sleep 0.3
+[ "$(ask c4 4 8.8.8.2 100)" = timeout ] || fail "the client's daemon kept sending to the old exit after SIGHUP"
+printf 'EXIT=%s\nSTATUS=%s\n' $E "$FIPS_EXIT_DIR/c4.status" > "$FIPS_EXIT_DIR/client.conf"
+kill -HUP $client_pid; sleep 0.3
+[ "$(ask c4 4 8.8.8.2 100)" = 100 ] || fail "the client's daemon did not come back to the exit after SIGHUP"
+sleep 3.5
+grep -qx "exit=$E" "$FIPS_EXIT_DIR/c4.status" || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
+ok "SIGHUP moves the client's daemon to the exit its config names"
+kill $client_pid
+"$here/fips-exit" remove laptop >/dev/null
 
 # --- removal and teardown -----------------------------------------------------
 "$here/fips-exit" remove phone-one >/dev/null

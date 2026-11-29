@@ -1,7 +1,9 @@
 # A client for Linux, OpenWrt, FreeBSD and macOS: design
 
-**Status: design, nothing built yet.** This document says what is to be
-built, in which order, and what was decided against. Each phase will arrive
+**Status: phase 1 of eight is implemented**: the daemon, on Linux
+(`fips-exit-client daemon`, in `client/`, with what it shares with the
+exit's daemon in `net/`). This document says what is to be built, in which
+order, and what was decided against. Each phase will arrive
 as its own pull request, and move what it implements from here into the
 README, a page in `docs/` and `SECURITY-REVIEW.md`; where building a phase
 changes the design, the text here changes with it. What is marked *to be
@@ -107,13 +109,15 @@ questions*). A node that does not turn the client on is not changed by it.
   from the session's key, and the client can know its exit the same way:
   the exit's address follows from its npub, and a packet from that address
   comes from the holder of its key.
-- **The data plane's pieces**, in `fips-exitd`: `raw_socket` (bound to this
+- **The data plane's pieces**, now in `fips-exit-net` (`net/src/lib.rs`),
+  which `fips-exitd` and the client share: `raw_socket` (bound to this
   node's fips address; the kernel fragments what it sends and reassembles
-  what it receives), `mesh_address`, `inner_ipv4`, the two loops
-  `from_mesh` and `from_tun`, and `open_tun` for Linux. A client is the same
-  loops with one peer and no accounts. The exit's TUN has no address of its
-  own, so what the exit host sends itself (an ICMP error) comes from its
-  uplink's public address.
+  what it receives), `mesh_address`, `inner_ipv4`, `open_tun` for Linux, and
+  the exit's blocked lists. A client is the exit's two loops with one peer
+  and no accounts. The exit's TUN has no address of its own, so what the
+  exit host sends itself (an ICMP error) comes from its uplink's address:
+  public where the exit is on the internet itself, private where it sits
+  behind a router, and then refused by the client (*Known gaps*).
 - **fips on the other systems.** fips's own TUN code (`src/ipv6tun/tun.rs`
   in fips) opens `utunN` on macOS and `tunN` on FreeBSD, both with a 4-byte
   address-family header in front of each packet (`TUNSIFHEAD` on FreeBSD),
@@ -603,6 +607,16 @@ repository's release workflow beside the exit's tarballs:
   covered, since too much needs it.
 - The exit's resolver is UDP only, and a truncated answer cannot be asked
   again over TCP.
+- An ICMP error from a private address is refused like anything else from
+  one, and counted apart (`from_exit_blocked_icmp_error`): the errors of an
+  exit behind a home router, which come from its LAN address, and of hops
+  inside a provider's private or carrier-grade NAT network. Traceroute loses
+  those hops. Path MTU is not hurt: an inner packet is at most 1280 bytes,
+  which every IPv6 path and nearly every IPv4 one carries, and TCP's MSS is
+  clamped.
+- The kernel's own IPv6 on the TUN (its link-local address, router
+  solicitations, MLD) is dropped by the daemon and counted apart
+  (`tun_link_local`).
 - The whole machine's mode on Linux uses one bit of the packet mark. Other
   software that sets or clears it breaks the split.
 - fips started outside its service (by hand, or under another init) has no
@@ -628,7 +642,7 @@ Each is a small pull request with its tests and its changes to the docs and
 
 | # | What |
 |---|---|
-| 1 | **The daemon, on Linux.** The crate, with what it shares with `fips-exitd` in a small crate both use, and the TUN behind one function per system from the start (Linux's only, at first); `cargo check` for macOS and FreeBSD in CI from here on. The two loops for one exit, the checks on inner source and destination, the counts, SIGHUP. In `test/netns.sh` a client of the daemon beside the `ip6tnl` ones, carrying what they cannot (a 1278-byte UDP packet over IPv6, both ways), and refusing a packet from the exit with a mesh or LAN source. |
+| 1 | **Done.** **The daemon, on Linux.** The crate, with what it shares with `fips-exitd` in a small crate both use, and the TUN behind one function per system from the start (Linux's only, at first); `cargo check` for macOS and FreeBSD in CI from here on. The two loops for one exit, the checks on inner source and destination, the counts, SIGHUP. In `test/netns.sh` a client of the daemon beside the `ip6tnl` ones, carrying what they cannot (a 1278-byte UDP packet over IPv6, both ways), and refusing a packet from the exit with a mesh or LAN source. |
 | 2 | **Apps, on Linux.** `up`, `down`, `run` and `status`: the namespace, its table, `/etc/netns/`, the relay, the drop-in for fips's firewall, the unit, `./install.sh client`. Tested in namespaces: a program in the client's namespace reaches the internet stand-in through the exit and nothing else; its names are answered by the exit; with the daemon stopped it reaches nothing; the exit cannot open a connection to it. |
 | 3 | **Finding and choosing.** `fips-exit-pay find`; `use` and `check`. Tests against the vectors, and a relay stand-in. |
 | 4 | **The whole machine, on Linux.** The BPF mark and its drop-in (failing closed), the table, the rules, the LAN set, the firewall's guarantee, the blackhole, loose reverse paths, resolved's scope of its own, the check for a peer by address. Tested in namespaces for the routing, the guarantee and the blackhole (a stand-in for fips that marks its socket itself); the BPF program in the root CI job; resolved on systemd 252, 255 and 258. |

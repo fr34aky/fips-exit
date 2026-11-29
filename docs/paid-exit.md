@@ -249,7 +249,8 @@ daemon is the only place where admission is decided.
 - **IPv4 route.** `100.64.0.0/10` goes to the TUN as one route. That would
   also take the host's own traffic to that range, so `up` refuses to start on
   a host that has an address or a route in it (an uplink behind carrier-grade
-  NAT, Tailscale). Today the README only advises against such hosts.
+  NAT, Tailscale). Before this, the README only advised against such
+  hosts; `docs/how-it-works.md` still does, for an exit that is not paid.
 - **IPv6 route.** One route for all of `fd00::/8` in table 5170, looked at
   only for packets of connections that came out of the tunnel. Those are
   marked there (one bit of the connection mark), and the routing rule reads

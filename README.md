@@ -91,13 +91,14 @@ python3 -I -m unittest discover -s test        # the script's advert
 ```
 
 The namespace test needs the payment service, the tests' mint and
-`fips-exit-pay` built, and the `payd/` tests need `protoc`:
-[Testing](docs/testing.md).
+`fips-exit-pay` built, and the `payd/` tests and the tests' mint need
+`protoc`: [Testing](docs/testing.md).
 
 ## Contributing
 
 Changes come as pull requests against `main`. The `checks` job has to pass:
-it runs the daemon's unit tests and `test/netns.sh`. Read
+it runs all the tests above, the `payd/` workspace's in its builds with
+and without channels among them. Read
 [`PR-REVIEW.md`](PR-REVIEW.md) first — it is the checklist a PR is reviewed
 against — and [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) for where the trust
 boundaries are, what is known to be missing, and which design choices are

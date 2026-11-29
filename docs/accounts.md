@@ -1,9 +1,21 @@
 # Accounts and paid mode
 
 What the daemon does with `ACCESS=paid`: accounts, their control socket,
-and what the mode changes on the machine. The payment service is what
-makes accounts ([Selling access](selling-access.md)); this is the layer
-under it.
+and what the mode changes on the machine. This is the layer under
+[Selling access](selling-access.md).
+
+## Set up
+
+Paid mode is switched on with the payment service ([Selling
+access](selling-access.md), *Set up*). On its own:
+
+1. In `/etc/fips-exit/config`, `ACCESS=paid`. The host must have no
+   address, route or resolver in `100.64.0.0/10` (a carrier-grade NAT
+   uplink, Tailscale): `up` refuses to start on one.
+2. `sudo systemctl restart fips-exit`
+3. `sudo fips-exit accounts` shows the accounts and what each has used.
+
+## In detail
 
 With `ACCESS=paid` in the config the exit also carries addresses that are
 not on the list, for a number of bytes: the *members of an account*. The
@@ -30,8 +42,11 @@ makes one does it over the daemon's socket, below.
 
 Accounts are made over a Unix socket, `/run/fips-exit/control.sock`, which
 the daemon opens only with `ACCESS=paid` or `CLIENT_COUNTS=on` (or
-`--control <path>`), for root alone. Opened for the counts alone it takes
-no accounts. One command a line; every answer ends in a line that begins `ok` or
+`--control <path>`). With `ACCESS=paid`, at its default place, it is
+opened to the group `fips-exit` (mode 0660, its directory 0750), which the
+payment service is in: whoever is in that group can make accounts.
+Otherwise, or with `--control`, it is root's alone. Opened for the counts
+alone it takes no accounts. One command a line; every answer ends in a line that begins `ok` or
 `err`; every number is a total, so that a command sent twice changes
 nothing.
 

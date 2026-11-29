@@ -20,7 +20,7 @@ channel. Off unless you build it in, and it rests on a draft.
 
    ```sh
    sudo systemctl restart fips-exit-payd
-   fips-exit channels
+   sudo fips-exit channels
    ```
 
 ## In detail
@@ -43,7 +43,7 @@ this exit has.
 ./install.sh channels                       # the payment service, built to take channels
 # in /etc/fips-exit/config:
 CHANNEL_MINTS="https://mint.example.org"    # of the mints in MINTS, those that are not your own
-fips-exit channels                          # what was found of each mint, and the channels
+sudo fips-exit channels                     # what was found of each mint, and the channels
 ```
 
 - **Name only mints you do not run.** A channel protects its payer because

@@ -1,0 +1,671 @@
+# A client for Linux, OpenWrt, FreeBSD and macOS: design
+
+**Status: design, nothing built yet.** This document says what is to be
+built, in which order, and what was decided against. Each phase will arrive
+as its own pull request, and move what it implements from here into the
+README, a page in `docs/` and `SECURITY-REVIEW.md`; where building a phase
+changes the design, the text here changes with it. What is marked *to be
+tried* is what the design rests on and nobody has run yet: its phase tries
+it first.
+
+## What this is for
+
+Today a phone with fips2go can send its apps' internet traffic through an
+exit, and find one on Nostr. A Linux fips node can buy at a paid exit
+(`fips-exit-pay`), but the tunnel is left to it: the kernel's `ip6tnl`, set
+up by hand from the commands in `test/netns.sh`, with no DNS, no filter on
+what the exit sends back, and the packets that `ip6tnl` cannot carry lost
+(see *What is already there*). Elsewhere there is nothing.
+
+This design adds a client for the systems fips runs on besides Android and
+Windows: Linux first, then OpenWrt, FreeBSD and macOS. It has three modes:
+
+1. **Apps:** the programs you start through the exit, and only those, reach
+   the internet through it. The others keep the machine's own connection.
+   This is what fips2go does on a phone.
+2. **The whole machine:** everything the machine sends to the internet
+   leaves through the exit, like a VPN, except fips's own traffic to its
+   peers, which carries the tunnel.
+3. **A network:** a router sends the internet traffic of the devices behind
+   one of its interfaces (a guest Wi-Fi, a VLAN, the whole LAN) through the
+   exit. The router's own traffic, fips's included, is not touched. This is
+   what a router is for, and the mode OpenWrt gets.
+
+| | Apps | The whole machine | A network |
+|---|---|---|---|
+| **Linux** | a network namespace | policy routing; fips's sockets marked by a BPF program on its service's cgroup | policy routing by the incoming interface, NAT to the inner address |
+| **OpenWrt** | — | — | as Linux, through fw4, netifd's rules, UCI and procd |
+| **FreeBSD** | a VNET jail | fips started in a FIB of its own | the LAN interface's FIB |
+| **macOS** | a SOCKS5 proxy whose connections leave through the tunnel | routes into the tunnel; fips's UDP bound to the uplink | — |
+
+Linux comes first, apps before the whole machine; then a network (Linux
+routers and OpenWrt), FreeBSD, macOS. pfSense, whose firewall is its own,
+and NixOS, which declares its network, come later or not at all (*Open
+questions*). A node that does not turn the client on is not changed by it.
+
+## Decisions
+
+| Question | Decision |
+|---|---|
+| The data plane | A daemon of its own: raw sockets for next-header 4 and 41 on the mesh side, a TUN on the other. What `fips-exitd` is on the exit, for one exit. |
+| What it is written in | Rust, with libc only, like `fips-exitd`. One binary, `fips-exit-client`: the daemon (`fips-exit-client daemon`) and the commands (`up`, `down`, `run`, `status`, `use`, `check`), which call each system's own tools. Not Python, as the exit's script is: there is no Python on a router, nor in macOS's or FreeBSD's base system. |
+| The portable part and the rest | The daemon (sockets, packets, filters, counts, the DNS relay, the SOCKS5 proxy) is the same everywhere but for opening the TUN. Each system has a backend for the rest: where programs run, routes, the firewall, DNS, and its service manager. |
+| When the tunnel is down | Nothing leaks. By construction where the only way out is the tunnel (a namespace, a jail, the proxy); elsewhere by a firewall rule that drops what would leave around it, with a blackhole route as well. |
+| DNS | The exit's resolver, port 53 on its fips address, through a relay in the daemon, as fips2go does. |
+| What the exit may send | Replies to what the client opened, from public addresses only. The exit cannot open connections to the client, nor send in packets that pass for the mesh or the LAN. |
+| Families | IPv4 and IPv6. The inner IPv6 source is the client's fips address, as the exit expects. |
+| Finding and paying | In `fips-exit-pay`: `find` beside `terms` and `buy`. `fips-exit-client use <npub>` chooses. |
+| Where it lives | This repository: a crate of its own, the pieces it shares with `fips-exitd` in a small crate both use, and a package per system. |
+
+### Decided against
+
+- **The kernel's `ip6tnl`** as the data plane. It does not fragment the
+  outer packet, so a non-TCP IPv6 packet of 1241 to 1280 bytes (QUIC,
+  mostly) is lost on the way to the exit. That is why the exit has a daemon
+  ([How it works](how-it-works.md), *Packet sizes*); the client needs it
+  for the same reason, in the other direction.
+- **A tunnel of its own**, with its own keys (WireGuard over the mesh, say).
+  fips already encrypts and authenticates every packet end to end, and the
+  exit already speaks plain IP-in-IPv6. A second layer would cost bytes in
+  a 1280-byte packet and be a second protocol for every exit.
+- **Marking fips's packets in the firewall** (nftables' `socket cgroupv2`
+  in an output chain), which the first draft of this design had. The
+  kernel picks a packet's source address in the route lookup, before an
+  output chain can mark the packet: fips's packets would leave the uplink
+  with the tunnel's source address. The replies would come in unmarked and
+  fail a strict reverse-path check. And the rule holds the cgroup's id from
+  when it was loaded, which a restart of fips changes. The mark has to be on
+  the socket before the first lookup, as WireGuard's is.
+- **Keeping fips's traffic out by its port.** A routing rule on fips's UDP
+  port catches its listen socket and the per-peer sockets that share that
+  port, but not STUN, which fips asks from an ephemeral socket. STUN through
+  the tunnel would tell fips that its public address is the exit's, and
+  fips would advertise that to its peers. Nor its TCP transport, whose link
+  to a peer inside the tunnel it carries would take the tunnel down.
+- **Keeping fips's traffic out by routes to its peers** (what VPN clients
+  do for their server). fips's peers change, Nostr discovery adds new ones,
+  and a new peer's first packets would go into the tunnel before its route
+  exists.
+- **Apps by cgroup on Linux** instead of a namespace: open by default. What
+  a program asks the host to do for it (a lookup through systemd-resolved,
+  above all) leaves through the host's network.
+- **A SOCKS or HTTP proxy on Linux and FreeBSD.** Only programs that are
+  told to use it would, and only for what they send through it. On macOS it
+  is the one way without Apple's NetworkExtension (*Apps*, below).
+- **NetworkExtension on macOS** (a per-app VPN as Apple means it): an app
+  signed with entitlements Apple grants, distributed as an app. Not now.
+
+## What is already there
+
+- **The tunnel's contract**, which the exit, fips2go and its exit container
+  share ([How it works](how-it-works.md)): the client's packet is the
+  payload of a mesh packet to the exit, next-header 4 or 41. The inner IPv6
+  source is the client's fips address; the inner IPv4 source is derived from
+  it (`inner_ipv4` in `src/main.rs` and in fips2go's `shim/src/exit.rs`).
+  Nothing is negotiated, so a client can start sending at once.
+- **The exit knows its clients by their fips address**, which fips rebuilds
+  from the session's key, and the client can know its exit the same way:
+  the exit's address follows from its npub, and a packet from that address
+  comes from the holder of its key.
+- **The data plane's pieces**, in `fips-exitd`: `raw_socket` (bound to this
+  node's fips address; the kernel fragments what it sends and reassembles
+  what it receives), `mesh_address`, `inner_ipv4`, the two loops
+  `from_mesh` and `from_tun`, and `open_tun` for Linux. A client is the same
+  loops with one peer and no accounts. The exit's TUN has no address of its
+  own, so what the exit host sends itself (an ICMP error) comes from its
+  uplink's public address.
+- **fips on the other systems.** fips's own TUN code (`src/ipv6tun/tun.rs`
+  in fips) opens `utunN` on macOS and `tunN` on FreeBSD, both with a 4-byte
+  address-family header in front of each packet (`TUNSIFHEAD` on FreeBSD),
+  and fips packages itself for OpenWrt (ipk and apk), FreeBSD (pkg and an rc
+  script run under `daemon(8)`), macOS (pkg and a LaunchDaemon) and pfSense.
+- **Where fips puts `.fips` names:** systemd-resolved, dnsmasq or unbound
+  on Linux (`fips-dns-setup`); dnsmasq on OpenWrt; `local_unbound`,
+  `unbound` or `dnsmasq` on FreeBSD; `/etc/resolver/fips` on macOS. The
+  daemon answers them on `[::1]:5354`.
+- **fips's firewall** accepts `established,related` on `fips0` and takes
+  drop-ins under `fips.d/` for the rest; the exit writes one for its
+  clients' tunnel packets (`fips_firewall` in the script). On OpenWrt
+  `fips0` is in an fw4 zone of its own that rejects all but replies.
+- **fips can bind its UDP transport to an interface** (`udp.interface`):
+  the listen socket and the per-peer connected sockets, with
+  `SO_BINDTODEVICE` on Linux and `IP_BOUND_IF` on macOS, where it binds
+  only what leaves; on FreeBSD the setting is an error. Several UDP
+  instances, one per interface, are allowed. fips's STUN does not go
+  through it: it asks from an ephemeral socket of its own.
+- **DNS at the exit.** `fips-exitd` answers UDP queries on port 53 of its
+  fips address for a listed client and for a member of an account with
+  bytes left (`resolves_for`), forwarded to the exit host's resolvers. An
+  answer too large for one mesh packet comes back truncated, and there is
+  no TCP.
+- **The advert reader**, `fips_exit_proto::Advert::read`, and its vectors in
+  `payd/proto/vectors/advert.json` (`read` cases among them).
+- **Buying**, `fips-exit-pay` (phase 9 of [the paid exit's
+  design](paid-exit.md)): terms, packages, keys, members, and channels in a
+  build that asks for them. Its own words for what it lacks: finding exits,
+  and the tunnel.
+- **A test bed.** `test/netns.sh` stands a bridge in for the mesh and
+  namespaces in for the clients, the exit and the internet, without root
+  (`unshare -Urnm`). Its clients are `ip6tnl` today.
+
+## Architecture
+
+```text
+ this node                                                         exit node
+ ──────────────────────────────────────────────────────────        ─────────────
+ where the carried programs are: a namespace, a jail, the
+ SOCKS5 proxy, the whole machine, or the devices of a network
+            │  default routes into the TUN (MTU 1280), or the proxy's sockets
+            │  firewall: only replies in; DNS only to the relay
+            ▼
+ fips-exit-client daemon  (root, libc only)
+   from the TUN: only packets from this node's own inner
+     addresses, wrapped and sent to the exit ──────────────── mesh ─▶ fips-exitd
+   from the mesh: only from the exit's address, only to
+     this node's inner addresses, only from public
+     addresses, into the TUN ◀─────────────────────────────── mesh ── (NAT, internet)
+   DNS relay: queries to [exit]:53 ───────────────────────── mesh ─▶ its resolver
+   counts bytes both ways
+ fips-exit-client up | down | run | status | use | check  (root): the
+   system's backend: namespace or jail, routes, firewall, DNS, service
+```
+
+Four rules hold it together.
+
+1. **Closed when anything is missing.** No daemon, no TUN, no exit
+   answering: then what is carried reaches nothing beyond the LAN and the
+   mesh. Never the internet around the exit, and never a name either.
+2. **The daemon trusts the mesh's word for who sent a packet, and nothing
+   else.** It carries a packet from the exit only if it comes from the
+   exit's address, is addressed to this node's inner address, and is from a
+   public address; the firewall then lets through only replies.
+3. **fips's own traffic stays outside the tunnel from its first route
+   lookup**, by a mark or a FIB on its sockets, or by binding them to the
+   uplink. Never by rewriting packets after the fact.
+4. **The exit is chosen by its npub.** Everything else an advert says is a
+   hint, as for the phone.
+
+One configuration file holds the exit, the mode, what a network's mode
+carries, the DNS choice: `/etc/fips-exit/client.conf` on Linux,
+`/usr/local/etc/fips-exit/client.conf` on FreeBSD and macOS, and on OpenWrt
+a UCI section that its service writes into that form. The names of the
+settings, of the namespace and jail, of the TUN, and the numbers of the
+routing table and the mark are fixed by the pull requests that add them.
+
+## The daemon
+
+The same on every system, except where said.
+
+- **Two raw sockets**, next-header 4 and 41, bound to this node's fips
+  address, as on the exit. A datagram from any address but the exit's is
+  dropped and counted. One from the exit is written to the TUN if its inner
+  packet is of the family its outer header names, whole, addressed to this
+  node's inner address for that family, and from an address that the exit
+  itself refuses to send to: the exit's two lists (`BLOCKED_V4`,
+  `BLOCKED_V6` in `fips-exit`: private, carrier-grade NAT, link-local,
+  loopback, multicast and reserved ranges, unique-local `fc00::/7` with the
+  mesh in it, and the IPv6 ranges that carry an IPv4 address, NAT64's
+  `64:ff9b::/96` and 6to4's `2002::/16` among them). No reply of the
+  internet's has such a source; one that does is the exit, or someone who
+  has it, making a packet pass for a mesh node or a LAN host, which
+  connection tracking alone would let through, since it does not tell
+  interfaces apart. The lists move into the crate both binaries use, and
+  the exit's script is held to them by a test, as to the advert's vectors.
+- **fips's own traffic is never carried.** A packet read from the TUN whose
+  UDP or TCP source port is one of fips's transports' (read from fips's
+  configuration) is dropped and counted: if something sends fips into the
+  tunnel by mistake, the tunnel does not then carry the mesh that carries
+  it.
+- **The TUN.** Linux and OpenWrt: `/dev/net/tun`, as `fips-exitd` opens it.
+  FreeBSD: a `tun` device with `TUNSIFHEAD`; macOS: a `utun` control
+  socket; both with the 4-byte family header, as fips's own TUN code does
+  it. MTU 1280. What the daemon reads goes to the exit only if its inner
+  source is this node's own (its inner IPv4 address, its fips address):
+  anything else is dropped and counted, so a program that picks another
+  source address reaches nothing.
+- **Packet sizes** are the exit's: an inner packet of 1241 to 1280 bytes
+  goes as two fragments of the outer packet, which the kernel makes on the
+  raw socket and puts back together the same way. That the BSDs' and
+  macOS's raw IPv6 sockets fragment and reassemble as Linux's do, and
+  receive next-header 4 and 41 while their own `gif` and `stf` drivers are
+  loaded, is *to be tried* in their phases. The exit clamps TCP's MSS in
+  both directions; the client clamps it too, so that it does not rest on
+  the exit.
+- **The DNS relay.** Queries go to port 53 of the exit's fips address from
+  a socket of the host's, and answers back to the asker. Where the asker is
+  in a namespace or a jail, a child of the daemon listens on `127.0.0.1:53`
+  in there and hands the queries to the daemon over a socket pair: the
+  same on every system that has one. The relay parses nothing but the
+  header's ID, holds a bounded number of queries at once, and answers none
+  itself. `DNS=<address>` in the config sends the queries through the
+  tunnel to a resolver of the user's choice instead, as ordinary traffic.
+- **The SOCKS5 proxy** (macOS's apps): on `127.0.0.1`, its outgoing
+  connections from sockets bound to the TUN (`IP_BOUND_IF`), and its names
+  resolved through the relay (`socks5h`).
+- **Counts**: bytes and packets in each direction, what was dropped and
+  why, and when the exit last sent anything, in a file under `/run`
+  (`/var/run`) rewritten every few seconds. (The exit writes its counters to
+  the journal once a minute; a count that is to stand beside an exit's needs
+  to be sooner than that.) For a paid exit they stand beside what the exit
+  says the package used, as on the phone.
+- **Signals**: SIGHUP reads the exit from the config again, so another exit
+  can be chosen without taking the TUN down.
+
+It runs as root, with libc as its only dependency, as `fips-exitd` does:
+it needs raw sockets and a TUN, and moves nothing but packets.
+
+## Apps
+
+### Linux: a network namespace
+
+`fips-exit-client up` with `MODE=apps` (the default on Linux):
+
+- makes the namespace, and moves the daemon's TUN into it. The TUN gets the
+  inner IPv4 address and the fips address, and the namespace a default
+  route for each family through it, and `lo`. Nothing else: no veth, no
+  route to the host, no way to the mesh.
+- loads an nftables table in the namespace: from the TUN, `established`
+  and `related` only; TCP's MSS clamped both ways.
+- writes `/etc/netns/<namespace>/resolv.conf` (the relay) and
+  `/etc/netns/<namespace>/nsswitch.conf`, which `ip netns exec` mounts over
+  their places in `/etc` for what it starts. The second is a copy of the
+  host's with one line changed, `hosts: files dns`: a host's `hosts:` line
+  names `resolve` (systemd-resolved, asked through a socket that is a file
+  and so reachable from the namespace) and often `mdns`, and either would
+  send the name out through the host's network. The rest of the file
+  (users, groups) stays as it is.
+- writes the drop-in for fips's firewall: tunnel packets and their
+  fragments (next-header 4, 41, 44) from the exit's address. And an output
+  rule that drops ICMPv6 *destination unreachable* to the exit over
+  `fips0`, as the exit's script has: a host that has the kernel's tunnel
+  module loaded (from an `ip6tnl` set up by hand before) would otherwise
+  answer each of the exit's packets with one.
+
+`fips-exit-client run -- <program> [args]`, run as the user, starts a
+program in the namespace as that user. It takes what a desktop program
+needs from the caller's environment (`WAYLAND_DISPLAY`, `DISPLAY`,
+`XAUTHORITY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`) and hands only
+those to its privileged half, which it runs through sudo: sudo would drop
+them. The privileged half enters the namespace and a mount namespace of its
+own, covers the sockets through which a name could still be looked up on
+the host (`/run/nscd`, which glibc asks before it reads `nsswitch.conf`;
+systemd-resolved's and Avahi's), and starts the program as the user. The
+Wayland socket, the session bus and the X11 socket under `/tmp/.X11-unix`
+are files, and reach the desktop from a namespace; X11's abstract socket
+and a session bus at an abstract address do not.
+
+When the daemon stops, its TUN goes, and with it the namespace's routes:
+what runs there reaches nothing until it is back. `fips-exit-client up`
+runs again when the daemon starts (from its unit), and puts the TUN back
+into the namespace. A program inside keeps running through the gap; its
+connections may not.
+
+What it does not do: carry the mesh into the namespace. A program in it
+reaches the internet through the exit and nothing else, not `.fips` names
+(*Open questions*).
+
+### FreeBSD: a VNET jail
+
+The same, with a jail that has a network stack of its own (`vnet`) and the
+host's files (`path=/`): the daemon's TUN is moved into it (`ifconfig tunN
+vnet <jail>`), with the addresses and default routes inside, and a `pf` of
+the jail's own lets in only replies and clamps the MSS. The jail reads the
+host's files, `/etc/resolv.conf` among them, and `pf`'s `rdr` does not see
+what the jail's own programs send, so the jail gets a `resolv.conf` of its
+own naming the relay, mounted over the host's for the jail only (a
+`nullfs` mount of the one file), with `route-to lo0` and `rdr on lo0` as the
+way where that cannot be done. `run` is `jexec -U <user>`. That a TUN device
+keeps working for the daemon once it is in a jail, and which of the two
+ways DNS takes, are *to be tried*.
+
+### macOS: a SOCKS5 proxy
+
+macOS has neither namespaces nor jails, and a per-app VPN there is an app of
+Apple's NetworkExtension (*Decided against*). What it has is a socket option
+that sends a socket's packets out of one interface, `IP_BOUND_IF`, with a
+route that only such sockets see (`route add -ifscope utunN default
+-interface utunN`). So the daemon serves SOCKS5 on `127.0.0.1`, and its
+connections leave through the tunnel, and only its connections: the
+machine's routes are not changed. A program that is told to use the proxy
+is carried, with its names resolved through the relay, and a program that
+is not is not. Browsers, `curl` and most command-line tools can be told;
+macOS's system-wide proxy setting tells those that read it. Its IPv6
+sockets are bound to the fips address as well as to the `utun`, since the
+kernel would otherwise give them the uplink's. That the scoped route
+carries the bound sockets as described, and that a socket may take the
+address of fips's `utun` while bound to another, are *to be tried*.
+
+### OpenWrt
+
+None: a router carries devices, not programs (*A network*).
+
+## The whole machine
+
+The TUN stays in the host's namespace, and routing sends the host's traffic
+into it, the way `wg-quick` does. What differs between systems is how fips's
+own traffic is kept out, which must hold from fips's first route lookup:
+by then the kernel has chosen the source address.
+
+### Linux
+
+- **fips's sockets carry a mark from their creation.** A BPF program of the
+  kind `cgroup/sock_create` (four instructions: it sets the socket's mark
+  and lets it be created) is attached to `fips.service`'s cgroup by a
+  drop-in on that unit, `ExecStartPre=-fips-exit-client mark-fips`, which
+  runs in the service's cgroup before fips does and attaches it there
+  (`BPF_F_ALLOW_MULTI`, beside what systemd attaches itself). Every socket
+  fips makes is marked before it sends anything: its UDP sockets, its TCP
+  transport, its Nostr relays, STUN. While the mode is on, a failure there
+  fails fips's start (the drop-in has no `-`): an unmarked fips would send
+  its traffic into the tunnel it carries, so it is not started at all, and
+  `fips-exit-client status` says why. `up` refuses while fips runs outside
+  its unit or without the program on its cgroup, and the daemon checks it
+  every few seconds; when it is gone, the default routes into the TUN are
+  taken away and the blackhole stays, so that nothing leaks and nothing
+  loops. `down` removes the drop-in. It needs cgroup v2 and a kernel with
+  BPF for cgroups, which the distributions' kernels have. That it holds
+  beside systemd's own programs on that cgroup is *to be tried*.
+- **A routing table of its own** holds a default route for each family into
+  the TUN (IPv6 with the fips address as source), and a blackhole default
+  with a higher metric behind it.
+- **The rules**, in order: what carries the mark, to the main table (fips,
+  and replies to it, below); `fd00::/8`, to the main table (the mesh); the
+  LAN, to the main table; everything else, to the table of its own. The
+  LAN is the host's connected prefixes that are also private (RFC 1918,
+  link-local, unique-local), kept in step with the host's addresses: not
+  the main table's routes in general (`suppress_prefixlength 0`, as
+  `wg-quick` has it), which a hostile DHCP server can fill with routes that
+  pull internet traffic out of the tunnel (TunnelVision, CVE-2024-3661),
+  nor a connected prefix wider than the private ranges.
+- **Replies to fips** come in unmarked, and a strict reverse-path check
+  would look their source up in the table of the tunnel and drop them:
+  RHEL's `rp_filter=1`, and firewalld's IPv6 check, which runs before
+  connection tracking and so before any mark could be restored from the
+  connection. So the check has to be loose while the mode is on: `up` sets
+  `rp_filter` to 2 on the uplinks (and back on `down`), and refuses while
+  firewalld's IPv6 check is strict (`IPv6_rpfilter=loose` in its
+  configuration). Loose, a source is valid if any route leads to it, which
+  the tunnel's default does.
+- **The firewall**, a table of the client's own: from the TUN, replies
+  only; to the TUN, TCP's MSS clamped. And the guarantee behind the routes:
+  while the mode is on, what leaves by any interface but the TUN, `lo` and
+  `fips0` is dropped unless it carries fips's mark or goes to the LAN, and
+  DNS (UDP and TCP 53, and 853) is dropped unless it goes to the relay or to
+  fips's resolver. A route that someone else adds does not open a way
+  around the exit; it makes a destination unreachable.
+- **When the tunnel is down** (the daemon stopped, the TUN gone), the
+  blackhole is what the table holds, and the firewall drops the rest:
+  nothing leaves around the exit. `fips-exit-client down` takes all of it
+  away. `KILL_SWITCH=off` leaves out the blackhole and the guarantee, for
+  those who prefer the machine's connection to none.
+- **DNS**: the relay gets a scope of its own in systemd-resolved, which
+  does not go with the TUN: a delegate of the client's (`dns-delegate.d`,
+  systemd 258 and later) or, before 258, a dummy link of the client's that
+  carries the relay's address, with `~.` and the default route for DNS,
+  while the other links' default route for DNS is turned off. Not the
+  global scope: before 258, fips's own resolver is there
+  (`resolved.conf.d/fips.conf`, `Domains=~fips`), and resolved routes a
+  name between scopes by their domains, not between the servers of one
+  scope. So `.fips` goes to fips's scope and everything else to the
+  relay's. A name that another link's longer domain claims (a company's
+  search domain) would go to that link's server: the firewall drops it, so
+  such names stop resolving while the mode is on, rather than leaking.
+  LLMNR and mDNS answer single labels and `.local` on the LAN, and never
+  leave it. That resolved reaches the relay on its own dummy link is *to
+  be tried*, on systemd 252, 255 and 258.
+- **The names fips itself needs.** fips looks up its peers' host names, its
+  Nostr relays and its STUN servers through the system's resolver, which
+  in this mode asks the exit, through the tunnel that fips carries: before
+  the tunnel is up, none resolves. So the tunnel has to come up without a
+  name, over a peer that fips reaches by address (a static peer given as
+  an address, or a LAN peer); the relays and STUN servers resolve once it
+  is up. `up` refuses while every static peer in fips's configuration is a
+  host name.
+
+It needs systemd and systemd-resolved, and nftables. A node that is also an
+exit (`fips-exit` is up) is refused this mode: its clients' packets would be
+routed into this client's tunnel.
+
+### FreeBSD
+
+fips's rc script is started in a FIB of its own (`fips_fib=1` in
+`rc.conf`, which `rc.subr` turns into `setfib`), in which the client keeps
+the uplink's default route and connected routes. Every socket fips opens is
+in that FIB from the start, its TCP transport, relays and STUN included. FIB
+0, everyone else's, gets the default route into the TUN, the mesh's route
+(`fd00::/8` on fips's `tunN`, which fips, now in FIB 1, adds there only),
+and the blackhole. IPv6 from FIB 0 into the TUN would take the uplink's
+global address as its source (FreeBSD's routes name no source), so `pf`
+translates it to the fips address on the way in (`nat on <tun> inet6`).
+
+`pf` cannot match the FIB a packet was routed in, and `setfib(1)` needs no
+privilege: any local user can run a program in FIB 1, whose default route
+is the uplink. So the guarantee here is narrower than on Linux. It drops
+DNS to anything but the relay and fips's resolver, and what leaves by the
+uplink unless it is root's (`user root`, which fips is) or goes to the
+LAN; a program a user starts under `setfib 1`, or a root process, can still
+leave around the tunnel (*Known gaps*).
+
+DNS goes to the relay through `local_unbound`: the forward zone for `.`
+that `local-unbound-setup` wrote in `/var/unbound/forward.conf` is replaced
+while the mode is on and put back after, since unbound keeps the first of
+two zones of one name; fips's own drop-in already lets unbound ask a
+loopback address (`do-not-query-localhost: no`). fips's `fips.` zone stays.
+The names fips needs itself are as on Linux: a peer by address first.
+
+That `rc.subr` starts fips under `daemon(8)` in that FIB, that routes added
+by a process in FIB 1 land in FIB 1, and that the client can keep FIB 1's
+default route in step with DHCP, are *to be tried*.
+
+### macOS
+
+- **fips's UDP is bound to the uplink** with its own setting
+  (`udp.interface`, one UDP instance for each interface that may carry it),
+  which macOS applies with `IP_BOUND_IF` to what leaves: those packets take
+  the interface's own route, and its source address, whatever the main
+  table says.
+- **The routes:** `0.0.0.0/1` and `128.0.0.0/1` (and `::/1`, `8000::/1`)
+  into the `utun`, which win over the default without removing it, so that
+  the bound sockets' interface routes stay.
+- **What `udp.interface` does not cover:** STUN, from an ephemeral socket,
+  is kept out by host routes to the STUN servers fips is configured with,
+  through the uplink's gateway (or fips is given its public address, its
+  `external_addr`, and asks none); the Nostr relays go through the tunnel,
+  which carries nothing fips's links depend on. Two things would carry
+  fips's links inside the tunnel, and make the client refuse the mode:
+  NAT traversal, whose socket fips binds for the punch and then keeps as
+  the link's (`bind_traversal`, `adopt_established_traversal` in fips), with
+  no interface on it; and a TCP transport, whose dialled connections and
+  whose replies on accepted ones are not bound either.
+- **The source address of IPv6** into the `utun` would be the uplink's
+  global one (macOS's routes name no source), so `pf` translates it to the
+  fips address on the way in.
+- **The guarantee** is a `pf` anchor, as fips-ui loads its own below
+  Apple's (`com.apple/*`). `IP_BOUND_IF` needs no privilege and `pf` cannot
+  see it, so the rule names what fips's packets are instead: what leaves by
+  the uplink is dropped unless it is root's UDP from fips's port (its
+  listen socket and the per-peer sockets share it), root's to a STUN
+  server's route, or goes to the LAN; DNS to anything but the relay and
+  fips's resolver likewise. DNS goes to the relay through the
+  SystemConfiguration store (`scutil`), as VPN apps set it, and `.fips`
+  keeps `/etc/resolver/fips`. The names fips needs itself are as on Linux.
+
+All of macOS's part is *to be tried*: that a bound socket keeps its
+interface's route under the two `/1` routes, above all.
+
+### Without the mark from fips itself
+
+fips has no setting that marks, puts in a FIB, or binds all of its
+sockets; it has `udp.interface`, for its UDP transport on Linux and macOS,
+which leaves out STUN's socket, NAT traversal's and the TCP transport's.
+One that covered all of them (`SO_MARK` on Linux, `SO_SETFIB` on FreeBSD,
+`IP_BOUND_IF` on macOS) would replace the BPF program, the FIB of fips's
+own and the STUN routes, lift macOS's refusals, and work under any service
+manager. It is worth asking upstream for (*Open questions*).
+
+## A network
+
+A router (OpenWrt, or Linux or FreeBSD acting as one) sends what it forwards
+from chosen interfaces into the tunnel. Its own traffic stays as it is, so
+nothing of fips's needs marking.
+
+- **Routing:** a rule takes what comes in on the chosen interfaces (or from
+  chosen source addresses) to the table of the tunnel, with its blackhole;
+  what goes to the router itself is delivered locally before any rule.
+  Traffic from those devices to the router's other networks goes into the
+  tunnel too, and the exit refuses it, unless `LAN_ACCESS` lets it through
+  first: a guest network is cut off from the LAN by default.
+- **NAT:** the exit carries only this node's inner addresses, so what the
+  devices send is translated to them on its way into the TUN, by naming
+  the address (`snat`, `pf`'s `nat ... -> <address>`): IPv4 to the inner
+  IPv4 address, IPv6 to the fips address. Not by masquerading, which picks
+  an address of the TUN's, and fw4's `masq` is for IPv4 alone.
+- **The firewall:** replies only, from the TUN; MSS clamped on what is
+  forwarded into it, since the devices think in 1500 bytes.
+- **Reverse path:** a reply that comes in on the TUN has a source the main
+  table routes by the WAN, so a strict check drops it. `rp_filter` is set
+  loose (2) for the TUN, which is enough on Linux, where the larger of the
+  interface's value and `all`'s is used; and the mode is refused while
+  firewalld's IPv6 check is strict, as for the whole machine.
+- **DNS:** the devices' queries (UDP and TCP 53, to whatever address) are
+  redirected to the relay, which listens on a port of its own beside the
+  router's own resolver. Their DNS over TLS or HTTPS goes through the
+  tunnel like the rest.
+- **OpenWrt:** an fw4 zone for the TUN (forwarding from the chosen zones
+  into it; the translation in the client's include, not fw4's `masq`), the
+  rule as netifd's (`config rule` in
+  `/etc/config/network`), the redirect as an fw4 include under
+  `/usr/share/nftables.d/`, as fips's own package does it. A procd service,
+  and a UCI section for the settings. The package for each target fips has
+  one for, built with musl.
+- **FreeBSD:** the chosen interface's FIB (`ifconfig <if> fib 1`) holds the
+  default route into the TUN; `pf` does the NAT, the filter and the
+  redirect.
+
+A paid exit counts what all of them use against this node's package.
+
+## Finding and choosing
+
+- `fips-exit-pay find [--country CC] [--free | --paid]` asks the relays
+  named in its config (none by default; an exit's `ADVERT_RELAYS` is the
+  natural list) for adverts, checks each event's signature, and reads its
+  tags with `Advert::read`. It lists name, country, access, price and npub.
+  It asks only when it is run: a relay that is asked learns that this node
+  looked for an exit. It needs a WebSocket client and TLS, which
+  `fips-exit-pay` does not have yet, and are its first dependencies beyond
+  what it has. A relay on the mesh (`ws://<npub>.fips`) needs no TLS.
+- `fips-exit-client use <npub>` writes the exit into the config and tells
+  the daemon (SIGHUP). For a paid exit it shows what `fips-exit-pay terms`
+  says, including whether this node has a package there.
+- `fips-exit-client check` sends through the tunnel a small ping and one of
+  1278 bytes to a public address (`CHECK_TO` in the config), and a DNS
+  query through the relay, and says which came back. The large ping finds
+  a route that loses fragments, which fips2go shows as *the exit answers
+  but large packets are lost*.
+
+## Packages and tests
+
+Each system gets the client as fips gets itself there, built in this
+repository's release workflow beside the exit's tarballs:
+
+| | Package | Service | Tested in CI |
+|---|---|---|---|
+| Linux | the release tarball, `./install.sh client` | systemd | network namespaces without root (`test/netns.sh`); the BPF mark in a job that runs as root under systemd, with a stand-in service in place of fips |
+| OpenWrt | ipk and apk, musl, per target | procd | the namespace tests with fw4's rules, in OpenWrt's x86-64 root filesystem |
+| FreeBSD | pkg | rc.d | a FreeBSD VM, as fips-ui's CI has one, with VNET jails standing in for the namespaces |
+| macOS | pkg | launchd | a macOS runner, as root: the proxy and the routes against a stand-in exit |
+
+## Who risks what
+
+- **The user** trusts the exit's operator with the traffic, as with any VPN
+  server: what is not encrypted end to end can be read and changed there.
+  The DNS answers too, unless `DNS=` names another resolver.
+- **The exit** cannot open connections to the client, or reach anything on
+  it: only replies get in, and only from public addresses.
+- **Other nodes of the mesh** cannot use the tunnel: the daemon takes
+  packets from the exit's address only, and fips vouches for it.
+- **The LAN** is not reached through the exit (the exit refuses private
+  destinations). In the whole machine's mode it stays reachable directly;
+  in a network's mode, the devices carried reach it only if `LAN_ACCESS`
+  says so.
+- **The devices behind a router** in a network's mode are carried under the
+  router's identity: the exit sees one client, and a paid package pays for
+  all of them.
+
+## Known gaps
+
+- A program that hands its work to an instance already running outside the
+  namespace or jail escapes it: a browser started with `run` while the same
+  browser runs on the desktop opens a window of that one. Such programs need
+  a profile of their own (`firefox --new-instance -P exit`, say).
+- A program that asks systemd-resolved or Avahi over D-Bus itself, rather
+  than through glibc, resolves on the host's network. The system bus is not
+  covered, since too much needs it.
+- The exit's resolver is UDP only, and a truncated answer cannot be asked
+  again over TCP.
+- The whole machine's mode on Linux uses one bit of the packet mark. Other
+  software that sets or clears it breaks the split.
+- fips started outside its service (by hand, or under another init) has no
+  mark on its sockets: the whole machine's mode is then refused, or taken
+  down to its blackhole when that is found later, and `status` says so.
+- On FreeBSD and macOS the whole machine's guarantee lets out by the uplink
+  what root sends there (FreeBSD) or root's UDP from fips's port (macOS),
+  since `pf` cannot tell fips's sockets by their FIB or their binding.
+  There, a local user can leave around the tunnel with `setfib 1`
+  (FreeBSD), and a root process can on both.
+- The whole machine's mode needs a peer that fips reaches by address: with
+  host names only, neither fips nor the tunnel comes up.
+- On macOS the whole machine's mode is refused while fips uses NAT
+  traversal or a TCP transport, until fips binds those sockets too.
+- An exit and a client on the same node: in the apps' mode both see each
+  other's tunnel packets on their raw sockets and drop them, counted as
+  refused. The whole machine's mode is refused there.
+
+## Phases
+
+Each is a small pull request with its tests and its changes to the docs and
+`SECURITY-REVIEW.md`.
+
+| # | What |
+|---|---|
+| 1 | **The daemon, on Linux.** The crate, with what it shares with `fips-exitd` in a small crate both use, and the TUN behind one function per system from the start (Linux's only, at first); `cargo check` for macOS and FreeBSD in CI from here on. The two loops for one exit, the checks on inner source and destination, the counts, SIGHUP. In `test/netns.sh` a client of the daemon beside the `ip6tnl` ones, carrying what they cannot (a 1278-byte UDP packet over IPv6, both ways), and refusing a packet from the exit with a mesh or LAN source. |
+| 2 | **Apps, on Linux.** `up`, `down`, `run` and `status`: the namespace, its table, `/etc/netns/`, the relay, the drop-in for fips's firewall, the unit, `./install.sh client`. Tested in namespaces: a program in the client's namespace reaches the internet stand-in through the exit and nothing else; its names are answered by the exit; with the daemon stopped it reaches nothing; the exit cannot open a connection to it. |
+| 3 | **Finding and choosing.** `fips-exit-pay find`; `use` and `check`. Tests against the vectors, and a relay stand-in. |
+| 4 | **The whole machine, on Linux.** The BPF mark and its drop-in (failing closed), the table, the rules, the LAN set, the firewall's guarantee, the blackhole, loose reverse paths, resolved's scope of its own, the check for a peer by address. Tested in namespaces for the routing, the guarantee and the blackhole (a stand-in for fips that marks its socket itself); the BPF program in the root CI job; resolved on systemd 252, 255 and 258. |
+| 5 | **A network: Linux routers and OpenWrt.** The rule, the NAT, the redirect; the OpenWrt package (fw4, netifd, UCI, procd). |
+| 6 | **FreeBSD.** Its TUN; apps by VNET jail; a network by FIB; the whole machine with fips in a FIB of its own. |
+| 7 | **macOS.** Its `utun`; apps by the SOCKS5 proxy; the whole machine with `udp.interface` and the two `/1` routes. |
+| 8 | **fips-ui** (in that repository): the client on the Exit node page of a node that is not an exit, on the systems fips-ui runs on. |
+
+## Open questions
+
+Each has the answer this design assumes until someone says otherwise.
+
+- **A mark, FIB or binding for all of fips's sockets, from fips.** See
+  *Without the mark from fips itself*. Assumed: asked for upstream, and
+  used where it comes; the workarounds stay until then.
+- **The mesh inside the namespace or jail.** Should a program started there
+  reach `.fips` names too, as an app chosen in fips2go reaches both?
+  Assumed: no, internet only. Carrying the mesh in would need a second way
+  out, and one more thing to keep closed.
+- **Starting programs without a password.** `run` asks sudo for its
+  privileged half. Later, perhaps a rule that lets one group run that half
+  and nothing else.
+- **The daemon's privileges.** Assumed: root, as `fips-exitd`. A TUN made
+  ahead and owned by a user of its own, and the right to raw sockets, would
+  do for the apps' mode, at the price of a daemon that cannot make its TUN
+  again by itself.
+- **TLS on routers.** `fips-exit-pay find` needs TLS for public relays, and
+  the usual Rust TLS stacks do not build for every OpenWrt target (MIPS
+  among them). Assumed: there, an exit is chosen by its npub, found from
+  another device, or from a relay on the mesh.
+- **pfSense and NixOS.** pfSense owns `pf` and rewrites its rules; a
+  network's mode there would be pfSense's own gateway and policy routing,
+  driven through its configuration. NixOS declares its network; a module,
+  as fips-ui has one, would declare the client's. Assumed: later, if asked
+  for.
+- **IPv6 through the exit on the phone.** fips2go sends IPv4 only and
+  refuses IPv6 while an exit is selected. This client carries both; the
+  phone may follow, in fips2go.
+- **Several exits** (one per program, or a second as a fallback). Assumed:
+  one at a time.

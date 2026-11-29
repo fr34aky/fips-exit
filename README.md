@@ -93,6 +93,7 @@ has the rest.
 | [How it works](docs/how-it-works.md) | the tunnel, the addresses, and packet sizes |
 | [Testing](docs/testing.md) | what the tests check, and what they need |
 | [Design of paid exits](docs/paid-exit.md) | the design, its phases and its open questions |
+| [Design of the client](docs/client.md) | a client for Linux, OpenWrt, FreeBSD and macOS: chosen programs, the whole machine, or a network behind a router; the design and its phases |
 | [Security review](SECURITY-REVIEW.md) | trust boundaries, known gaps, deliberate choices |
 | [The Nostr mirror](docs/nostr-mirror.md) | the repository on ngit, keeping it in step, pull requests opened there |
 

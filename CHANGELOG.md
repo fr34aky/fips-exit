@@ -9,9 +9,9 @@ its version, and that section becomes the release's notes
 
 ## [0.1.0] - 2026-11-29
 
-The first release. What fips-exit does is in the [README](https://github.com/fr34aky/fips-exit#readme);
-this is what came
-with releasing it.
+The first release. What fips-exit does is in the
+[README](https://github.com/fr34aky/fips-exit#readme); this is what came with
+releasing it.
 
 ### Added
 

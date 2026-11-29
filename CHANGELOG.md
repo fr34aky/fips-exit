@@ -7,6 +7,16 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
+A client for a Linux fips node, `fips-exit-client`, in the same release as
+the exit: the programs you choose go out through an exit, and the rest keep
+the machine's own connection ([Using an exit from
+Linux](https://github.com/fr34aky/fips-exit/blob/v0.2.0/docs/using-an-exit.md)).
+Exits are found on Nostr and chosen by their npub. This is phases 1 to 3 of
+the client's design (`docs/client.md`); the whole machine, a network behind
+a router, and FreeBSD and macOS come later.
+
 ### Added
 
 - The repository is mirrored on Nostr (ngit), and `mirror-ngit-prs.sh`
@@ -39,6 +49,9 @@ its version, and that section becomes the release's notes
   it means when something does not. `fips-exit-pay` with the exit left out
   asks the exit the client goes through, and after a purchase says how to
   go through it; the client never takes its exit from a user's wallet.
+- `fips-exit-client --version`, the release it came with, held to the tag
+  as `fips-exitd --version` is; and `fips-exit-pay --version`, its own
+  (0.2.0, with `find`).
 
 ## [0.1.0] - 2026-11-29
 
@@ -54,5 +67,6 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.1.0

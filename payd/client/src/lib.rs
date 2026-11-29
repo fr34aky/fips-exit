@@ -127,6 +127,8 @@ const USAGE_REST: &str = "
   --state <dir>       where orders and keys are kept (~/.local/state/fips-exit-pay)
   --connect <addr>    connect to this address and port, instead of resolving <npub>.fips
 
+  --version           its version
+
 It ends with 0 when it is done, 1 when it is refused or failed, 3 when it is not decided yet.
 ";
 
@@ -390,6 +392,11 @@ pub mod find;
 
 /// Run what `args` ask for (without the program's own name). How it ended.
 pub fn run(args: &[String], around: &mut Around) -> u8 {
+    // Its own version: the payment service's crates keep theirs.
+    if matches!(args, [only] if only == "--version" || only == "-V") {
+        say!(around, "fips-exit-pay {}", env!("CARGO_PKG_VERSION"));
+        return DONE;
+    }
     if args.is_empty() || args.iter().any(|arg| arg == "--help" || arg == "-h") {
         let _ = around.out.write_all(format!("{USAGE_TEXT}{USAGE_CHANNEL}{USAGE_REST}").as_bytes());
         return if args.is_empty() { USAGE } else { DONE };
@@ -1452,6 +1459,14 @@ mod tests {
             },
         );
         (ended, String::from_utf8(err).unwrap(), looked_up.into_inner())
+    }
+
+    #[test]
+    fn its_version() {
+        let (ended, out, _) = ran("--version");
+        assert_eq!((ended, out), (DONE, format!("fips-exit-pay {}\n", env!("CARGO_PKG_VERSION"))));
+        let (ended, _, err) = ran("terms --version");
+        assert!(ended == USAGE && err.contains("--version: no such option"), "{err}");
     }
 
     #[test]

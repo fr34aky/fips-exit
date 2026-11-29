@@ -22,6 +22,7 @@ mod status;
 mod up;
 
 const USAGE: &str = "usage: fips-exit-client <command> [--config FILE]   (default /etc/fips-exit/client.conf)\n\
+  --version               the release it came with\n\
   daemon                  the tunnel to the exit, and its DNS relay (the service runs it)\n\
   up                      the namespace the carried programs run in (the service runs it)\n\
   run -- <program> ...    a program in that namespace, through the exit (as yourself)\n\
@@ -61,6 +62,12 @@ fn root() -> Result<(), String> {
 fn main() {
     // Arguments as the system gives them: a program's may not be text.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // The release it came with, as fips-exitd says its own (release.yml
+    // holds both to the tag): a node may have the client alone.
+    if matches!(args.first().and_then(|a| a.to_str()), Some("--version" | "-V")) {
+        println!("fips-exit-client {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let (command, rest) = args.split_first().map_or(("", &[][..]), |(c, r)| (c.to_str().unwrap_or(""), r));
     let result = match command {
         "daemon" => config_path(rest).and_then(daemon::run),

@@ -94,6 +94,7 @@ has the rest.
 | [Testing](docs/testing.md) | what the tests check, and what they need |
 | [Design of paid exits](docs/paid-exit.md) | the design, its phases and its open questions |
 | [Security review](SECURITY-REVIEW.md) | trust boundaries, known gaps, deliberate choices |
+| [The Nostr mirror](docs/nostr-mirror.md) | the repository on ngit, keeping it in step, pull requests opened there |
 
 The phone's side of paid exits is in fips2go 0.14.0: it finds paid exits
 and buys access at one, paid from a wallet of yours. An in-app wallet and
@@ -128,4 +129,8 @@ A change worth a line in the notes adds it under `[Unreleased]` in
 and moves `[Unreleased]` under `## [X.Y.Z] - <date>`, then a tag on the
 merged commit: `git tag -a vX.Y.Z -m "fips-exit X.Y.Z" <commit> && git push
 origin vX.Y.Z`. `release.yml` runs the checks on it, builds, and publishes
-the release with that section as its notes.
+the release with that section as its notes. Then bring the Nostr mirror up
+to it with `ngit sync`.
+
+The repository is mirrored on Nostr, where pull requests can be opened too:
+[The Nostr mirror](docs/nostr-mirror.md).

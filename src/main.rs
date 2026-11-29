@@ -1791,6 +1791,12 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
+    // What is installed, for whatever installs and updates the exit (fips-ui, a
+    // shell): the version of the release, the same for every program in it.
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("fips-exitd {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if let Err(e) = run() {
         eprintln!("fips-exitd: {e}");
         std::process::exit(1);

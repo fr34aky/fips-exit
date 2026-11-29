@@ -6,13 +6,18 @@ the mesh, and it forwards it from its own addresses.
 ## Set up
 
 1. Have fips running on the machine, with its TUN (`fips0`), and Python 3,
-   iproute2, nftables and a Rust toolchain.
-2. Install and start the exit:
+   iproute2 and nftables.
+2. Install and start the exit, from an unpacked
+   [release](https://github.com/fr34aky/fips-exit/releases) or from a
+   checkout (which needs a Rust toolchain: `install.sh` builds first there):
 
    ```sh
    ./install.sh
    sudo systemctl enable --now fips-exit
    ```
+
+   [fips-ui](https://github.com/fr34aky/fips-ui) does this from its *Exit
+   node* page, and updates the exit to a newer release there too.
 
 3. Allow a device, by its npub (or its `fd…` address):
 

@@ -1,0 +1,17 @@
+# Changelog
+
+What changed in each release of fips-exit. The newest is at the top; what is
+on `main` and not released yet is under [Unreleased], and becomes a release's
+notes when it is tagged (`.github/workflows/release.yml`).
+
+## [Unreleased]
+
+### Added
+
+- Releases: a tag `vX.Y.Z` on `main` publishes the exit built for Linux on
+  x86_64 and aarch64, `fips-exit-<version>-<target>.tar.gz` with a
+  `SHA256SUMS`. Unpacked, its `install.sh` installs it without Rust.
+- `fips-exitd --version`, so that what is installed can be told from what a
+  release has.
+
+[Unreleased]: https://github.com/fr34aky/fips-exit/commits/main

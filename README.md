@@ -24,15 +24,23 @@ The client is [fips2go](https://github.com/fr34aky/fips2go) on a phone
 ## Quick start
 
 On a Linux machine running fips (with its TUN, `fips0`), Python 3,
-iproute2, nftables and a Rust toolchain:
+iproute2 and nftables, from a
+[release](https://github.com/fr34aky/fips-exit/releases) (x86_64 or
+aarch64; check it against the release's `SHA256SUMS`):
 
 ```sh
-git clone https://github.com/fr34aky/fips-exit && cd fips-exit
+tar xzf fips-exit-<version>-x86_64-unknown-linux-gnu.tar.gz
+cd fips-exit-<version>-x86_64-unknown-linux-gnu
 ./install.sh                              # asks for sudo
 sudo systemctl enable --now fips-exit
 sudo fips-exit add npub1…  my-phone       # a device that may use the exit
 cat /etc/fips/fips.pub                    # this exit's npub
 ```
+
+Or from a checkout, with a Rust toolchain: `git clone
+https://github.com/fr34aky/fips-exit && cd fips-exit && ./install.sh`, the
+same `install.sh`, which then builds first. [fips-ui](https://github.com/fr34aky/fips-ui)
+installs and updates the exit from its *Exit node* page, from the releases.
 
 On the phone, in fips2go: Overview → *Internet route* → add the exit's npub
 and select it.
@@ -113,3 +121,9 @@ and without channels among them. Read
 against — and [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) for where the trust
 boundaries are, what is known to be missing, and which design choices are
 deliberate. Say in the PR how the change was verified, and what was not.
+
+A change worth a line in the notes adds it under `[Unreleased]` in
+[`CHANGELOG.md`](CHANGELOG.md). A release is a tag: set `version` in
+`Cargo.toml`, commit, then `git tag -a vX.Y.Z -m "fips-exit X.Y.Z" && git
+push origin main vX.Y.Z`. `release.yml` runs the checks on the tagged
+commit, builds, and publishes the release with `[Unreleased]` as its notes.

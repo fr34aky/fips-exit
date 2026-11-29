@@ -62,6 +62,7 @@ impl Shop {
                     resolve: &fips_exit_pay::resolve,
                     tty: true,
                     pace: Some(Duration::from_millis(300)),
+                    client_config: "/nonexistent/client.conf",
                 },
             );
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())

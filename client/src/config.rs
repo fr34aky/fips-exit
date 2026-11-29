@@ -6,7 +6,7 @@
 //! interfaces) is held to the characters a name of that kind may have, and
 //! every path must be absolute: `up` and `run` run as root.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 
 pub const DEFAULT_CONFIG: &str = "/etc/fips-exit/client.conf";
 
@@ -23,6 +23,9 @@ pub enum Dns {
 pub struct Config {
     /// The exit's fips address (`EXIT`); the daemon and `up` need it.
     pub exit: Option<[u8; 16]>,
+    /// Its npub, where `EXIT` names it by one: what `fips-exit-pay` asks
+    /// the exit by, and what is shown.
+    pub exit_npub: Option<String>,
     /// The namespace the carried programs run in (`NETNS`).
     pub netns: String,
     /// fips's interface, whose fips address is this node's (`MESH_IF`).
@@ -42,11 +45,31 @@ pub struct Config {
     /// (`NETNS_ETC`, then the namespace's name): `/etc/netns`, where `ip
     /// netns exec` looks for them too.
     pub netns_etc: String,
+    /// What `check` pings through the exit (`CHECK_TO`): a public address.
+    pub check_to: IpAddr,
 }
 
 impl Config {
     pub fn exit(&self) -> Result<[u8; 16], String> {
-        self.exit.ok_or_else(|| "no EXIT in the config: which exit to send to (its fips address)".to_string())
+        self.exit.ok_or_else(|| "no EXIT in the config: which exit to send to (its npub)".to_string())
+    }
+
+    /// The exit as a person knows it: its npub and its address, or its
+    /// address alone.
+    pub fn exit_shown(&self) -> String {
+        match (&self.exit_npub, self.exit) {
+            (Some(npub), Some(exit)) => format!("{npub} ({})", std::net::Ipv6Addr::from(exit)),
+            (None, Some(exit)) => std::net::Ipv6Addr::from(exit).to_string(),
+            _ => "none".into(),
+        }
+    }
+}
+
+/// Does the exit send to this address? It refuses private and reserved ones.
+fn public(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(a) => !fips_exit_net::blocked_v4(a.octets()),
+        IpAddr::V6(a) => !fips_exit_net::blocked_v6(&a.octets()),
     }
 }
 
@@ -67,6 +90,7 @@ fn absolute_path(key: &str, value: &str) -> Result<String, String> {
 pub fn parse(text: &str) -> Result<Config, String> {
     let mut config = Config {
         exit: None,
+        exit_npub: None,
         netns: "fips-exit".into(),
         mesh_if: "fips0".into(),
         tun: "fipsexitc0".into(),
@@ -75,6 +99,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
         dns: Dns::Exit,
         fips_firewall: "/etc/fips/fips.nft".into(),
         netns_etc: "/etc/netns".into(),
+        check_to: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
     };
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -89,13 +114,17 @@ pub fn parse(text: &str) -> Result<Config, String> {
         let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
         match key {
             "EXIT" if !value.is_empty() => {
-                let addr = value
-                    .parse::<Ipv6Addr>()
-                    .ok()
-                    .map(|a| a.octets())
-                    .filter(|a| a[0] == 0xfd)
-                    .ok_or_else(|| format!("EXIT={value}: not a fips address (fd…)"))?;
+                let (addr, npub) = fips_exit_net::identity::node(value)
+                    .ok_or_else(|| format!("EXIT={value}: neither an npub nor a fips address (fd…)"))?;
                 config.exit = Some(addr);
+                config.exit_npub = npub;
+            }
+            "CHECK_TO" if !value.is_empty() => {
+                config.check_to = value
+                    .parse::<IpAddr>()
+                    .ok()
+                    .filter(|addr| public(*addr))
+                    .ok_or_else(|| format!("CHECK_TO={value}: not a public address"))?;
             }
             "MODE" if !value.is_empty() => match value {
                 "apps" => {}
@@ -129,11 +158,7 @@ pub fn parse(text: &str) -> Result<Config, String> {
                         value.parse::<IpAddr>().map_err(|_| format!("DNS={value}: neither exit nor an address"))?;
                     // The exit refuses to send to these, so a resolver there
                     // would answer nothing.
-                    let refused = match addr {
-                        IpAddr::V4(a) => fips_exit_net::blocked_v4(a.octets()),
-                        IpAddr::V6(a) => fips_exit_net::blocked_v6(&a.octets()),
-                    };
-                    if refused {
+                    if !public(addr) {
                         return Err(format!(
                             "DNS={value}: the exit does not send to that address (private or reserved); \
                              name a public resolver, or leave DNS=exit"
@@ -173,7 +198,7 @@ mod tests {
     use super::*;
 
     fn a6(s: &str) -> [u8; 16] {
-        s.parse::<Ipv6Addr>().unwrap().octets()
+        s.parse::<std::net::Ipv6Addr>().unwrap().octets()
     }
 
     #[test]
@@ -186,8 +211,16 @@ mod tests {
         assert_eq!((c.mesh_if.as_str(), c.tun.as_str(), c.netns.as_str()), ("fips0", "fipsexitc0", "fips-exit"));
         assert_eq!(c.dns, Dns::Exit);
         assert!(parse("MESH_IF=fips0\n").unwrap().exit().unwrap_err().contains("no EXIT"));
-        assert!(parse("EXIT=2001:db8::1\n").unwrap_err().contains("not a fips address"));
-        assert!(parse("EXIT=npub1xyz\n").unwrap_err().contains("not a fips address"));
+        assert!(parse("EXIT=2001:db8::1\n").unwrap_err().contains("neither an npub nor a fips address"));
+        assert!(parse("EXIT=npub1xyz\n").unwrap_err().contains("neither an npub nor a fips address"));
+        assert_eq!(c.exit_npub, None);
+        assert_eq!(c.exit_shown(), "fd99:8877:6655:4433::2");
+        // By its npub: the address follows from it.
+        let npub = "npub19gvc005p4zwlf6qldnd8yvpumyqcn4xkhedjwrfqs43udk27gkmqu9p3yl";
+        let c = parse(&format!("EXIT={npub}\n")).unwrap();
+        assert_eq!(c.exit, Some(a6("fd14:af5b:b52d:a042:618:847d:f4e1:32dc")));
+        assert_eq!(c.exit_npub.as_deref(), Some(npub));
+        assert_eq!(c.exit_shown(), format!("{npub} (fd14:af5b:b52d:a042:618:847d:f4e1:32dc)"));
         assert!(parse("EXIT=fd00::1\nFIPS_PORTS=0\n").unwrap_err().contains("not a port"));
         assert_eq!(parse("EXIT=fd00::1\nFIPS_PORTS=\n").unwrap().fips_ports, vec![2121]);
         assert!(parse("EXIT=fd00::1\nFIPS_PORTS=,\n").unwrap_err().contains("no port"));
@@ -217,5 +250,9 @@ mod tests {
         assert!(parse("DNS=192.168.1.1\n").unwrap_err().contains("does not send to that address"));
         assert!(parse("DNS=fd00::53\n").unwrap_err().contains("does not send to that address"));
         assert!(parse("DNS=example\n").unwrap_err().contains("neither exit nor an address"));
+        assert_eq!(parse("").unwrap().check_to, "1.1.1.1".parse::<IpAddr>().unwrap());
+        assert_eq!(parse("CHECK_TO=9.9.9.9\n").unwrap().check_to, "9.9.9.9".parse::<IpAddr>().unwrap());
+        assert!(parse("CHECK_TO=10.0.0.1\n").unwrap_err().contains("not a public address"));
+        assert!(parse("CHECK_TO=one\n").unwrap_err().contains("not a public address"));
     }
 }

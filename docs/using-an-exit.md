@@ -8,9 +8,17 @@ other systems fips runs on come later ([the client's design](client.md)).
 
 ## Set up
 
-1. **An exit that carries this node.** Its operator adds this node's npub
-   (`sudo fips-exit add npub1…` there), or this node buys a package at a
-   paid exit ([Buying from a Linux node](buying-from-linux.md)).
+1. **An exit that carries this node.** Exits that say so on Nostr are
+   listed by
+
+   ```sh
+   fips-exit-pay find                  # --country IE, --free or --paid to narrow it
+   ```
+
+   with each one's npub. At an open exit nothing more is needed; at one
+   with an allow-list its operator adds this node's npub (`sudo fips-exit
+   add npub1…` there); at a paid one this node buys a package ([Buying from
+   a Linux node](buying-from-linux.md)).
 2. **Install**, from a release or a checkout, on a node that runs fips:
 
    ```sh
@@ -20,22 +28,25 @@ other systems fips runs on come later ([the client's design](client.md)).
    It installs `fips-exit-client` (and `fips-exit-pay`) in `/usr/local/bin`,
    the service `fips-exit-client`, and `/etc/fips-exit/client.conf` if
    there is none.
-3. **Name the exit** in `/etc/fips-exit/client.conf`, by its fips address:
+3. **Choose the exit**, by its npub:
 
    ```sh
-   fipsctl address npub1…        # the exit's npub: prints its fips address
+   sudo fips-exit-client use npub1…
    ```
 
-   ```sh
-   EXIT=fd…
-   ```
-
-4. **Start it:**
+   It writes `EXIT=npub1…` into `/etc/fips-exit/client.conf` (which can be
+   edited by hand as well), and later, with the service running, tells the
+   daemon too.
+4. **Start it, and see that it works:**
 
    ```sh
    sudo systemctl enable --now fips-exit-client
-   fips-exit-client status
+   sudo fips-exit-client check
    ```
+
+   `check` pings the exit over the mesh, pings a public address through the
+   exit (a small packet and a large one), asks for a name, and says what
+   does not work and why ([In detail](#in-detail)).
 
 5. **Run a program through the exit**, as yourself:
 
@@ -102,8 +113,11 @@ at all until it is back: nothing leaves around the exit. The service starts
 it again, `up` puts the new TUN into the same namespace, and the programs
 there are carried again; their connections may not survive the gap.
 
-**Another exit:** change `EXIT`, then `sudo systemctl reload
-fips-exit-client`. The daemon takes it without taking the TUN down.
+**Another exit:** `sudo fips-exit-client use <its npub>`. The daemon takes
+it without taking the TUN down. (By hand: change `EXIT`, then `sudo
+systemctl reload fips-exit-client`.) The exit is never taken from what
+`fips-exit-pay` keeps for a user: the exit sees what it carries, so it is
+root who chooses it, for every user of the machine.
 
 **Taking it away:**
 
@@ -118,10 +132,26 @@ the namespace keeps running, with no way out at all.
 
 **Status.** `fips-exit-client status` says which exit, how much went each
 way, when the exit last sent anything, how many names it asked, and what was
-dropped and why. The daemon writes its counts to
+dropped and why; when the exit has sent nothing since the programs last sent
+to it, it says to run `check`. The daemon writes its counts to
 `/run/fips-exit-client/status` every few seconds. At a paid exit, its bytes
 can be held against what the exit says the package used (`fips-exit-pay
-package <the exit's npub>`).
+package`: with no npub named, `fips-exit-pay` asks the exit the client goes
+through).
+
+**`check`** asks, as root: does the exit answer a ping over the mesh, and
+one of 1280 bytes; through the exit, from inside the namespace, does
+`CHECK_TO` answer a ping, and one of 1278 bytes (two fragments on the
+mesh); and is a name answered. Its last line says what that means:
+
+| What it finds | What it says |
+|---|---|
+| everything answers | all of it works |
+| nothing, not even the exit over the mesh | the exit is not reached: is it up, and does fips have a way to it? |
+| the exit answers over the mesh, nothing goes through it | it carries nothing for this node: not added, or no package (`fips-exit-pay terms`) |
+| the small ping to the exit only | large packets are lost on the way to the exit: names resolve, pages do not load |
+| the small ping through it only | fragments are lost, between here and the exit or beyond |
+| pings, and no name | the resolver does not answer: `DNS=` names another |
 
 ## Settings
 
@@ -130,7 +160,7 @@ anything but `EXIT`.
 
 | Setting | Default | |
 |---|---|---|
-| `EXIT` | — | The exit's fips address (`fipsctl address <its npub>`). |
+| `EXIT` | — | The exit's npub (`fips-exit-client use` writes it), or its fips address. |
 | `MODE` | `apps` | Programs started with `run`. The others come later. |
 | `DNS` | `exit` | The exit's resolver, or the address of a public resolver reached through the exit. |
 | `FIPS_PORTS` | `2121` | fips's own UDP ports. A packet from one of them is never carried: fips's traffic inside the tunnel it carries would take the tunnel down. |
@@ -140,9 +170,14 @@ anything but `EXIT`.
 | `FIPS_FIREWALL` | `/etc/fips/fips.nft` | fips's own firewall; the drop-in goes into `fips.d/` beside it. Empty for none. |
 | `NETNS_ETC` | `/etc/netns` | Where the namespace's `resolv.conf` and `nsswitch.conf` are kept. |
 | `STATUS` | `/run/fips-exit-client/status` | Where the daemon writes its counts. |
+| `CHECK_TO` | `1.1.1.1` | What `check` pings through the exit: a public address. |
 
 ## What to know
 
+- **An exit is found only where it published.** `fips-exit-pay find` asks
+  three public relays, or those named with `--relays`; an exit that
+  published elsewhere, or a relay this network does not reach, is not
+  listed. Its npub, from its operator or another device, does as well.
 - **The exit sees your traffic**, as any VPN server does: what is not
   encrypted end to end can be read and changed there, and so can the names
   you look up, unless `DNS` names another resolver.

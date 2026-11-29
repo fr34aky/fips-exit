@@ -6,14 +6,18 @@ Linux fips node.
 ## Set up
 
 ```sh
-./install.sh client                              # fips-exit-pay alone
+./install.sh client                              # fips-exit-pay, and the client
+fips-exit-pay find --paid                        # paid exits that advertise on Nostr, with their npubs
 fips-exit-pay terms npub1…                       # what the exit costs
 fips-exit-pay buy npub1… 1gb --invoice           # a Lightning invoice, with a QR code
+sudo fips-exit-client use npub1…                 # go through it
 ```
 
 The tunnel itself is `fips-exit-client`, which `./install.sh client`
 installs too: programs started through it go out at the exit
-([Using an exit from Linux](using-an-exit.md)).
+([Using an exit from Linux](using-an-exit.md)). Once it goes through an
+exit, the npub can be left out: `fips-exit-pay terms`, `package` or `buy
+5gb --invoice` ask the exit the client goes through.
 
 ## In detail
 
@@ -42,6 +46,13 @@ fips-exit-pay remove npub1… npub1other…          # take a member out
 fips-exit-pay leave npub1…                       # take this node out of the package it is in
 ```
 
+- **Left out, the exit is the client's**: the one `EXIT` names in
+  `/etc/fips-exit/client.conf`, by its npub (`remove` always names it,
+  since its members are npubs too). The config is root's and only read
+  here; the client does not, the other way round, take its exit from what
+  this command keeps, which is the user's. After a purchase or a `join`,
+  it says `sudo fips-exit-client use <npub>` where the client goes
+  elsewhere.
 - **The exit is named by its npub**, which is its name on the mesh
   (`<npub>.fips`) and the way to it. The command resolves that name as
   anything on the node does, through fips, and asks only if it comes out as
@@ -90,8 +101,16 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   end is not known), 2 when it was asked wrongly.
 - Whatever an exit says is shown as plain words on one line: an exit's
   name cannot move the cursor or hide what is next to it.
-- Not in it: finding exits (their adverts are on Nostr; the phone reads
-  them), and the tunnel itself, which is the kernel's.
+- **Finding exits:** `fips-exit-pay find [--country CC] [--free | --paid]
+  [--relays "<url> ..."]` lists the exits that advertise on Nostr, asked of
+  `relay.damus.io`, `nos.lol` and `offchain.pub` or of the relays named
+  (`wss://`, or `ws://<npub>.fips` on the mesh), only when it is run. An
+  advert counts only if its author signed it, and its author is the exit;
+  everything else in it is the operator's word, and a paid exit is asked
+  for its own terms before anything is paid. It is the one command that
+  goes beyond the mesh and uses TLS; a build without it
+  (`--no-default-features`) names exits by their npubs alone.
+- Not in it: the tunnel itself, which is `fips-exit-client`'s.
 
 ### Paying by channel
 

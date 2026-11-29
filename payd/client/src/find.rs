@@ -1,0 +1,776 @@
+//! `fips-exit-pay find`: the exits that say on Nostr that they are there.
+//!
+//! An exit advertises itself with one event, signed with its own fips key
+//! (`fips-exit-proto` has its tags). Its author IS the exit, and that is all
+//! an advert proves: what it says is its operator's word, and a paid exit
+//! is asked for its own terms before anything is paid (`terms`).
+//!
+//! The relays are asked once, when this is run, and never otherwise: a relay
+//! that is asked learns that this address looked for an exit. What a relay
+//! answers is not trusted: an event counts only if its id is the hash of
+//! what it says and its signature is its author's (NIP-01, BIP-340), only
+//! the newest of each author counts, and that one only as `Advert::read`
+//! reads it, which passes over anything odd or out of date.
+//!
+//! A relay is `wss://` anywhere, or `ws://<npub>.fips` on the mesh, where
+//! fips has encrypted and authenticated the connection already (the same
+//! rule as the exit's own publisher, `fips-exit advert`).
+
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use fips_exit_proto::{Access, Advert, D_TAG, KIND, bytes_shown, is_country};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tungstenite::Message;
+
+use crate::show::{ascii, plain};
+use crate::{Around, Asked, DONE, Stop, identity, now};
+
+/// Asked where `--relays` names none: the relays exits are told to publish
+/// to (`docs/being-found.md`), and fips2go asks.
+pub const RELAYS: &str = "wss://relay.damus.io wss://nos.lol wss://offchain.pub";
+const MAX_RELAYS: usize = 8;
+/// A relay is waited for this long to connect, and this long in all.
+const CONNECT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(10);
+/// Events asked of a relay, and the largest message read from one.
+const MAX_EVENTS: usize = 500;
+const MAX_MESSAGE: usize = 128 * 1024;
+/// Exits listed at most: anyone can publish an advert.
+const MAX_LISTED: usize = 100;
+/// The subscription's name, as relays are asked.
+const SUBSCRIPTION: &str = "fips-exit-find";
+
+/// A relay, as it may be named.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Relay {
+    pub url: String,
+    pub tls: bool,
+    pub host: String,
+    pub port: u16,
+}
+
+/// `url` as a relay: `wss://host[:port][/path]`, or `ws://<npub>.fips…`.
+pub fn relay(url: &str) -> Result<Relay, String> {
+    let not = |why: &str| Err(format!("{}: {why}", plain(url, 80)));
+    let (tls, rest) = match (url.strip_prefix("wss://"), url.strip_prefix("ws://")) {
+        (Some(rest), _) => (true, rest),
+        (_, Some(rest)) => (false, rest),
+        _ => return not("not a relay (wss://, or ws://<npub>.fips on the mesh)"),
+    };
+    if url.len() > 256 || url.bytes().any(|b| !b.is_ascii_graphic()) {
+        return not("not a relay's address");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(bracketed) => match bracketed.split_once(']') {
+            Some((host, port)) if host.parse::<std::net::Ipv6Addr>().is_ok() => (host, port.strip_prefix(':')),
+            _ => return not("not a relay's address"),
+        },
+        None => match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        },
+    };
+    let name_ok = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    if !name_ok && host.parse::<std::net::Ipv6Addr>().is_err() {
+        return not("not a relay's address");
+    }
+    let port = match port {
+        None => {
+            if tls {
+                443
+            } else {
+                80
+            }
+        }
+        Some(port) => match port.parse::<u16>() {
+            Ok(port) if port != 0 => port,
+            _ => return not("not a port"),
+        },
+    };
+    let host = host.to_ascii_lowercase();
+    let on_the_mesh = host.strip_suffix(".fips").is_some_and(|npub| identity::npub_key(npub).is_some());
+    match (tls, on_the_mesh) {
+        (false, false) => not("a relay on the mesh is ws://<npub>.fips; any other is wss://"),
+        (true, true) => not("a relay on the mesh is ws://, not wss://: fips encrypts already"),
+        _ => Ok(Relay { url: url.to_string(), tls, host, port }),
+    }
+}
+
+/// An event whose id and signature hold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    pub id: [u8; 32],
+    pub pubkey: [u8; 32],
+    pub created_at: u64,
+    pub kind: u64,
+    pub tags: Vec<Vec<String>>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `N` bytes written as `2N` digits of lower-case hex, and nothing else.
+fn unhex<const N: usize>(value: &Value) -> Option<[u8; N]> {
+    let text = value.as_str()?;
+    if text.len() != 2 * N || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The event in `value`, if its id is the hash of what it says (NIP-01's
+/// serialization) and its signature is its author's. `None` for anything
+/// else.
+pub fn verified(secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>, value: &Value) -> Option<Event> {
+    let id = unhex::<32>(&value["id"])?;
+    let pubkey = unhex::<32>(&value["pubkey"])?;
+    let sig = unhex::<64>(&value["sig"])?;
+    let created_at = value["created_at"].as_u64()?;
+    let kind = value["kind"].as_u64()?;
+    let content = value["content"].as_str()?;
+    let tags: Vec<Vec<String>> = value["tags"]
+        .as_array()?
+        .iter()
+        .map(|tag| tag.as_array()?.iter().map(|word| word.as_str().map(str::to_string)).collect())
+        .collect::<Option<_>>()?;
+    let said = serde_json::to_string(&json!([0, hex(&pubkey), created_at, kind, tags, content])).ok()?;
+    if <[u8; 32]>::from(Sha256::digest(said.as_bytes())) != id {
+        return None;
+    }
+    let key = secp256k1::XOnlyPublicKey::from_slice(&pubkey).ok()?;
+    let signature = secp256k1::schnorr::Signature::from_slice(&sig).ok()?;
+    secp.verify_schnorr(&signature, &secp256k1::Message::from_digest(id), &key).ok()?;
+    Some(Event { id, pubkey, created_at, kind, tags })
+}
+
+/// The npub of a key (bech32, NIP-19).
+pub fn npub_of(key: &[u8; 32]) -> String {
+    const BECH32: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    fn polymod(values: &[u8]) -> u32 {
+        const GENERATOR: [u32; 5] = [0x3b6a_57b2, 0x2650_8e6d, 0x1ea1_19fa, 0x3d42_33dd, 0x2a14_62b3];
+        let mut check = 1u32;
+        for value in values {
+            let top = check >> 25;
+            check = (check & 0x1ff_ffff) << 5 ^ u32::from(*value);
+            for (i, generator) in GENERATOR.iter().enumerate() {
+                if (top >> i) & 1 == 1 {
+                    check ^= generator;
+                }
+            }
+        }
+        check
+    }
+    let (mut values, mut acc, mut bits) = (Vec::with_capacity(58), 0u32, 0u32);
+    for byte in key {
+        acc = (acc << 8 | u32::from(*byte)) & 0x1fff;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            values.push(((acc >> bits) & 31) as u8);
+        }
+    }
+    if bits > 0 {
+        values.push(((acc << (5 - bits)) & 31) as u8);
+    }
+    let mut expanded: Vec<u8> = b"npub".iter().map(|c| c >> 5).collect();
+    expanded.push(0);
+    expanded.extend(b"npub".iter().map(|c| c & 31));
+    expanded.extend(&values);
+    expanded.extend([0; 6]);
+    let check = polymod(&expanded) ^ 1;
+    values.extend((0..6).map(|i| ((check >> (5 * (5 - i))) & 31) as u8));
+    let mut npub = String::from("npub1");
+    npub.extend(values.iter().map(|v| BECH32[usize::from(*v)] as char));
+    npub
+}
+
+/// An exit that was found: its npub, its advert, and when it said so.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub npub: String,
+    pub advert: Advert,
+    pub created_at: u64,
+}
+
+/// The newest advert of each exit, as it reads at `now`, of those that say
+/// they are in `country` and serve as `access` says, where asked: by name,
+/// [`MAX_LISTED`] at most, and how many there were.
+pub fn select(events: &[Event], now: u64, country: Option<&str>, access: Option<Access>) -> (Vec<Found>, usize) {
+    let mut newest: std::collections::HashMap<[u8; 32], &Event> = std::collections::HashMap::new();
+    let marked = |event: &&Event| {
+        event.kind == u64::from(KIND)
+            && event.tags.iter().find(|tag| tag.first().is_some_and(|name| name == "d")).and_then(|tag| tag.get(1))
+                == Some(&D_TAG.to_string())
+    };
+    for event in events.iter().filter(marked) {
+        // The newer one replaces; of two of the same moment, the lower id
+        // (NIP-01).
+        let keep =
+            newest.get(&event.pubkey).is_none_or(|kept| (event.created_at, kept.id) > (kept.created_at, event.id));
+        if keep {
+            newest.insert(event.pubkey, event);
+        }
+    }
+    let mut found: Vec<Found> = newest
+        .values()
+        .filter_map(|event| {
+            let advert = Advert::read(&event.tags, event.created_at, now)?;
+            Some(Found { npub: npub_of(&event.pubkey), advert, created_at: event.created_at })
+        })
+        .filter(|found| country.is_none_or(|country| found.advert.country.as_deref() == Some(country)))
+        .filter(|found| access.is_none_or(|access| found.advert.access == access))
+        .collect();
+    found.sort_by(|a, b| (a.advert.name.to_lowercase(), &a.npub).cmp(&(b.advert.name.to_lowercase(), &b.npub)));
+    let all = found.len();
+    found.truncate(MAX_LISTED);
+    (found, all)
+}
+
+/// The connection to a relay: plain on the mesh, TLS anywhere else.
+enum Stream {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl Stream {
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Stream::Plain(tcp) => tcp,
+            Stream::Tls(tls) => &tls.sock,
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Plain(tcp) => tcp.read(buf),
+            Stream::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Stream::Plain(tcp) => tcp.write(buf),
+            Stream::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Stream::Plain(tcp) => tcp.flush(),
+            Stream::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// Ask `relay`, at one of `at`, for adverts: the events it gave, as given.
+/// What came before a relay stopped short counts.
+fn ask(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::ClientConfig>) -> Result<Vec<Value>, String> {
+    let deadline = Instant::now() + WAIT;
+    let mut last = String::from("no address");
+    let tcp = at
+        .iter()
+        .find_map(|at| TcpStream::connect_timeout(at, CONNECT).map_err(|e| last = e.to_string()).ok())
+        .ok_or(last)?;
+    tcp.set_read_timeout(Some(WAIT)).and_then(|()| tcp.set_write_timeout(Some(WAIT))).map_err(|e| e.to_string())?;
+    let stream = if relay.tls {
+        let name = rustls::pki_types::ServerName::try_from(relay.host.clone()).map_err(|e| e.to_string())?;
+        let connection = rustls::ClientConnection::new(tls.clone(), name).map_err(|e| e.to_string())?;
+        Stream::Tls(Box::new(rustls::StreamOwned::new(connection, tcp)))
+    } else {
+        Stream::Plain(tcp)
+    };
+    let config = tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE));
+    let (mut socket, _) =
+        tungstenite::client::client_with_config(relay.url.as_str(), stream, Some(config)).map_err(|e| match e {
+            tungstenite::HandshakeError::Failure(e) => e.to_string(),
+            tungstenite::HandshakeError::Interrupted(_) => "interrupted".to_string(),
+        })?;
+    let question = json!(["REQ", SUBSCRIPTION, { "kinds": [KIND], "#d": [D_TAG], "limit": MAX_EVENTS }]);
+    socket.send(Message::text(question.to_string())).map_err(|e| e.to_string())?;
+    let mut events = Vec::new();
+    let stopped = loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) else {
+            break Some("no end of its answer in time".to_string());
+        };
+        let _ = socket.get_ref().tcp().set_read_timeout(Some(left));
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                let Ok(Value::Array(message)) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                let ours = message.get(1).and_then(Value::as_str) == Some(SUBSCRIPTION);
+                match message.first().and_then(Value::as_str) {
+                    Some("EVENT") if ours => {
+                        events.extend(message.get(2).cloned());
+                        if events.len() >= MAX_EVENTS {
+                            break None;
+                        }
+                    }
+                    Some("EOSE") if ours => break None,
+                    Some("CLOSED") if ours => {
+                        let why = message.get(2).and_then(Value::as_str).unwrap_or("");
+                        break Some(format!("it refused: {}", plain(why, 120)));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Message::Close(_)) => break Some("it closed the connection".to_string()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+            {
+                break Some("no end of its answer in time".to_string());
+            }
+            Err(e) => break Some(e.to_string()),
+        }
+    };
+    let _ = socket.send(Message::text(json!(["CLOSE", SUBSCRIPTION]).to_string()));
+    let _ = socket.close(None);
+    let _ = socket.flush();
+    match stopped {
+        Some(why) if events.is_empty() => Err(why),
+        _ => Ok(events),
+    }
+}
+
+/// A price for a person: millisatoshi as satoshi, with what is below one.
+fn sat_shown(msat: u64) -> String {
+    match msat % 1000 {
+        0 => format!("{} sat", msat / 1000),
+        rest => format!("{}.{} sat", msat / 1000, format!("{rest:03}").trim_end_matches('0')),
+    }
+}
+
+/// What a found exit is, on one line after its name.
+fn described(advert: &Advert) -> String {
+    match (&advert.terms, advert.access) {
+        (Some(terms), _) => {
+            let packages: Vec<String> = terms
+                .packages
+                .iter()
+                .map(|p| format!("{} for {} day(s) {} sat", bytes_shown(p.bytes), p.days, p.sat))
+                .collect();
+            let packages =
+                if packages.is_empty() { String::new() } else { format!("; packages: {}", packages.join(", ")) };
+            format!("paid, {} a GB{packages}", sat_shown(terms.price_msat_per_gb))
+        }
+        (None, Access::Open) => "open to every fips node".into(),
+        (None, Access::AllowList) => "for the nodes its operator adds".into(),
+        (None, Access::Paid) => "paid".into(),
+    }
+}
+
+/// `find [--country CC] [--free | --paid] [--relays "<url> ..."] [--json]`.
+pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
+    let named = asked.value("--relays").unwrap_or(RELAYS);
+    let relays: Vec<Relay> = named
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|url| !url.is_empty())
+        .map(relay)
+        .collect::<Result<_, _>>()
+        .map_err(Stop::Usage)?;
+    if relays.is_empty() || relays.len() > MAX_RELAYS {
+        return Err(Stop::Usage(format!("--relays: one to {MAX_RELAYS} relays")));
+    }
+    let country = asked.value("--country").map(str::to_ascii_uppercase);
+    let access = match (asked.has("--free"), asked.has("--paid")) {
+        (true, _) => Some(Access::Open),
+        (_, true) => Some(Access::Paid),
+        _ => None,
+    };
+    // Where each is, looked up here and one after the other; then all of
+    // them asked at once.
+    let mut failed: Vec<(String, String)> = Vec::new();
+    let mut asking = Vec::new();
+    for relay in relays.iter() {
+        match (around.resolve)(&relay.host, relay.port) {
+            Ok(at) if !at.is_empty() && relay.tls => asking.push((relay, at)),
+            Ok(at) if !at.is_empty() => {
+                // On the mesh, and so without TLS: only at the address that
+                // follows from the npub, which fips carries to its holder
+                // and to nobody else. Said to be elsewhere, it is not asked.
+                let npub = relay.host.trim_end_matches(".fips");
+                let its = identity::npub_key(npub).map(|key| IpAddr::V6(identity::key_address(&key)));
+                let mesh: Vec<SocketAddr> = at.iter().copied().filter(|at| Some(at.ip()) == its).collect();
+                if mesh.is_empty() {
+                    let said = at.first().map_or(String::new(), |at| at.ip().to_string());
+                    failed
+                        .push((relay.url.clone(), format!("said to be at {said}, not the npub's address: not asked")));
+                } else {
+                    asking.push((relay, mesh));
+                }
+            }
+            Ok(_) => failed.push((relay.url.clone(), "no address".into())),
+            Err(e) => failed.push((relay.url.clone(), e.to_string())),
+        }
+    }
+    let tls = tls_config().map_err(Stop::Failed)?;
+    let answers: Vec<(&Relay, Result<Vec<Value>, String>)> = std::thread::scope(|scope| {
+        let asked: Vec<_> = asking.iter().map(|(relay, at)| (*relay, scope.spawn(|| ask(relay, at, &tls)))).collect();
+        asked
+            .into_iter()
+            .map(|(relay, thread)| (relay, thread.join().unwrap_or_else(|_| Err("failed".into()))))
+            .collect()
+    });
+    let secp = secp256k1::Secp256k1::verification_only();
+    let (mut events, mut answered) = (Vec::new(), 0);
+    for (relay, answer) in answers {
+        match answer {
+            Ok(given) => {
+                answered += 1;
+                if given.len() >= MAX_EVENTS {
+                    let why = format!("it gave as many adverts as were asked for ({MAX_EVENTS}), and may have more");
+                    failed.push((relay.url.clone(), why));
+                }
+                events.extend(given.iter().filter_map(|event| verified(&secp, event)));
+            }
+            Err(why) => failed.push((relay.url.clone(), why)),
+        }
+    }
+    for (url, why) in &failed {
+        note!(around, "fips-exit-pay: {}: {}", plain(url, 80), plain(why, 160));
+    }
+    if answered == 0 {
+        return Err(Stop::Failed("no relay answered".into()));
+    }
+    let (found, all) = select(&events, now(), country.as_deref(), access);
+    if all > found.len() {
+        note!(
+            around,
+            "fips-exit-pay: {} more exits are not shown (anyone can publish an advert): --country, --free or --paid \
+             narrow it",
+            all - found.len()
+        );
+    }
+    if asked.has("--json") {
+        for exit in &found {
+            let advert = &exit.advert;
+            let terms = advert.terms.as_ref().map(|terms| {
+                json!({
+                    "price_msat_per_gb": terms.price_msat_per_gb,
+                    "methods": terms.methods.iter().map(|method| method.word()).collect::<Vec<_>>(),
+                    "port": terms.port,
+                    "mints": terms.mints,
+                    "packages": terms.packages.iter().map(|p| json!({
+                        "id": p.id, "bytes": p.bytes, "sat": p.sat, "days": p.days,
+                    })).collect::<Vec<_>>(),
+                })
+            });
+            let line = json!({
+                "npub": exit.npub, "name": advert.name, "about": advert.about, "access": advert.access.word(),
+                "country": advert.country, "created_at": exit.created_at, "expires": advert.expires, "terms": terms,
+            });
+            say!(around, "{}", ascii(&line));
+        }
+        return Ok(DONE);
+    }
+    let of = match (&country, access) {
+        (Some(country), Some(access)) => format!(" ({}, in {country})", access.word()),
+        (Some(country), None) => format!(" (in {country})"),
+        (None, Some(access)) => format!(" ({})", access.word()),
+        (None, None) => String::new(),
+    };
+    say!(around, "{all} exit(s){of}, from {answered} of {} relay(s)", relays.len());
+    for exit in &found {
+        let advert = &exit.advert;
+        let name = if advert.name.is_empty() { "(no name)".to_string() } else { plain(&advert.name, 40) };
+        let place = advert.country.as_deref().map(|c| format!(", said to be in {c}")).unwrap_or_default();
+        say!(around, "\n{name}{place}: {}", described(advert));
+        if !advert.about.is_empty() {
+            say!(around, "  {}", plain(&advert.about, 200));
+        }
+        say!(around, "  {}", exit.npub);
+    }
+    if !found.is_empty() {
+        say!(
+            around,
+            "\nWhat each says is its operator's word. To go through one: sudo fips-exit-client use <npub>.\n\
+             At a paid one, first: fips-exit-pay terms <npub>, and buy."
+        );
+    }
+    Ok(DONE)
+}
+
+/// Is `code` a country `--country` may name, in either case?
+pub fn country_ok(code: &str) -> bool {
+    is_country(&code.to_ascii_uppercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An advert as the exit's own publisher signs one (`build_event` in
+    /// the `fips-exit` script, with the key 07…07 and no auxiliary
+    /// randomness): a name with quotes, a backslash and letters beyond
+    /// ASCII, and a note with a tab, for NIP-01's serialization.
+    const PUBLISHED: &str = r#"{"id": "2111c36cf93d927f20e11fff644a2375ad14bd02e57e9e7a0268b5bc10426406", "pubkey": "989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f", "created_at": 1764000000, "kind": 30078, "tags": [["d", "fips-exit"], ["v", "1"], ["access", "paid"], ["name", "Café \"Ünï\" \\ exit"], ["about", "tab\there, and a line"], ["country", "IE"], ["price", "50000"], ["pay", "bolt11", "cashu"], ["port", "5170"], ["package", "1gb", "1000000000", "50", "1"], ["expiration", "1764086400"]], "content": "", "sig": "36e0a57fc0717cb9f9c3bb99227d6db5edb7ede4374c36a166fed076a586507d8362456309426f9373124eafc9f5c6f61de9ddbd54095207404f92aaf33b42d7"}"#;
+    const NOW: u64 = 1_764_000_100;
+
+    fn published() -> Value {
+        serde_json::from_str(PUBLISHED).unwrap()
+    }
+
+    /// An event signed here, with secret key `secret` repeated.
+    pub fn signed(secret: u8, created_at: u64, tags: &Value) -> Value {
+        let secp = secp256k1::Secp256k1::new();
+        let keypair = secp256k1::Keypair::from_seckey_slice(&secp, &[secret; 32]).unwrap();
+        let pubkey = hex(&keypair.x_only_public_key().0.serialize());
+        let said = serde_json::to_string(&json!([0, pubkey, created_at, KIND, tags, ""])).unwrap();
+        let id: [u8; 32] = Sha256::digest(said.as_bytes()).into();
+        let sig = secp.sign_schnorr_no_aux_rand(&secp256k1::Message::from_digest(id), &keypair);
+        json!({ "id": hex(&id), "pubkey": pubkey, "created_at": created_at, "kind": KIND, "tags": tags,
+                "content": "", "sig": hex(&sig.serialize()) })
+    }
+
+    pub fn advert_tags(name: &str, access: &str, country: &str, expires: u64) -> Value {
+        json!([
+            ["d", "fips-exit"],
+            ["v", "1"],
+            ["access", access],
+            ["name", name],
+            ["country", country],
+            ["expiration", expires.to_string()]
+        ])
+    }
+
+    #[test]
+    fn an_event_counts_only_as_its_author_signed_it() {
+        let secp = secp256k1::Secp256k1::verification_only();
+        let event = verified(&secp, &published()).expect("the publisher's own event");
+        assert_eq!(event.created_at, 1_764_000_000);
+        assert_eq!(event.tags[3], vec!["name".to_string(), "Café \"Ünï\" \\ exit".to_string()]);
+        // Anything changed, and it is not the author's any more.
+        let changes: [(&str, Value); 7] = [
+            ("created_at", json!(1_764_000_001u64)),
+            ("kind", json!(1)),
+            ("content", json!("x")),
+            ("tags", json!([["d", "fips-exit"]])),
+            ("pubkey", json!("89c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f9")),
+            ("id", json!("3111c36cf93d927f20e11fff644a2375ad14bd02e57e9e7a0268b5bc10426406")),
+            (
+                "sig",
+                json!(
+                    "46e0a57fc0717cb9f9c3bb99227d6db5edb7ede4374c36a166fed076a586507d8362456309426f9373124eafc9f5c6f61de9ddbd54095207404f92aaf33b42d7"
+                ),
+            ),
+        ];
+        for (field, value) in changes {
+            let mut changed = published();
+            changed[field] = value;
+            assert_eq!(verified(&secp, &changed), None, "{field}");
+        }
+        // Hex in capitals, a number as text, a tag that is not strings.
+        let mut odd = published();
+        odd["id"] = json!(odd["id"].as_str().unwrap().to_uppercase());
+        assert_eq!(verified(&secp, &odd), None);
+        let mut odd = published();
+        odd["created_at"] = json!("1764000000");
+        assert_eq!(verified(&secp, &odd), None);
+        let mut odd = published();
+        odd["tags"][0][1] = json!(5);
+        assert_eq!(verified(&secp, &odd), None);
+        // One signed here is read the same way.
+        let mine = signed(9, NOW, &advert_tags("mine", "open", "DE", NOW + 3600));
+        assert!(verified(&secp, &mine).is_some());
+    }
+
+    #[test]
+    fn an_npub_is_its_key() {
+        let key = [7u8; 32];
+        assert_eq!(identity::npub_key(&npub_of(&key)), Some(key));
+        let event = verified(&secp256k1::Secp256k1::verification_only(), &published()).unwrap();
+        assert_eq!(identity::npub_key(&npub_of(&event.pubkey)), Some(event.pubkey));
+        assert_eq!(
+            npub_of(&identity::npub_key("npub19gvc005p4zwlf6qldnd8yvpumyqcn4xkhedjwrfqs43udk27gkmqu9p3yl").unwrap()),
+            "npub19gvc005p4zwlf6qldnd8yvpumyqcn4xkhedjwrfqs43udk27gkmqu9p3yl"
+        );
+    }
+
+    #[test]
+    fn the_newest_of_each_exit_as_asked() {
+        let secp = secp256k1::Secp256k1::verification_only();
+        let events: Vec<Event> = [
+            signed(1, NOW - 50, &advert_tags("old name", "open", "DE", NOW + 3600)),
+            signed(1, NOW - 10, &advert_tags("beta", "open", "DE", NOW + 3600)),
+            signed(2, NOW - 10, &advert_tags("Alpha", "allow-list", "FR", NOW + 3600)),
+            // Over already.
+            signed(3, NOW - 10, &advert_tags("gone", "open", "DE", NOW - 1)),
+            // Newest of its exit and odd: that exit is not listed, though an
+            // older advert of it was in order.
+            signed(4, NOW - 50, &advert_tags("was fine", "open", "DE", NOW + 3600)),
+            signed(4, NOW - 10, &advert_tags("odd", "free-for-all", "DE", NOW + 3600)),
+            // Not an advert at all.
+            signed(5, NOW - 10, &json!([["d", "something-else"], ["v", "1"], ["access", "open"]])),
+            published(),
+        ]
+        .iter()
+        .filter_map(|event| verified(&secp, event))
+        .collect();
+        let names = |(found, all): (Vec<Found>, usize)| {
+            assert_eq!(found.len(), all);
+            found.into_iter().map(|f| f.advert.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(select(&events, NOW, None, None)), ["Alpha", "beta", "Café \"Ünï\" \\ exit"]);
+        assert_eq!(names(select(&events, NOW, Some("DE"), None)), ["beta"]);
+        assert_eq!(names(select(&events, NOW, None, Some(Access::Paid))), ["Café \"Ünï\" \\ exit"]);
+        assert_eq!(names(select(&events, NOW, None, Some(Access::Open))), ["beta"]);
+        let (paid, _) = select(&events, NOW, Some("IE"), None);
+        assert_eq!(paid[0].npub, npub_of(&unhex::<32>(&published()["pubkey"]).unwrap()));
+        assert_eq!(paid[0].advert.terms.as_ref().unwrap().price_msat_per_gb, 50_000);
+        assert_eq!(described(&paid[0].advert), "paid, 50 sat a GB; packages: 1 GB for 1 day(s) 50 sat");
+    }
+
+    const NODE: &str = "npub19gvc005p4zwlf6qldnd8yvpumyqcn4xkhedjwrfqs43udk27gkmqu9p3yl";
+
+    /// A relay that answers one connection as `answer` says, on 127.0.0.1.
+    fn stand_in(
+        answer: impl FnOnce(&mut tungstenite::WebSocket<TcpStream>) + Send + 'static,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let served = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            answer(&mut socket);
+        });
+        (at, served)
+    }
+
+    fn question_of(socket: &mut tungstenite::WebSocket<TcpStream>) -> Value {
+        serde_json::from_str(socket.read().unwrap().into_text().unwrap().as_str()).unwrap()
+    }
+
+    #[test]
+    fn a_relay_is_asked_for_adverts_and_its_answer_read() {
+        let (at, served) = stand_in(|socket| {
+            let question = question_of(socket);
+            assert_eq!(
+                (&question[0], &question[2]["kinds"], &question[2]["#d"]),
+                (&json!("REQ"), &json!([KIND]), &json!([D_TAG]))
+            );
+            let ours = question[1].clone();
+            for message in [
+                json!(["NOTICE", "hello"]),
+                json!(["EVENT", "somebody-else", published()]),
+                json!(["EVENT", ours, published()]),
+                json!("not a message"),
+                json!(["EOSE", ours]),
+            ] {
+                socket.send(Message::text(message.to_string())).unwrap();
+            }
+            // The question is taken back, and the connection closed.
+            assert_eq!(question_of(socket), json!(["CLOSE", ours]));
+        });
+        let relay = relay(&format!("ws://{NODE}.fips")).unwrap();
+        assert_eq!(ask(&relay, &[at], &tls_config().unwrap()), Ok(vec![published()]));
+        served.join().unwrap();
+
+        // A relay that refuses the question says why.
+        let (at, served) = stand_in(|socket| {
+            let ours = question_of(socket)[1].clone();
+            socket
+                .send(Message::text(json!(["CLOSED", ours, "auth-required: \u{1b}[2J who are you"]).to_string()))
+                .unwrap();
+            let _ = socket.read();
+        });
+        let refused = ask(&relay, &[at], &tls_config().unwrap()).unwrap_err();
+        assert!(refused.contains("it refused: auth-required:") && !refused.contains('\u{1b}'), "{refused}");
+        served.join().unwrap();
+    }
+
+    #[test]
+    fn a_relay_on_the_mesh_is_asked_only_at_its_npubs_address() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let asked = std::cell::Cell::new(false);
+        let ended = crate::run(
+            &["find".to_string(), "--relays".to_string(), format!("ws://{NODE}.fips")],
+            &mut Around {
+                out: &mut out,
+                err: &mut err,
+                input: &mut std::io::empty(),
+                env: &|_| None,
+                // Somebody's address on the internet, for the npub's name.
+                resolve: &|_, port| {
+                    asked.set(true);
+                    Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+                },
+                tty: false,
+                pace: None,
+                client_config: "/nonexistent/client.conf",
+            },
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(asked.get(), "the name was looked up");
+        assert_eq!(ended, crate::FAILED, "{err}");
+        assert!(err.contains("said to be at 127.0.0.1, not the npub's address: not asked"), "{err}");
+    }
+
+    #[test]
+    fn a_list_cut_short_says_how_many_there_were() {
+        let secp = secp256k1::Secp256k1::verification_only();
+        let events: Vec<Event> = (1..=(MAX_LISTED as u8 + 5))
+            .map(|secret| {
+                signed(secret, NOW - 10, &advert_tags(&format!("exit {secret:03}"), "open", "DE", NOW + 3600))
+            })
+            .filter_map(|event| verified(&secp, &event))
+            .collect();
+        let (found, all) = select(&events, NOW, None, None);
+        assert_eq!((found.len(), all), (MAX_LISTED, MAX_LISTED + 5));
+    }
+
+    #[test]
+    fn a_relay_is_named_as_the_publisher_names_one() {
+        let npub = "npub19gvc005p4zwlf6qldnd8yvpumyqcn4xkhedjwrfqs43udk27gkmqu9p3yl";
+        let r = relay("wss://relay.damus.io").unwrap();
+        assert_eq!((r.tls, r.host.as_str(), r.port), (true, "relay.damus.io", 443));
+        let r = relay("wss://Relay.Example.org:7443/nostr?x=1").unwrap();
+        assert_eq!((r.host.as_str(), r.port), ("relay.example.org", 7443));
+        let r = relay(&format!("ws://{npub}.fips/")).unwrap();
+        assert_eq!((r.tls, r.port), (false, 80));
+        assert!(relay("wss://[2001:db8::1]:7000").is_ok());
+        for bad in [
+            "ws://relay.damus.io".to_string(),
+            format!("wss://{npub}.fips"),
+            "ws://npub1xyz.fips".to_string(),
+            "https://relay.damus.io".to_string(),
+            "wss://".to_string(),
+            "wss://user@relay.example.org".to_string(),
+            "wss://relay.example.org:0".to_string(),
+            "wss://relay.example.org:99999".to_string(),
+            "wss://relay .example.org".to_string(),
+            "wss://relay.example.org/\x1b[2J".to_string(),
+            "wss://[nonsense]".to_string(),
+        ] {
+            assert!(relay(&bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(sat_shown(50_000), "50 sat");
+        assert_eq!(sat_shown(1_500), "1.5 sat");
+        assert_eq!(sat_shown(1), "0.001 sat");
+        assert!(country_ok("ie") && country_ok("IE") && !country_ok("EU"));
+    }
+}

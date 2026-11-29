@@ -36,11 +36,18 @@ root:
   crates into this one program, a TLS stack among them.
 
 - `fips-exit-pay` (`payd/client`, Rust, blocking, four dependencies and
-  none of the wallet's): not part of an exit. It is a command for a Linux
-  node that buys from somebody else's exit: it asks that exit's payment
-  service over the mesh, as its user, and keeps the orders it made and the
-  key of the package it bought in a file of that user's. It holds no
-  money and runs with no privilege. Its adversary is the exit it talks to.
+  none of the wallet's, and four more for `find`): not part of an exit. It
+  is a command for a Linux node that buys from somebody else's exit: it
+  asks that exit's payment service over the mesh, as its user, and keeps
+  the orders it made and the key of the package it bought in a file of
+  that user's. It holds no money and runs with no privilege. Its adversary
+  is the exit it talks to. `find` (a default feature: `tungstenite`,
+  `rustls` with ring and the Mozilla roots, `secp256k1`) asks public
+  relays for exits' adverts over WebSocket and TLS, or relays on the mesh
+  without TLS, only when it is run: there its adversaries are those relays
+  and whoever publishes an advert (item 22). Where the exit is left out it
+  reads `EXIT` from `/etc/fips-exit/client.conf`, root's, and nothing else
+  of it.
   **Built with `--features channels`** (`./install.sh client channels`),
   which no install does unless it is asked to, it is another program in
   two ways: it holds money (the key of a payment channel, the proofs of
@@ -67,15 +74,17 @@ root:
 
 - `fips-exit-client` (`client/`, Rust, libc only): not part of an exit
   either. It is the other end of the tunnel, for a node that sends its
-  programs' traffic through somebody's exit (`docs/client.md`, phases 1 and
-  2; `docs/using-an-exit.md`). Its daemon runs as root, with two raw sockets
+  programs' traffic through somebody's exit (`docs/client.md`, phases 1 to
+  3; `docs/using-an-exit.md`). Its daemon runs as root, with two raw sockets
   for protocols 4 and 41 bound to the node's fips address and a TUN, decides
   what passes between them, and relays DNS from the carried programs to the
   exit's resolver. `up` and `down` (root, run by the service) make the
   network namespace those programs run in, with `ip` and `nft`. `run` starts
   a program there: as the user, and through sudo for its privileged half,
   which enters the namespace, mounts two files over `/etc` in a mount
-  namespace of its own, and becomes that user again. Its adversaries are the
+  namespace of its own, and becomes that user again. `use` (root) writes
+  another exit into the config and tells the daemon; `check` (root) pings
+  through the exit from inside the namespace. Its adversaries are the
   exit, every other node of the mesh, what runs on the node and writes to
   its TUN or asks its relay, and a user who may run `run` through sudo. What it shares
   with `fips-exitd` (the sockets, the TUN, the inner address, the lists of
@@ -343,11 +352,52 @@ IPv4 address derived from the client's fips address.
     answer is taken only from port 53 of the current exit's address, on a
     socket bound to the node's fips address, and goes back to whoever asked
     with that ID, with the asker's ID put back.
-21. **`client.conf`**, root's, read by the daemon, `up`, `down`, `status`
-    and `run`. Names that end up in `ip`, `nft` and paths (the namespace,
-    the interfaces) are held to the characters such a name may have, paths
-    must be absolute without `..`, and `DNS` may not name an address the
-    exit refuses to send to.
+21. **`client.conf`**, root's, read by the daemon, `up`, `down`, `status`,
+    `run`, `use` and `check`, and for `EXIT` alone by `fips-exit-pay`.
+    Names that end up in `ip`, `nft` and paths (the namespace, the
+    interfaces) are held to the characters such a name may have, paths
+    must be absolute without `..`, `DNS` and `CHECK_TO` may not name an
+    address the exit refuses to send to, and `EXIT` is an npub (its
+    checksum checked; the address worked out here) or a fips address.
+    `use` writes it: as root, never through the sudoers rule for `run`,
+    and with `--config` refused under sudo as every command refuses it. It
+    replaces the `EXIT` lines, keeps every other line as it was, checks
+    that the result reads and names that exit, refuses this node's own
+    address, and writes a new file with the old one's mode and renames it.
+    The daemon it signals is the process the status file names, if that
+    file is fresh and that process's command line is `fips-exit-client
+    daemon`. `fips-exit-pay` takes from the file only an `EXIT` that is an
+    npub, which is then the exit named on its command line would be; the
+    client takes nothing from `fips-exit-pay`'s files, which are a user's
+    (`docs/client.md`, *Never from the wallet*).
+22. **What a relay answers `fips-exit-pay find`**, and every advert's
+    author. A relay is named `wss://` (TLS, with the Mozilla roots built
+    in) or `ws://<npub>.fips` on the mesh, as the exit's publisher names
+    them: its host is one of the characters of a name, it is resolved on
+    this side, and at most 8 are asked. One on the mesh, which has no TLS,
+    is asked only at the address that follows from its npub, as `reach`
+    asks an exit: a resolver that says it is elsewhere (fips not running,
+    a search domain) gets it left out, not asked in clear. Each answers within ten seconds, in
+    messages of 128 KiB at most, of which 500 events are read. An event
+    counts only if its id is the SHA-256 of NIP-01's serialization of what
+    it says and its signature is its author's (BIP-340, `secp256k1`), then
+    only the newest of each author, and that only as `Advert::read` reads
+    it (the vectors in `payd/proto`); 100 exits are listed at most, and how
+    many more there were is said, as is a relay that gave all 500: anyone
+    can publish adverts by the hundred, under names that sort first. What
+    is listed reaches the terminal as one tidy line each, through `plain`,
+    and `--json` as ASCII. A relay can leave an exit out or show an old
+    advert of it, and a publisher can say anything in an advert's tags: its
+    npub is the one thing it proves, and nothing is used from it until the
+    user names that npub, to `use` or to `terms`.
+23. **`check`**, root, raw ICMP sockets: a ping to the exit the daemon
+    goes through (the status file's, said beside the config's where they
+    differ) over the mesh
+    from the node's fips address, then, in the namespace (entered on its one
+    thread), a ping to `CHECK_TO` and a DNS question. A reply counts only
+    from the address asked, as an echo reply with this process's ID and the
+    probe's sequence number, whole; it is read into a buffer of 2 KiB and
+    nothing of it is printed.
 
 ## Things that would be serious in this codebase
 
@@ -367,6 +417,9 @@ IPv4 address derived from the client's fips address.
   namespace other than its TUN, a name looked up through the host's own
   resolver from there, or the namespace reaching the internet while the
   daemon is stopped.
+- **The exit chosen by someone other than root**: the client's `EXIT` taken
+  from a user's file, or written by `use` through the sudoers rule for
+  `run`, or `fips-exit-pay find` adopting an exit by itself.
 - **A client letting the exit in.** `fips-exit-client` writing to its TUN a
   packet that came from another node than its exit, that is not addressed
   to its own inner address, or whose source is in the blocked lists; or

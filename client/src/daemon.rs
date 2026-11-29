@@ -210,11 +210,14 @@ pub(crate) struct Counters {
     pub(crate) relay_dropped: AtomicU64,
     /// When the exit last sent anything that was carried (unix seconds).
     last_from_exit: AtomicU64,
+    /// When a program last sent anything to the exit (unix seconds).
+    last_to_exit: AtomicU64,
 }
 
 pub(crate) struct State {
     config_path: String,
-    exit: RwLock<[u8; 16]>,
+    /// The exit's address, and its npub where the config names it by one.
+    exit: RwLock<([u8; 16], Option<String>)>,
     pub(crate) own6: [u8; 16],
     own4: [u8; 4],
     fips_ports: Vec<u16>,
@@ -223,21 +226,25 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn exit(&self) -> [u8; 16] {
-        *self.exit.read().unwrap_or_else(|e| e.into_inner())
+        self.exit.read().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    fn exit_npub(&self) -> Option<String> {
+        self.exit.read().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
     /// SIGHUP: the config again. Only the exit is taken from it; the rest
     /// needs a restart. A config that does not read leaves the exit as it is.
     fn reload(&self) {
-        match crate::config::read(&self.config_path).and_then(|config| config.exit()) {
-            Ok(exit) if exit == self.own6 => {
+        match crate::config::read(&self.config_path).and_then(|config| Ok((config.exit()?, config))) {
+            Ok((exit, _)) if exit == self.own6 => {
                 eprintln!("fips-exit-client: EXIT is this node itself; keeping the exit as it is")
             }
-            Ok(exit) => {
+            Ok((exit, config)) => {
                 let mut current = self.exit.write().unwrap_or_else(|e| e.into_inner());
-                if *current != exit {
-                    eprintln!("fips-exit-client: the exit is now {}", Ipv6Addr::from(exit));
-                    *current = exit;
+                if *current != (exit, config.exit_npub.clone()) {
+                    eprintln!("fips-exit-client: the exit is now {}", config.exit_shown());
+                    *current = (exit, config.exit_npub);
                 }
             }
             Err(e) => eprintln!("fips-exit-client: {e}; keeping the exit as it is"),
@@ -353,6 +360,7 @@ fn tun_to_mesh(state: &State, tun: RawFd, socket4: RawFd, socket6: RawFd) -> io:
         c.send_failing.store(false, Ordering::Relaxed);
         c.to_exit_packets.fetch_add(1, Ordering::Relaxed);
         c.to_exit_bytes.fetch_add(inner.len() as u64, Ordering::Relaxed);
+        c.last_to_exit.store(unix_now(), Ordering::Relaxed);
     }
 }
 
@@ -361,13 +369,15 @@ fn status_text(state: &State) -> String {
     let c = &state.counters;
     let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
     format!(
-        "exit={}\ninner_ipv4={}\ninner_ipv6={}\n\
+        "pid={}\nexit={}\nexit_npub={}\ninner_ipv4={}\ninner_ipv6={}\n\
          to_exit_packets={}\nto_exit_bytes={}\nfrom_exit_packets={}\nfrom_exit_bytes={}\n\
-         last_from_exit={}\nnot_from_exit={}\nfrom_exit_malformed={}\nfrom_exit_not_to_us={}\n\
+         last_from_exit={}\nlast_to_exit={}\nnot_from_exit={}\nfrom_exit_malformed={}\nfrom_exit_not_to_us={}\n\
          from_exit_blocked_source={}\nfrom_exit_blocked_icmp_error={}\ntun_write_failed={}\n\
          tun_malformed={}\ntun_not_ours={}\ntun_link_local={}\ntun_fips_port={}\nsend_failed={}\n\
          relay_queries={}\nrelay_answers={}\nrelay_dropped={}\nupdated={}\n",
+        std::process::id(),
         Ipv6Addr::from(state.exit()),
+        state.exit_npub().unwrap_or_default(),
         Ipv4Addr::from(state.own4),
         Ipv6Addr::from(state.own6),
         n(&c.to_exit_packets),
@@ -375,6 +385,7 @@ fn status_text(state: &State) -> String {
         n(&c.from_exit_packets),
         n(&c.from_exit_bytes),
         n(&c.last_from_exit),
+        n(&c.last_to_exit),
         n(&c.not_from_exit),
         n(&c.from_exit_malformed),
         n(&c.from_exit_not_to_us),
@@ -437,10 +448,10 @@ pub fn run(config_path: String) -> Result<(), String> {
     let tun = open_tun(&config.tun).map_err(|e| e.to_string())?;
     let state = Arc::new(State {
         config_path,
-        exit: RwLock::new(exit),
+        exit: RwLock::new((exit, config.exit_npub.clone())),
         own6,
         own4: inner_ipv4(&own6),
-        fips_ports: config.fips_ports,
+        fips_ports: config.fips_ports.clone(),
         counters: Counters::default(),
     });
     eprintln!(
@@ -449,7 +460,7 @@ pub fn run(config_path: String) -> Result<(), String> {
         config.tun,
         Ipv6Addr::from(state.own6),
         Ipv4Addr::from(state.own4),
-        Ipv6Addr::from(exit)
+        config.exit_shown()
     );
 
     if config.dns == crate::config::Dns::Exit {

@@ -202,7 +202,7 @@ mod probe {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         let id = (nanos ^ std::process::id()) as u16;
         let mut buffer = [0u8; 1500];
-        for _ in 0..TRIES {
+        for try_ in 0..TRIES {
             let start = Instant::now();
             socket.send(&query(id))?;
             while let Some(left) = WAIT.checked_sub(start.elapsed()) {
@@ -213,8 +213,15 @@ mod probe {
                     }
                     Ok(_) => continue,
                     Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
-                    // Refused: nothing listens there (the relay is not up).
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => return Ok(None),
+                    // Refused: nothing listens there (yet). Once more after
+                    // a moment, then said as it is.
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                        if try_ + 1 == TRIES {
+                            return Err(e);
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                        break;
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -297,6 +304,9 @@ pub fn check(config: &Config) -> Result<(), String> {
         Ok(Some((took, 3))) => format!("answered, no such name ({} ms)", took.as_millis()),
         Ok(Some((_, code))) => format!("a failure (code {code})"),
         Ok(None) => "no answer".into(),
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && config.dns == Dns::Exit => {
+            "refused: the daemon's relay does not listen in the namespace (journalctl -u fips-exit-client)".into()
+        }
         Err(e) => format!("not asked ({e})"),
     };
     println!("  a name (example.com), from {resolver}: {name_shown}");

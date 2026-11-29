@@ -603,8 +603,11 @@ ip -n c4apps link show fipsexitc0 >/dev/null 2>&1 && fail "the TUN outlived the 
 r=$(ask c4apps 4 8.8.8.2 100 2>/dev/null || true)
 [ "$r" = 100 ] && fail "THE NAMESPACE REACHED THE INTERNET WITHOUT THE DAEMON"
 start_client
+# At once, as the service's start returns: names too, through a relay that
+# has entered the namespace by then.
+r=$(nsenter --net=/run/netns/c4 "$client" check --config "$cconf" 2>&1) || fail "check, just started: $r"
 [ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "the namespace is not carried again once the daemon is back"
-ok "with the daemon stopped the namespace reaches nothing; started again, it is carried again"
+ok "with the daemon stopped the namespace reaches nothing; started again, it is carried again, names at once"
 
 # down: refused while the daemon runs; then everything goes.
 nsenter --net=/run/netns/c4 "$client" down --config "$cconf" >/dev/null 2>&1 && fail "down while the daemon runs"

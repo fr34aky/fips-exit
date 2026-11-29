@@ -247,7 +247,7 @@ class Relays(unittest.TestCase):
 
     def test_default_is_the_list_in_its_place_and_each_relay_once(self):
         self.assertEqual(x.parse_relays("default"), x.DEFAULT_RELAYS)
-        self.assertEqual(x.parse_relays("wss://mine.example default wss://relay.damus.io"),
+        self.assertEqual(x.parse_relays("wss://mine.example default wss://nos.lol"),
                          ["wss://mine.example", *x.DEFAULT_RELAYS])
         self.assertEqual(x.parse_relays("default, default"), x.DEFAULT_RELAYS)
         # The same relay written another way is the same relay.

@@ -14,5 +14,8 @@ its version, and that section becomes the release's notes
   `SHA256SUMS`. Unpacked, its `install.sh` installs it without Rust.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
+- The repository is mirrored on Nostr (ngit), and `mirror-ngit-prs.sh`
+  brings pull requests opened there to a GitHub fork, so CI runs on them
+  (`docs/nostr-mirror.md`).
 
 [Unreleased]: https://github.com/fr34aky/fips-exit/commits/main

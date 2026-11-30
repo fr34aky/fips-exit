@@ -95,20 +95,23 @@ sudo apt install avahi-daemon         # where Avahi is not there yet
 sudo fips-exit advert                 # now; the timer does it every hour
 ```
 
-`fips-exit-pay find` on the same network then lists it, marked *on this
-network*, beside what the relays have (`--no-lan` leaves the network out).
-fips2go does not look there yet.
+`fips-exit-pay find` on the same network then lists it, marked *announced
+on this network*, beside what the relays have (`--no-lan` leaves the
+network out). fips2go does not look there yet.
 
 - The announcement is a DNS-SD service of its own, `_fips-exit._udp`,
   which Avahi answers for: each run of `fips-exit advert` writes
   `/etc/avahi/services/fips-exit.service` with the same signed advert as
-  for Nostr, in its TXT record, and takes the file away when
-  `ADVERT_MDNS` is off or the exit is not running. Its name is
-  `ADVERT_NAME`, or the start of the npub.
+  for Nostr, in its TXT record; a run that finds `ADVERT_MDNS` off, the
+  exit not running or no advert to be made takes the file away. An exit
+  that stops between two runs is announced until the next one, or until
+  its advert expires, as on Nostr. Its name is `ADVERT_NAME`, or the start
+  of the npub.
 - A client believes nothing but the signed advert in it: the signature
   is checked as for a relay's, and so is its expiry. Anyone on the network
   can announce anything; a false announcement names at most an exit that
-  signed that advert.
+  signed that advert. Nor does the mark prove that the exit is here: a
+  copy of a distant exit's current advert, announced here, is marked too.
 - Everyone on the network can see it: that an exit is here, its npub and
   what the advert says.
 - mDNS does not cross a router: a guest Wi-Fi or another VLAN does not

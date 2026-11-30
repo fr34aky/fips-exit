@@ -1870,7 +1870,7 @@ relay="ws://npub19gvc005p4zwlf6qldnd8yvpumyqcn4xkhedjwrfqs43udk27gkmqu9p3yl.fips
 r=$(ip netns exec lc "$pay" find --relays "$relay" 2>&1) || fail "find on the local network: $r"
 echo "$r" | grep -q "^1 exit(s), from 0 of 1 relay(s), 1 announced on this network$" || fail "find: $r"
 echo "$r" | grep -q "^Kellerausgang ☕, said to be in AT: for the nodes its operator adds$" || fail "find: $r"
-echo "$r" | grep -q " (on this network)$" || fail "find: $r"
+echo "$r" | grep -q " (announced on this network)$" || fail "find: $r"
 echo "$r" | grep -q "forged\|in DE" && fail "A FORGED ANNOUNCEMENT WAS LISTED: $r"
 r=$(ip netns exec lc "$pay" find --relays "$relay" --no-lan 2>&1) && fail "find --no-lan listed: $r"
 echo "$r" | grep -q "no relay answered$" || fail "find --no-lan: $r"

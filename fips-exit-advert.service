@@ -1,12 +1,15 @@
 [Unit]
-Description=fips exit node: its advert on Nostr
+Description=fips exit node: its advert on Nostr, and on the local network
 After=fips-exit.service network-online.target
 Wants=network-online.target
 
 [Service]
 # Says on the relays in ADVERT_RELAYS (/etc/fips-exit/config) that this exit
-# exists, signed with the node's fips key. Does nothing, and succeeds, when
-# no relay is named there or the exit is not running.
+# exists, signed with the node's fips key, and with ADVERT_MDNS=on on the
+# local network too, through Avahi (its file in /etc/avahi/services, which
+# it takes away again when the setting is off or the exit is not running).
+# Does nothing else, and succeeds, when neither is set or the exit is not
+# running.
 Type=oneshot
 ExecStart=/usr/local/sbin/fips-exit advert
 # Twelve relays at most, one after the other, each with ten seconds to be

@@ -56,6 +56,7 @@ Needs root, iproute2, nftables, and fips-exitd (systemctl start fips-exit).
 """
 
 import base64
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -1309,8 +1310,13 @@ def publish(event, url, timeout=RELAY_TIMEOUT):
 # fips2go) checks it as it checks one from a relay, and believes nothing
 # else in the announcement. Avahi answers for the service while its file
 # is there; each run of `fips-exit advert` writes it again, with a fresh
-# advert. Its port is 0: the exit is reached through the mesh, by its npub,
-# not at a port of this host's.
+# advert, and a run that finds the setting off, the exit not running or no
+# advert to be made takes it away. An exit that stops between two runs is
+# announced until the next one, or until its advert expires, as on Nostr.
+# Its port is 0: the exit is reached through the mesh, by its npub, not at
+# a port of this host's. Nothing proves that an exit announced here IS
+# here: anyone on the network can announce a copy of any exit's current
+# advert, as anyone can publish one to a relay.
 #
 #     TXT  v=1  npub=<the exit's npub>  e0=<piece>  e1=<piece>  ...
 
@@ -1359,11 +1365,20 @@ def mdns_announce(config, event):
     name = mdns_name(" ".join(config.get("ADVERT_NAME", "").split()), npub_of(bytes.fromhex(event["pubkey"])))
     text = avahi_service(name, mdns_txt(event))
     temp = AVAHI_SERVICE + ".new"
-    with open(temp, "w") as file:
-        file.write(text)
-    os.chmod(temp, 0o644)
-    os.replace(temp, AVAHI_SERVICE)
-    if subprocess.run(["systemctl", "is-active", "--quiet", "avahi-daemon"], check=False).returncode != 0:
+    try:
+        with open(temp, "w") as file:
+            file.write(text)
+        os.chmod(temp, 0o644)
+        os.replace(temp, AVAHI_SERVICE)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            os.remove(temp)
+        return False, f"not on the local network: {AVAHI_SERVICE}: {error.strerror or error}"
+    try:
+        running = subprocess.run(["systemctl", "is-active", "--quiet", "avahi-daemon"], check=False).returncode == 0
+    except OSError:
+        return True, f"written for Avahi ({AVAHI_SERVICE}); whether avahi-daemon runs, systemctl could not say"
+    if not running:
         return True, ("on the local network once Avahi runs: avahi-daemon is not running "
                       "(sudo systemctl enable --now avahi-daemon)")
     return True, None
@@ -1435,6 +1450,9 @@ def cmd_advert(what="publish"):
         }, now)
         event = build_event(key, tags, now)
     except AdvertError as error:
+        # No advert to say: nor the last one, on the local network.
+        if what == "publish" and mdns_withdraw():
+            print("fips-exit: no longer on the local network")
         die(str(error))
     if what == "show":
         print(json.dumps(event, ensure_ascii=False))

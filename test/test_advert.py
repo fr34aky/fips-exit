@@ -285,8 +285,23 @@ class LocalNetwork(unittest.TestCase):
                     self.assertTrue(written)
                     self.assertIn("avahi-daemon is not running", why)
                 self.assertEqual(os.listdir(os.path.dirname(service)), ["fips-exit.service"], "no file left half")
+                # No systemctl to ask: written, and said.
+                with unittest.mock.patch.object(x.subprocess, "run", side_effect=FileNotFoundError("systemctl")):
+                    written, why = x.mdns_announce(config, self.VECTOR["event"])
+                    self.assertTrue(written)
+                    self.assertIn("systemctl could not say", why)
                 self.assertTrue(x.mdns_withdraw())
                 self.assertFalse(x.mdns_withdraw())
+                # Not writable: nothing written, nothing left, and said; no exception.
+                if os.geteuid() != 0:
+                    os.chmod(os.path.dirname(service), 0o500)
+                    try:
+                        written, why = x.mdns_announce(config, self.VECTOR["event"])
+                        self.assertFalse(written)
+                        self.assertIn("not on the local network", why)
+                        self.assertEqual(os.listdir(os.path.dirname(service)), [])
+                    finally:
+                        os.chmod(os.path.dirname(service), 0o700)
 
 
 class Relays(unittest.TestCase):

@@ -18,7 +18,7 @@ other systems fips runs on come later ([the client's design](client.md)).
    fips-exit-pay find                  # --country IE, --free or --paid to narrow it
    ```
 
-   with each one's npub, those on this network marked so. At an open exit nothing more is needed; at one
+   with each one's npub, those announced on this network marked so. At an open exit nothing more is needed; at one
    with an allow-list its operator adds this node's npub (`sudo fips-exit
    add npub1…` there); at a paid one this node buys a package ([Buying from
    a Linux node](buying-from-linux.md)).

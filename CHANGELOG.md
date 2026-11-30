@@ -14,7 +14,7 @@ its version, and that section becomes the release's notes
   (`_fips-exit._udp`), so that a client on the same network finds it
   with no relay and no internet. `fips-exit-pay find` listens for three
   seconds to the network it is on, checks what is announced as it checks
-  a relay's adverts, and marks those exits *on this network* (`--no-lan`
+  a relay's adverts, and marks those exits *announced on this network* (`--no-lan`
   leaves the network out). [Being
   found](https://github.com/fr34aky/fips-exit/blob/main/docs/being-found.md#on-the-local-network).
 

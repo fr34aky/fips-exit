@@ -400,12 +400,17 @@ IPv4 address derived from the client's fips address.
     (`mdns-sd`, as fips does for its peers), for the service
     `_fips-exit._udp`: anyone on it can announce. From an announcement
     only its TXT record is read, and from that only `v=1` and the pieces
-    `e0`, `e1`, ... of one JSON event, 64 pieces and 16 KiB at most, and 500
+    `e0`, `e1`, ... of one JSON event, 64 pieces and 8 KiB at most, and 500
     announcements; the event then counts as a relay's does, by the same
-    checks, and its exit is marked *on this network*. A false
-    announcement can name at most an exit that signed that advert, as a
-    relay can; an advert changed after signing is not listed (the
-    namespace test announces one).
+    checks, and its exit, if listed, is marked *announced on this network*
+    (`announced_on_this_network` in `--json`). A false announcement can
+    name at most an exit that signed that advert, as a relay can; an
+    advert changed after signing is not listed (the namespace test
+    announces one). The mark proves nothing of where the exit is: a copy
+    of a distant exit's current advert, announced here, is marked too.
+    Only interfaces that broadcast are listened on (Linux's
+    `/sys/class/net`): not fips's, not a tunnel, not loopback, so the
+    question does not go over the mesh or into an exit.
 23. **`check`**, root, raw ICMP sockets: a ping to the exit the daemon
     goes through (the status file's, said beside the config's where they
     differ) over the mesh

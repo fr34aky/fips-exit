@@ -702,7 +702,9 @@ A paid exit counts what all of them use against this node's package.
   `ADVERT_MDNS=on` announces a DNS-SD service there, `_fips-exit._udp`,
   through Avahi, whose TXT record carries the same signed advert in pieces
   (`payd/proto/vectors/mdns.json`); what it carries counts as a relay's
-  events do, and such an exit is marked *on this network*. Browsing is
+  events do, and such an exit is marked *announced on this network*, which
+  proves nothing of where it is. Only interfaces that broadcast are
+  listened on, not fips's or a tunnel. Browsing is
   `mdns-sd`'s, the crate fips finds its own LAN peers with. Its WebSocket client (`tungstenite`) and
   TLS (`rustls` with ring, and the Mozilla roots built in) are
   `fips-exit-pay`'s first dependencies beyond plain HTTP over the mesh,

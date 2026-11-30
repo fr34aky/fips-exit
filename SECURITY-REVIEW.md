@@ -1028,7 +1028,10 @@ IPv4 address derived from the client's fips address.
   fips-pub-domains puts there) is asked beside the relay. Its queries
   are routed like any other traffic: through the exit, or, to a private
   network or from a marked socket, dropped by the firewall; with `KILL_SWITCH=off`
-  and the tunnel down, around it.
+  and the tunnel down, around it. A resolver on this machine that asks
+  over the mesh (fips-pub-domains, for the names published there) sends
+  those questions by fips's interface, which the firewall lets out as it
+  lets fips's own traffic: to the mesh, not to the exit.
 - **The mark is one bit of the packet mark** (`0x10000000`), set by fips's
   sockets and tested by the rules and the firewall. Other software that
   sets that bit on its own sockets sends them around the exit.

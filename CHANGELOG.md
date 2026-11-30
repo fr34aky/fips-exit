@@ -7,6 +7,15 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-30
+
+A network behind a router: with `MODE=network`, a Linux router that runs
+fips sends what it forwards from the interfaces in `NETWORK_IF` through
+the exit, and its own traffic by its own connection. To upgrade, install
+0.5.0 (`./install.sh client`, which installs the new unit too) and restart
+the client (`sudo systemctl restart fips-exit-client`). The apps' and
+the whole machine's modes change only as Changed and Fixed say.
+
 ### Added
 
 - **A network behind a router** (`MODE=network`, `NETWORK_IF=`): a Linux
@@ -206,7 +215,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.5.0
 [0.4.1]: https://github.com/fr34aky/fips-exit/releases/tag/v0.4.1
 [0.4.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.4.0
 [0.3.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.3.0

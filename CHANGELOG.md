@@ -7,6 +7,20 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-30
+
+The client on OpenWrt routers: a package of its own, beside the tarballs,
+that sends what the router forwards from the interfaces in `NETWORK_IF`
+through an exit. On a router that runs fips's own OpenWrt package, install
+the `.ipk` (24.10) or `.apk` (25.12) for its architecture, set the exit and
+`NETWORK_IF` in `/etc/fips-exit/client.conf`, then
+`/etc/init.d/fips-exit-client start` ([On
+OpenWrt](https://github.com/fr34aky/fips-exit/blob/v0.6.0/docs/using-an-exit.md#on-openwrt)).
+Its `fips-exit-pay` is built without payment channels, as the tarballs'
+is. On a Linux node, 0.6.0 adds only `daemon --up`, which its unit does
+not use: nothing to do there. An exit (`fips-exitd`, the payment service)
+is unchanged.
+
 ### Added
 
 - **OpenWrt**: the client as a package for OpenWrt routers, an `.ipk` for
@@ -17,7 +31,7 @@ its version, and that section becomes the release's notes
   reach the relay, and lets the exit's tunnel in, in sections of its own
   in `/etc/config/firewall` that `down` takes away. A procd service runs
   it. [On
-  OpenWrt](https://github.com/fr34aky/fips-exit/blob/main/docs/using-an-exit.md#on-openwrt).
+  OpenWrt](https://github.com/fr34aky/fips-exit/blob/v0.6.0/docs/using-an-exit.md#on-openwrt).
 - `fips-exit-client daemon --up`: `up` too, once the TUN is there, and
   again until it works, for a service manager without `ExecStartPost=`
   (OpenWrt's procd).
@@ -242,7 +256,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.6.0
 [0.5.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.5.0
 [0.4.1]: https://github.com/fr34aky/fips-exit/releases/tag/v0.4.1
 [0.4.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.4.0

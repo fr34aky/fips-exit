@@ -114,23 +114,31 @@ jobs:
           sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
           unshare -Urnm test/netns.sh
 
-  # The client's packages for OpenWrt (openwrt/dist.sh), built for x86_64 as
-  # for a router, then installed in OpenWrt's own images with their
-  # dependencies from OpenWrt's feeds, and tried against their uci, fw4 and
-  # nft (test/openwrt.sh): 24.10's .ipk and 25.12's .apk.
+  # The client's packages for OpenWrt (openwrt/dist.sh), built as a release
+  # builds them, each architecture on its own; the x86_64 ones then
+  # installed in OpenWrt's own images with their dependencies from OpenWrt's
+  # feeds, and tried against their uci, fw4 and nft (test/openwrt.sh):
+  # 24.10's .ipk and 25.12's .apk. OpenWrt's images are x86-64 only.
   openwrt:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64,  os: ubuntu-24.04 }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, 2026-07-17
 
-      - name: the packages for OpenWrt, x86_64 (openwrt/dist.sh)
+      - name: the packages for OpenWrt, ${{ matrix.arch }} (openwrt/dist.sh)
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends musl-tools
-          openwrt/dist.sh x86_64 dist
+          openwrt/dist.sh ${{ matrix.arch }} dist
+          ls -l dist
 
       - name: installed in OpenWrt 24.10 and 25.12, and tried against their fw4 (test/openwrt.sh)
+        if: matrix.arch == 'x86_64'
         run: test/openwrt.sh dist
 
   # What only root can try, on a machine with systemd (test/machine-root.sh):

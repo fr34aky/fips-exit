@@ -1,7 +1,9 @@
 # Being found
 
 An exit can say on Nostr that it is one, so that a fips2go phone's *Find
-exit nodes* lists it.
+exit nodes* lists it; and on its local network, so that `fips-exit-pay
+find` there lists it with no relay and no internet ([On the local
+network](#on-the-local-network)).
 
 ## Set up
 
@@ -81,3 +83,39 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   start.
 - What the tags are is specified in `payd/proto`; the script and that crate
   are held to the same file of cases.
+
+## On the local network
+
+An exit can also announce itself by mDNS, to the network it is on: a
+client there finds it without a relay, and without the internet.
+
+```sh
+ADVERT_MDNS=on                        # in /etc/fips-exit/config; ADVERT_RELAYS may be left out
+sudo apt install avahi-daemon         # where Avahi is not there yet
+sudo fips-exit advert                 # now; the timer does it every hour
+```
+
+`fips-exit-pay find` on the same network then lists it, marked *on this
+network*, beside what the relays have (`--no-lan` leaves the network out).
+fips2go does not look there yet.
+
+- The announcement is a DNS-SD service of its own, `_fips-exit._udp`,
+  which Avahi answers for: each run of `fips-exit advert` writes
+  `/etc/avahi/services/fips-exit.service` with the same signed advert as
+  for Nostr, in its TXT record, and takes the file away when
+  `ADVERT_MDNS` is off or the exit is not running. Its name is
+  `ADVERT_NAME`, or the start of the npub.
+- A client believes nothing but the signed advert in it: the signature
+  is checked as for a relay's, and so is its expiry. Anyone on the network
+  can announce anything; a false announcement names at most an exit that
+  signed that advert.
+- Everyone on the network can see it: that an exit is here, its npub and
+  what the advert says.
+- mDNS does not cross a router: a guest Wi-Fi or another VLAN does not
+  hear it, unless the router repeats mDNS between them (Avahi's
+  reflector, for one), and Wi-Fi that keeps its clients apart keeps it
+  from them too.
+- Avahi runs already on Raspberry Pi OS and most desktops. Where it is not
+  installed, or not running, `fips-exit advert` says so. A very long
+  advert (four mints and a long note) makes an mDNS packet over 1500
+  bytes, which some Wi-Fi drops.

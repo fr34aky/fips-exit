@@ -10,7 +10,7 @@
 //! fips-exit-pay join    <exit>                       put this node into the package a key opens
 //! fips-exit-pay remove  <exit> <member>...           take members out of it
 //! fips-exit-pay leave   <exit>                       take this node out of the package it is in
-//! fips-exit-pay find    [--country CC] [--free|--paid] [--relays <urls>] [--json]  exits that advertise on Nostr
+//! fips-exit-pay find    [--country CC] [--free|--paid] [--relays <urls>] [--no-lan] [--json]  exits that advertise on Nostr, and on this network
 //! ```
 //!
 //! A build with `--features channels` pays by payment channel as well
@@ -108,10 +108,11 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
   join    <exit>                     put this node into the package the key opens
   remove  <exit> <member>...         take members (npubs, or fips addresses) out of it
   leave   <exit>                     take this node out of the package it is in
-  find    [--country CC] [--free | --paid] [--relays \"<url> ...\"] [--json]
+  find    [--country CC] [--free | --paid] [--relays \"<url> ...\"] [--no-lan] [--json]
                                      exits that advertise themselves on Nostr, asked of the relays exits
                                      publish to (a relay on the mesh, and six public ones), or of those
-                                     named (`default` among them stands for that list)
+                                     named (`default` among them stands for that list); and those that
+                                     announce themselves on this network (mDNS), but with --no-lan
 
   <exit> left out: the exit fips-exit-client goes through (EXIT in /etc/fips-exit/client.conf), but for remove
 ";
@@ -149,6 +150,21 @@ pub struct Around<'a> {
     pub pace: Option<Duration>,
     /// `fips-exit-client`'s config: [`CLIENT_CONFIG`], but for a test.
     pub client_config: &'a str,
+    /// The adverts exits announce on this network, listened for so long:
+    /// [`lan`], but for a test.
+    pub lan: &'a (dyn Fn(Duration) -> Result<Vec<serde_json::Value>, String> + Sync),
+}
+
+/// The signed adverts exits announce on this network (mDNS), within
+/// `wait`: [`find::lan_events`]. None in a build without `find`.
+pub fn lan(wait: Duration) -> Result<Vec<serde_json::Value>, String> {
+    #[cfg(feature = "find")]
+    return find::lan_events(wait);
+    #[cfg(not(feature = "find"))]
+    {
+        let _ = wait;
+        Ok(Vec::new())
+    }
 }
 
 /// The exit `fips-exit-client` goes through, as the client's config names
@@ -192,8 +208,9 @@ impl From<Failed> for Stop {
 }
 
 /// The flags there are, and whether each takes a value.
-const FLAGS: [(&str, bool); 22] = [
+const FLAGS: [(&str, bool); 23] = [
     ("--country", true),
+    ("--no-lan", false),
     ("--relays", true),
     ("--free", false),
     ("--paid", false),
@@ -325,7 +342,7 @@ impl Asked {
             }
             #[cfg(feature = "find")]
             "find" => {
-                let flags = ["--country", "--free", "--paid", "--relays", "--json"];
+                let flags = ["--country", "--free", "--paid", "--relays", "--no-lan", "--json"];
                 if let Some(odd) = self.flags.keys().find(|flag| !flags.contains(flag)) {
                     return Err(Stop::Usage(format!("find takes no {odd}")));
                 }
@@ -1358,6 +1375,7 @@ mod tests {
                 tty: false,
                 pace: None,
                 client_config: "/nonexistent/client.conf",
+                lan: &|_| Ok(Vec::new()),
             },
         );
         (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -1416,6 +1434,7 @@ mod tests {
                     tty: false,
                     pace: None,
                     client_config: "/nonexistent/client.conf",
+                    lan: &|_| Ok(Vec::new()),
                 },
             );
             let err = String::from_utf8(err).unwrap();
@@ -1457,6 +1476,7 @@ mod tests {
                 tty: false,
                 pace: None,
                 client_config: path.to_str().unwrap(),
+                lan: &|_| Ok(Vec::new()),
             },
         );
         (ended, String::from_utf8(err).unwrap(), looked_up.into_inner())
@@ -1519,6 +1539,7 @@ mod tests {
                     tty: false,
                     pace: None,
                     client_config: "/nonexistent/client.conf",
+                    lan: &|_| Ok(Vec::new()),
                 },
             );
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -1605,6 +1626,7 @@ mod tests {
                     tty: false,
                     pace: None,
                     client_config: "/nonexistent/client.conf",
+                    lan: &|_| Ok(Vec::new()),
                 },
             )
         };
@@ -1634,6 +1656,7 @@ mod tests {
                 tty: true,
                 pace: Some(Duration::from_millis(20)),
                 client_config: "/nonexistent/client.conf",
+                lan: &|_| Ok(Vec::new()),
             },
         );
         // The stand-in ends once it has given its last answer, a moment

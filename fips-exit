@@ -147,6 +147,24 @@ def bech32_key(text, prefix):
     return bytes(key)
 
 
+def npub_of(key):
+    """The npub of a 32-byte key (NIP-19's bech32)."""
+    acc = bits = 0
+    data = []
+    for byte in key:
+        acc = (acc << 8 | byte) & 0x1FFF
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            data.append((acc >> bits) & 31)
+    if bits:
+        data.append((acc << (5 - bits)) & 31)
+    expanded = [ord(c) >> 5 for c in "npub"] + [0] + [ord(c) & 31 for c in "npub"]
+    check = bech32_polymod(expanded + data + [0] * 6) ^ 1
+    data += [(check >> 5 * (5 - i)) & 31 for i in range(6)]
+    return "npub1" + "".join(BECH32[value] for value in data)
+
+
 def key_address(key):
     """The fips address of a public key: fd + the first 15 bytes of
     sha256(x-only key), as fips derives it."""
@@ -1280,25 +1298,114 @@ def publish(event, url, timeout=RELAY_TIMEOUT):
             pass
 
 
+# --- on the local network ------------------------------------------------------
+#
+# With ADVERT_MDNS=on the same signed advert is also announced on the local
+# network, by mDNS through Avahi: a service of its own, _fips-exit._udp,
+# whose TXT record holds the event, cut into pieces a TXT string can hold
+# (255 bytes) and written in ASCII (json's \u escapes): a piece is never cut
+# inside a character, and the signature is over what the escapes stand for,
+# so it still holds. A client that browses for it (`fips-exit-pay find`,
+# fips2go) checks it as it checks one from a relay, and believes nothing
+# else in the announcement. Avahi answers for the service while its file
+# is there; each run of `fips-exit advert` writes it again, with a fresh
+# advert. Its port is 0: the exit is reached through the mesh, by its npub,
+# not at a port of this host's.
+#
+#     TXT  v=1  npub=<the exit's npub>  e0=<piece>  e1=<piece>  ...
+
+AVAHI_SERVICE = "/etc/avahi/services/fips-exit.service"
+MDNS_TYPE = "_fips-exit._udp"
+MDNS_PIECE = 240
+MDNS_NAME_BYTES = 63
+
+
+def mdns_txt(event):
+    """The TXT record's strings that announce `event` (written as relays
+    get it: `id`, `pubkey`, `created_at`, `kind`, `tags`, `content`, `sig`)."""
+    text = json.dumps(event, separators=(",", ":"), ensure_ascii=True)
+    pieces = [text[i:i + MDNS_PIECE] for i in range(0, len(text), MDNS_PIECE)]
+    return ["v=1", "npub=" + npub_of(bytes.fromhex(event["pubkey"]))] + [f"e{i}={p}" for i, p in enumerate(pieces)]
+
+
+def mdns_name(name, npub):
+    """The service's name, as people browsing see it: the advert's name, or
+    the start of the npub, within the 63 bytes of a DNS label."""
+    name = name or f"fips exit {npub[:16]}"
+    while len(name.encode()) > MDNS_NAME_BYTES:
+        name = name[:-1]
+    return name
+
+
+def avahi_service(name, txt):
+    """Avahi's service file for the announcement."""
+    from xml.sax.saxutils import escape
+    lines = ['<?xml version="1.0" standalone="no"?>',
+             '<!DOCTYPE service-group SYSTEM "avahi-service.dtd">',
+             "<!-- Written by fips-exit advert (ADVERT_MDNS=on): its advert, signed, on the local network. -->",
+             "<service-group>", f"  <name>{escape(name)}</name>", "  <service>",
+             f"    <type>{MDNS_TYPE}</type>", "    <port>0</port>"]
+    lines += [f"    <txt-record>{escape(string)}</txt-record>" for string in txt]
+    lines += ["  </service>", "</service-group>", ""]
+    return "\n".join(lines)
+
+
+def mdns_announce(config, event):
+    """Avahi's service file written for `event`, whole or not at all: whether
+    it was, and what to tell the operator where it is not announced now."""
+    directory = os.path.dirname(AVAHI_SERVICE)
+    if not os.path.isdir(directory):
+        return False, f"not on the local network: no Avahi here ({directory}; apt install avahi-daemon)"
+    name = mdns_name(" ".join(config.get("ADVERT_NAME", "").split()), npub_of(bytes.fromhex(event["pubkey"])))
+    text = avahi_service(name, mdns_txt(event))
+    temp = AVAHI_SERVICE + ".new"
+    with open(temp, "w") as file:
+        file.write(text)
+    os.chmod(temp, 0o644)
+    os.replace(temp, AVAHI_SERVICE)
+    if subprocess.run(["systemctl", "is-active", "--quiet", "avahi-daemon"], check=False).returncode != 0:
+        return True, ("on the local network once Avahi runs: avahi-daemon is not running "
+                      "(sudo systemctl enable --now avahi-daemon)")
+    return True, None
+
+
+def mdns_withdraw():
+    """The announcement taken away, if this script made one."""
+    try:
+        os.remove(AVAHI_SERVICE)
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def cmd_advert(what="publish"):
-    """Publish this exit's advert to the relays in ADVERT_RELAYS, or with
-    `show` print the event without sending it anywhere."""
+    """Publish this exit's advert to the relays in ADVERT_RELAYS, and with
+    ADVERT_MDNS=on announce it on the local network; or with `show` print
+    the event without sending it anywhere."""
     if what not in ("publish", "show"):
         raise TypeError(what)
     config = load_config()
     relays = config.get("ADVERT_RELAYS", "")
-    if what == "publish" and not relays.strip():
+    lan = config.get("ADVERT_MDNS", "off").lower()
+    if lan not in ("on", "off"):
+        die(f"ADVERT_MDNS is on or off, not {shown(lan, 40)}")
+    lan = lan == "on"
+    if what == "publish" and not lan and mdns_withdraw():
+        print("fips-exit: no longer on the local network (ADVERT_MDNS is off)")
+    if what == "publish" and not relays.strip() and not lan:
         # Not an error: the timer may run on an exit that does not advertise.
-        print(f"fips-exit: no advert: ADVERT_RELAYS is not set in {CONFIG}")
+        print(f"fips-exit: no advert: neither ADVERT_RELAYS nor ADVERT_MDNS=on is set in {CONFIG}")
         return
     if what == "publish" and not tun_present(config):
         # Before anything is read that a stopped exit may not have: its
         # mesh interface, for one. The timer finds this every hour then.
+        if mdns_withdraw():
+            print("fips-exit: no longer on the local network")
         print("fips-exit: no advert: the exit is not running")
         return
     key_path = config.get("FIPS_KEY") or "/etc/fips/fips.key"
     try:
-        urls = parse_relays(relays) if what == "publish" else []
+        urls = parse_relays(relays) if what == "publish" and relays.strip() else []
         key = read_key(key_path)
         # The advert's author is the exit. A key that is not this node's
         # (fips was given another identity since, or keeps none on disk)
@@ -1331,6 +1438,14 @@ def cmd_advert(what="publish"):
         die(str(error))
     if what == "show":
         print(json.dumps(event, ensure_ascii=False))
+        return
+    if lan:
+        written, why = mdns_announce(config, event)
+        print(f"fips-exit: {why}" if why else f"local network: announced ({MDNS_TYPE}, through Avahi)",
+              file=sys.stderr if why else sys.stdout)
+        if not written and not urls:
+            die("the advert went nowhere")
+    if not urls:
         return
     accepted = 0
     started = time.monotonic()

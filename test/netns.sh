@@ -1816,4 +1816,65 @@ grep -q "nexthdr { 4, 41, 44 } accept" "$fw/fips.d/fips-exit.nft" || fail "drop-
 grep -q "dport 53" "$fw/fips.d/fips-exit.nft" && fail "PORT 53 WAS OPENED TO THE MESH WITH NO RESOLVER BEHIND IT"
 "$here/fips-exit" down >/dev/null
 ok "port 53 is opened to the mesh only while the daemon's resolver runs"
+
+# --- an exit announced on the local network (ADVERT_MDNS=on) ---------------------
+# The script's Avahi service file for a fresh advert, served by an
+# avahi-daemon of its own in a namespace lx, and fips-exit-pay find in lc
+# beside it, with no relay it can reach: what it lists, it heard there and
+# checked. Beside it, an announcement changed after it was signed (its
+# country), which must not be listed. avahi wants its runtime directory to
+# be its user's: in a mount namespace of its own, that user is this
+# namespace's root, and /run a directory of its own.
+command -v avahi-daemon >/dev/null || fail "this needs avahi-daemon (apt install avahi-daemon)"
+lan="$FIPS_EXIT_DIR/lan"
+mkdir -p "$lan/services"
+ip netns add lx; ip netns add lc
+ip link add lan0 netns lx type veth peer name lan0 netns lc
+for n in lx lc; do ip -n $n link set lo up; ip -n $n link set lan0 up; done
+ip -n lx addr add 192.168.60.1/24 dev lan0; ip -n lc addr add 192.168.60.2/24 dev lan0
+python3 -I - "$here/fips-exit" "$lan/services" <<'PY2'
+import importlib.machinery, importlib.util, sys, time
+loader = importlib.machinery.SourceFileLoader("fips_exit", sys.argv[1])
+spec = importlib.util.spec_from_loader("fips_exit", loader)
+x = importlib.util.module_from_spec(spec)
+loader.exec_module(x)
+now = int(time.time())
+def announce(key, name, file, forged=False):
+    tags = x.advert_tags({"access": "allow-list", "name": name, "about": "", "country": "AT",
+                          "expires": now + 3600, "terms": None}, now)
+    event = x.build_event(key, tags, now)
+    if forged:
+        event["tags"] = [["country", "DE"] if tag[0] == "country" else tag for tag in event["tags"]]
+    with open(f"{sys.argv[2]}/{file}", "w") as out:
+        out.write(x.avahi_service(x.mdns_name(name, x.npub_of(bytes.fromhex(event["pubkey"]))), x.mdns_txt(event)))
+announce(bytes(31) + b"\x05", "Kellerausgang \u2615", "fips-exit.service")
+announce(bytes(31) + b"\x06", "forged", "forged.service", forged=True)
+PY2
+printf '[server]\nuse-ipv4=yes\nuse-ipv6=yes\nallow-interfaces=lan0\nenable-dbus=no\n[wide-area]\nenable-wide-area=no\n[publish]\npublish-hinfo=no\npublish-workstation=no\n' \
+  > "$lan/avahi.conf"
+sed 's/^avahi:\([^:]*\):[0-9]*:[0-9]*:/avahi:\1:0:0:/' /etc/passwd > "$lan/passwd"
+sed 's/^avahi:\([^:]*\):[0-9]*:/avahi:\1:0:/' /etc/group > "$lan/group"
+unshare -m sh -c '
+  exec 3</run/netns/lx
+  mount --bind "$1/passwd" /etc/passwd && mount --bind "$1/group" /etc/group &&
+    mount --bind "$1/services" /etc/avahi/services && mount -t tmpfs none /run && mkdir /run/avahi-daemon &&
+    exec nsenter --net=/proc/self/fd/3 avahi-daemon -f "$1/avahi.conf" --no-drop-root --no-chroot --no-rlimits' \
+  sh "$lan" >"$lan/avahi.log" 2>&1 &
+avahi_pid=$!
+for i in $(seq 1 50); do
+  [ "$(grep -c "successfully established" "$lan/avahi.log")" = 2 ] && break
+  sleep 0.2
+done
+[ "$(grep -c "successfully established" "$lan/avahi.log")" = 2 ] || fail "avahi did not announce: $(cat "$lan/avahi.log")"
+relay="ws://npub19gvc005p4zwlf6qldnd8yvpumyqcn4xkhedjwrfqs43udk27gkmqu9p3yl.fips"
+r=$(ip netns exec lc "$pay" find --relays "$relay" 2>&1) || fail "find on the local network: $r"
+echo "$r" | grep -q "^1 exit(s), from 0 of 1 relay(s), 1 announced on this network$" || fail "find: $r"
+echo "$r" | grep -q "^Kellerausgang ☕, said to be in AT: for the nodes its operator adds$" || fail "find: $r"
+echo "$r" | grep -q " (on this network)$" || fail "find: $r"
+echo "$r" | grep -q "forged\|in DE" && fail "A FORGED ANNOUNCEMENT WAS LISTED: $r"
+r=$(ip netns exec lc "$pay" find --relays "$relay" --no-lan 2>&1) && fail "find --no-lan listed: $r"
+echo "$r" | grep -q "no relay answered$" || fail "find --no-lan: $r"
+kill $avahi_pid; wait $avahi_pid 2>/dev/null || true
+ip netns del lx; ip netns del lc
+ok "an exit announced on the local network, as the script writes it for Avahi, is found there and checked; a forged one is not"
 echo PASS

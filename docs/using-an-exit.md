@@ -11,14 +11,14 @@ other systems fips runs on come later ([the client's design](client.md)).
 
 ## Set up
 
-1. **An exit that carries this node.** Exits that say so on Nostr are
-   listed by
+1. **An exit that carries this node.** Exits that say so on Nostr, or on
+   this local network, are listed by
 
    ```sh
    fips-exit-pay find                  # --country IE, --free or --paid to narrow it
    ```
 
-   with each one's npub. At an open exit nothing more is needed; at one
+   with each one's npub, those on this network marked so. At an open exit nothing more is needed; at one
    with an allow-list its operator adds this node's npub (`sudo fips-exit
    add npub1…` there); at a paid one this node buys a package ([Buying from
    a Linux node](buying-from-linux.md)).
@@ -379,9 +379,13 @@ anything but `EXIT`.
 
 - **An exit is found only where it published.** `fips-exit-pay find` asks
   the relays exits publish to by default (one on the mesh, which needs no
-  internet, and six public ones), or those named with `--relays`; an exit
-  that published elsewhere, or a relay this network does not reach, is not
-  listed. Its npub, from its operator or another device, does as well.
+  internet, and six public ones), or those named with `--relays`, and
+  listens for three seconds to this network, where an exit with
+  `ADVERT_MDNS=on` announces itself ([Being found](being-found.md#on-the-local-network));
+  an exit that published elsewhere, or a relay this network does not
+  reach, is not listed. Its npub, from its operator or another device,
+  does as well. Listening says on this network that something here looks
+  for exits; `--no-lan` leaves it out.
 - **The exit sees your traffic**, as any VPN server does: what is not
   encrypted end to end can be read and changed there, and so can the names
   you look up, unless `DNS` names another resolver.

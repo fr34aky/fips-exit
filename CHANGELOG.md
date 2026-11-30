@@ -7,6 +7,17 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- **Exits on the local network.** With `ADVERT_MDNS=on`, `fips-exit
+  advert` also announces the exit's signed advert by mDNS, through Avahi
+  (`_fips-exit._udp`), so that a client on the same network finds it
+  with no relay and no internet. `fips-exit-pay find` listens for three
+  seconds to the network it is on, checks what is announced as it checks
+  a relay's adverts, and marks those exits *on this network* (`--no-lan`
+  leaves the network out). [Being
+  found](https://github.com/fr34aky/fips-exit/blob/main/docs/being-found.md#on-the-local-network).
+
 ## [0.6.0] - 2026-11-30
 
 The client on OpenWrt routers: a package of its own, beside the tarballs,

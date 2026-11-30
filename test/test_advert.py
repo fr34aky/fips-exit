@@ -219,6 +219,76 @@ class Event(unittest.TestCase):
         self.assertNotEqual(again["sig"], e["sig"])
 
 
+class LocalNetwork(unittest.TestCase):
+    """The advert announced on the local network (ADVERT_MDNS=on), held to
+    the vector fips-exit-pay find is held to."""
+
+    with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "mdns.json")) as file:
+        VECTOR = json.load(file)
+
+    def test_the_txt_record_is_the_vectors(self):
+        event = self.VECTOR["event"]
+        again = x.build_event(KEY, event["tags"], event["created_at"], aux=ZERO)
+        self.assertEqual(again, event, "the vector's event is the script's")
+        txt = x.mdns_txt(event)
+        self.assertEqual(txt, self.VECTOR["txt"])
+        self.assertEqual(txt[:2], ["v=1", "npub=" + bech32("npub", bytes.fromhex(event["pubkey"]))])
+        # Each string fits one of TXT's (255 bytes), in ASCII; the pieces,
+        # in order, are the event.
+        self.assertTrue(all(len(t.encode()) <= 255 and t.isascii() for t in txt))
+        pieces = [t.split("=", 1) for t in txt[2:]]
+        self.assertEqual([k for k, _ in pieces], [f"e{i}" for i in range(len(pieces))])
+        self.assertGreater(len(pieces), 1)
+        self.assertEqual(json.loads("".join(v for _, v in pieces)), event)
+
+    def test_npub_is_what_is_read_back(self):
+        for key in (bytes(32), bytes(range(32)), b"\xff" * 32, KEY):
+            self.assertEqual(x.npub_of(key), bech32("npub", key))
+            self.assertEqual(x.bech32_key(x.npub_of(key), "npub"), key)
+
+    def test_avahis_file(self):
+        import xml.dom.minidom
+        txt = self.VECTOR["txt"]
+        text = x.avahi_service('An "exit" <&> here', txt)
+        doc = xml.dom.minidom.parseString(text)
+        self.assertEqual(doc.getElementsByTagName("name")[0].firstChild.data, 'An "exit" <&> here')
+        self.assertEqual(doc.getElementsByTagName("type")[0].firstChild.data, "_fips-exit._udp")
+        self.assertEqual(doc.getElementsByTagName("port")[0].firstChild.data, "0")
+        self.assertEqual([r.firstChild.data for r in doc.getElementsByTagName("txt-record")], txt)
+
+    def test_the_name_fits_a_label(self):
+        npub = x.npub_of(KEY)
+        self.assertEqual(x.mdns_name("", npub), "fips exit " + npub[:16])
+        self.assertEqual(x.mdns_name("Zürich ☕", npub), "Zürich ☕")
+        long = x.mdns_name("ü" * 40, npub)
+        self.assertLessEqual(len(long.encode()), 63)
+        self.assertTrue(long.startswith("ü" * 31))
+
+    def test_announced_and_taken_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = os.path.join(directory, "services", "fips-exit.service")
+            config = {"ADVERT_NAME": "Here"}
+            with unittest.mock.patch.object(x, "AVAHI_SERVICE", service):
+                # No Avahi: nothing written, and said.
+                written, why = x.mdns_announce(config, self.VECTOR["event"])
+                self.assertFalse(written)
+                self.assertIn("no Avahi here", why)
+                os.mkdir(os.path.dirname(service))
+                with unittest.mock.patch.object(x.subprocess, "run") as run:
+                    run.return_value.returncode = 0
+                    self.assertEqual(x.mdns_announce(config, self.VECTOR["event"]), (True, None))
+                    with open(service) as file:
+                        self.assertIn("<txt-record>e0=", file.read())
+                    self.assertEqual(oct(os.stat(service).st_mode & 0o777), "0o644")
+                    run.return_value.returncode = 3
+                    written, why = x.mdns_announce(config, self.VECTOR["event"])
+                    self.assertTrue(written)
+                    self.assertIn("avahi-daemon is not running", why)
+                self.assertEqual(os.listdir(os.path.dirname(service)), ["fips-exit.service"], "no file left half")
+                self.assertTrue(x.mdns_withdraw())
+                self.assertFalse(x.mdns_withdraw())
+
+
 class Relays(unittest.TestCase):
     NPUB = bech32("npub", x.schnorr_pubkey(KEY))
 
@@ -482,7 +552,48 @@ class Command(unittest.TestCase):
 
     def test_nothing_is_said_without_a_relay(self):
         self.configure(COUNTRY="DE")
-        self.assertEqual(self.run_advert(), (0, f"fips-exit: no advert: ADVERT_RELAYS is not set in {self.config}\n"))
+        self.assertEqual(
+            self.run_advert(),
+            (0, f"fips-exit: no advert: neither ADVERT_RELAYS nor ADVERT_MDNS=on is set in {self.config}\n"))
+
+    def test_on_the_local_network_alone_and_taken_back(self):
+        services = os.path.join(self.dir.name, "services")
+        os.mkdir(services)
+        service = os.path.join(services, "fips-exit.service")
+        saved = (x.AVAHI_SERVICE, x.subprocess.run)
+        self.addCleanup(lambda: (setattr(x, "AVAHI_SERVICE", saved[0]), setattr(x.subprocess, "run", saved[1])))
+        x.AVAHI_SERVICE = service
+        x.subprocess.run = lambda *a, **k: unittest.mock.Mock(returncode=0)
+        # No relay named: the advert goes to the local network only.
+        self.configure(ADVERT_MDNS="on", ADVERT_NAME="Here", COUNTRY="DE")
+        status, out = self.run_advert()
+        self.assertEqual((status, out), (0, "local network: announced (_fips-exit._udp, through Avahi)\n"))
+        with open(service) as file:
+            text = file.read()
+        self.assertIn("<name>Here</name>", text)
+        # What it carries is an advert, signed, that says what the config says.
+        import xml.dom.minidom
+        txt = [r.firstChild.data for r in xml.dom.minidom.parseString(text).getElementsByTagName("txt-record")]
+        event = json.loads("".join(t.split("=", 1)[1] for t in txt[2:]))
+        self.assertEqual(event["pubkey"], x.schnorr_pubkey(KEY).hex())
+        self.assertIn(["country", "DE"], event["tags"])
+        self.assertTrue(x.schnorr_verify(bytes.fromhex(event["id"]), bytes.fromhex(event["pubkey"]),
+                                         bytes.fromhex(event["sig"])))
+        # The exit stopped: taken back.
+        x.tun_present = lambda config: False
+        self.assertEqual(self.run_advert()[1], "fips-exit: no longer on the local network\n"
+                         "fips-exit: no advert: the exit is not running\n")
+        self.assertFalse(os.path.exists(service))
+        # Turned off: taken back too.
+        x.tun_present = lambda config: True
+        self.run_advert()
+        self.assertTrue(os.path.exists(service))
+        self.configure(ADVERT_MDNS="off")
+        self.assertIn("no longer on the local network (ADVERT_MDNS is off)", self.run_advert()[1])
+        self.assertFalse(os.path.exists(service))
+        # Neither on nor off.
+        self.configure(ADVERT_MDNS="yes")
+        self.assertEqual(self.run_advert()[0], "fips-exit: ADVERT_MDNS is on or off, not yes")
 
     def test_the_advert_says_what_the_config_says(self):
         relay = Relay(lambda e: [["OK", e["id"], True, ""]])

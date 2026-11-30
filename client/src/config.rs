@@ -10,6 +10,27 @@ use std::net::{IpAddr, Ipv4Addr};
 
 pub const DEFAULT_CONFIG: &str = "/etc/fips-exit/client.conf";
 
+/// What is carried (`MODE`).
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Mode {
+    /// Programs started with `run`, in a network namespace (the default).
+    Apps,
+    /// The whole machine: its own traffic, routed into the TUN, with fips's
+    /// own kept out by a mark (`machine.rs`).
+    Machine,
+}
+
+/// Who points the machine's names at the relay, in the whole machine's mode
+/// (`RESOLVER`).
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Resolver {
+    /// systemd-resolved, set up by `up` (the default).
+    Resolved,
+    /// Nobody: the relay listens on its address, and the machine's resolver
+    /// is pointed at it by whoever runs it.
+    None,
+}
+
 /// Where the carried programs' names are looked up (`DNS`).
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Dns {
@@ -47,6 +68,17 @@ pub struct Config {
     pub netns_etc: String,
     /// What `check` pings through the exit (`CHECK_TO`): a public address.
     pub check_to: IpAddr,
+    pub mode: Mode,
+    /// The whole machine's mode: with the tunnel down, nothing leaves
+    /// around it (`KILL_SWITCH`, on unless `off`).
+    pub kill_switch: bool,
+    /// fips's systemd unit (`FIPS_UNIT`), whose sockets the whole machine's
+    /// mode marks; empty where fips marks its sockets itself.
+    pub fips_unit: String,
+    /// fips's configuration (`FIPS_CONFIG`), read for a peer that fips
+    /// reaches without a name; empty to leave that to whoever runs it.
+    pub fips_config: String,
+    pub resolver: Resolver,
 }
 
 impl Config {
@@ -100,6 +132,11 @@ pub fn parse(text: &str) -> Result<Config, String> {
         fips_firewall: "/etc/fips/fips.nft".into(),
         netns_etc: "/etc/netns".into(),
         check_to: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+        mode: Mode::Apps,
+        kill_switch: true,
+        fips_unit: "fips.service".into(),
+        fips_config: "/etc/fips/fips.yaml".into(),
+        resolver: Resolver::Resolved,
     };
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -127,12 +164,43 @@ pub fn parse(text: &str) -> Result<Config, String> {
                     .ok_or_else(|| format!("CHECK_TO={value}: not a public address"))?;
             }
             "MODE" if !value.is_empty() => match value {
-                "apps" => {}
-                "machine" | "network" => {
+                "apps" => config.mode = Mode::Apps,
+                "machine" => config.mode = Mode::Machine,
+                "network" => {
                     return Err(format!("MODE={value}: not yet; it comes with a later phase (docs/client.md)"));
                 }
                 _ => return Err(format!("MODE={value}: neither apps, machine nor network")),
             },
+            "KILL_SWITCH" if !value.is_empty() => {
+                config.kill_switch = match value {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("KILL_SWITCH={value}: on or off")),
+                }
+            }
+            "FIPS_UNIT" => {
+                // A unit's name: what systemctl takes, and the last part of
+                // the cgroup's path.
+                let ok = value.is_empty()
+                    || (value.len() <= 128
+                        && value.ends_with(".service")
+                        && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"@._-:".contains(&b))
+                        && !value.starts_with(['-', '.']));
+                if !ok {
+                    return Err(format!("FIPS_UNIT={value}: not the name of a service (fips.service)"));
+                }
+                config.fips_unit = value.into();
+            }
+            "FIPS_CONFIG" => {
+                config.fips_config = if value.is_empty() { String::new() } else { absolute_path(key, value)? }
+            }
+            "RESOLVER" if !value.is_empty() => {
+                config.resolver = match value {
+                    "resolved" => Resolver::Resolved,
+                    "none" => Resolver::None,
+                    _ => return Err(format!("RESOLVER={value}: resolved or none")),
+                }
+            }
             "NETNS" if !value.is_empty() => {
                 // A file name under /run/netns.
                 let ok = value.len() <= 64
@@ -184,6 +252,11 @@ pub fn parse(text: &str) -> Result<Config, String> {
             }
             _ => {}
         }
+    }
+    if config.mode == Mode::Machine && config.dns != Dns::Exit && config.resolver == Resolver::Resolved {
+        return Err("DNS=<address> is for the apps' mode: the whole machine's names go to the exit's resolver \
+                    (DNS=exit), or to whatever its resolver is pointed at with RESOLVER=none"
+            .into());
     }
     Ok(config)
 }
@@ -243,7 +316,9 @@ mod tests {
 
     #[test]
     fn mode_and_dns() {
-        assert!(parse("MODE=machine\n").unwrap_err().contains("later phase"));
+        assert!(parse("MODE=network\n").unwrap_err().contains("later phase"));
+        assert_eq!(parse("MODE=machine\n").unwrap().mode, Mode::Machine);
+        assert_eq!(parse("").unwrap().mode, Mode::Apps);
         assert!(parse("MODE=vpn\n").unwrap_err().contains("neither"));
         assert_eq!(parse("DNS=9.9.9.9\n").unwrap().dns, Dns::Server("9.9.9.9".parse().unwrap()));
         assert_eq!(parse("DNS=2620:fe::fe\n").unwrap().dns, Dns::Server("2620:fe::fe".parse().unwrap()));
@@ -254,5 +329,28 @@ mod tests {
         assert_eq!(parse("CHECK_TO=9.9.9.9\n").unwrap().check_to, "9.9.9.9".parse::<IpAddr>().unwrap());
         assert!(parse("CHECK_TO=10.0.0.1\n").unwrap_err().contains("not a public address"));
         assert!(parse("CHECK_TO=one\n").unwrap_err().contains("not a public address"));
+    }
+
+    #[test]
+    fn the_whole_machine() {
+        let c = parse("MODE=machine\n").unwrap();
+        assert!(c.kill_switch);
+        assert_eq!((c.fips_unit.as_str(), c.fips_config.as_str()), ("fips.service", "/etc/fips/fips.yaml"));
+        assert_eq!(c.resolver, Resolver::Resolved);
+        assert!(!parse("KILL_SWITCH=off\n").unwrap().kill_switch);
+        assert!(parse("KILL_SWITCH=no\n").unwrap_err().contains("on or off"));
+        assert_eq!(parse("FIPS_UNIT=fips@mesh.service\n").unwrap().fips_unit, "fips@mesh.service");
+        assert_eq!(parse("FIPS_UNIT=\n").unwrap().fips_unit, "");
+        for bad in ["fips", "fips.service;x", "../fips.service", "-x.service", "a b.service"] {
+            assert!(parse(&format!("FIPS_UNIT={bad}\n")).unwrap_err().contains("not the name of a service"), "{bad}");
+        }
+        assert_eq!(parse("FIPS_CONFIG=\n").unwrap().fips_config, "");
+        assert!(parse("FIPS_CONFIG=fips.yaml\n").unwrap_err().contains("not an absolute path"));
+        assert_eq!(parse("RESOLVER=none\n").unwrap().resolver, Resolver::None);
+        assert!(parse("RESOLVER=dnsmasq\n").unwrap_err().contains("resolved or none"));
+        // Names of the whole machine go to the exit's resolver, unless its
+        // resolver is someone else's to point.
+        assert!(parse("MODE=machine\nDNS=9.9.9.9\n").unwrap_err().contains("apps' mode"));
+        assert!(parse("MODE=machine\nDNS=9.9.9.9\nRESOLVER=none\n").is_ok());
     }
 }

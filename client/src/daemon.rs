@@ -222,6 +222,9 @@ pub(crate) struct State {
     own4: [u8; 4],
     fips_ports: Vec<u16>,
     pub(crate) counters: Counters,
+    mode: crate::config::Mode,
+    /// What the whole machine's mode found, kept by its thread.
+    kept: Arc<crate::machine::Kept>,
 }
 
 impl State {
@@ -374,7 +377,7 @@ fn status_text(state: &State) -> String {
          last_from_exit={}\nlast_to_exit={}\nnot_from_exit={}\nfrom_exit_malformed={}\nfrom_exit_not_to_us={}\n\
          from_exit_blocked_source={}\nfrom_exit_blocked_icmp_error={}\ntun_write_failed={}\n\
          tun_malformed={}\ntun_not_ours={}\ntun_link_local={}\ntun_fips_port={}\nsend_failed={}\n\
-         relay_queries={}\nrelay_answers={}\nrelay_dropped={}\nupdated={}\n",
+         relay_queries={}\nrelay_answers={}\nrelay_dropped={}\nmode={}\nfips_marked={}\nlan={}\nupdated={}\n",
         std::process::id(),
         Ipv6Addr::from(state.exit()),
         state.exit_npub().unwrap_or_default(),
@@ -400,6 +403,16 @@ fn status_text(state: &State) -> String {
         n(&c.relay_queries),
         n(&c.relay_answers),
         n(&c.relay_dropped),
+        match state.mode {
+            crate::config::Mode::Apps => "apps",
+            crate::config::Mode::Machine => "machine",
+        },
+        match state.kept.fips_marked.load(Ordering::Relaxed) {
+            1 => "yes",
+            2 => "no",
+            _ => "",
+        },
+        state.kept.lan.lock().unwrap_or_else(|e| e.into_inner()),
         unix_now(),
     )
 }
@@ -453,6 +466,8 @@ pub fn run(config_path: String) -> Result<(), String> {
         own4: inner_ipv4(&own6),
         fips_ports: config.fips_ports.clone(),
         counters: Counters::default(),
+        mode: config.mode,
+        kept: Arc::default(),
     });
     eprintln!(
         "fips-exit-client: {} ⇄ {} as {} and {}, through the exit {}",
@@ -464,8 +479,19 @@ pub fn run(config_path: String) -> Result<(), String> {
     );
 
     if config.dns == crate::config::Dns::Exit {
-        crate::relay::spawn(state.clone(), format!("/run/netns/{}", config.netns))
-            .map_err(|e| format!("the DNS relay: {e}"))?;
+        let listen = match config.mode {
+            crate::config::Mode::Apps => crate::relay::Listen::Namespace(format!("/run/netns/{}", config.netns)),
+            crate::config::Mode::Machine => crate::relay::Listen::Address(
+                std::net::SocketAddrV4::new(crate::machine::RELAY, 53),
+                crate::machine::DNS_LINK.into(),
+            ),
+        };
+        crate::relay::spawn(state.clone(), listen).map_err(|e| format!("the DNS relay: {e}"))?;
+    }
+    if config.mode == crate::config::Mode::Machine {
+        // What `up` set up, kept: fips's mark, the LAN, reverse paths, DNS.
+        let (config, kept, own6) = (config.clone(), state.kept.clone(), Ipv6Addr::from(state.own6));
+        std::thread::spawn(move || crate::machine::keep(config, own6, kept));
     }
     for (socket, proto) in [(socket4.as_raw_fd(), PROTO_IPV4), (socket6.as_raw_fd(), PROTO_IPV6)] {
         let state = state.clone();

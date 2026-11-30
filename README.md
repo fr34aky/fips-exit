@@ -23,7 +23,8 @@ The client is [fips2go](https://github.com/fr34aky/fips2go) on a phone
   `fips-exit-pay`: the exits that advertise on Nostr, and packages at the
   paid ones.
 - **Uses an exit from a Linux node**: the programs you start through it go
-  out there, `fips-exit-client`; the rest keep the machine's own connection.
+  out there, `fips-exit-client`, and the rest keep the machine's own
+  connection; or the whole machine does, with a kill switch.
 
 ## Quick start
 
@@ -92,7 +93,7 @@ has the rest.
 | [Being found](docs/being-found.md) | the advert on Nostr |
 | [Selling access](docs/selling-access.md) | the payment service: packages for tokens, Lightning and bitcoin, the wallet, packages given away |
 | [Paying as it goes](docs/channels.md) | payment channels, on the exit's side |
-| [Using an exit from Linux](docs/using-an-exit.md) | `fips-exit-client`: programs through an exit, their names, what gets in |
+| [Using an exit from Linux](docs/using-an-exit.md) | `fips-exit-client`: programs or the whole machine through an exit, their names, what gets in |
 | [Buying from a Linux node](docs/buying-from-linux.md) | `fips-exit-pay`, by package and by channel |
 | [Accounts and paid mode](docs/accounts.md) | the daemon's accounts and control socket, and what paid mode changes on the machine |
 | [How it works](docs/how-it-works.md) | the tunnel, the addresses, and packet sizes |

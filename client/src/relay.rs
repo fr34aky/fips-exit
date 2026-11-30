@@ -2,7 +2,10 @@
 //!
 //! The programs in the namespace have one resolver, `127.0.0.1` there
 //! (`resolv.conf`, which `up` writes). A thread of the daemon enters the
-//! namespace and listens on port 53 there; what it hears it sends to port
+//! namespace and listens on port 53 there. In the whole machine's mode it
+//! listens on an address of the node's own instead, on a dummy link `up`
+//! makes for it (`machine.rs`), which systemd-resolved sends every name to.
+//! What it hears it sends to port
 //! 53 of the exit's fips address from a socket of this node's own, outside
 //! the namespace and bound to the node's fips address, so that the exit
 //! knows who asks, and answers its own client only. The answer goes back to
@@ -21,7 +24,7 @@
 use crate::daemon::State;
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -93,7 +96,50 @@ fn enter(_path: &str) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "no namespaces on this system yet"))
 }
 
-pub fn spawn(state: Arc<State>, netns: String) -> io::Result<()> {
+/// Where the relay listens.
+pub enum Listen {
+    /// On `127.0.0.1:53` in the namespace at this path (the apps' mode).
+    Namespace(String),
+    /// On this address of the node's own, which is on this link (the whole
+    /// machine's mode).
+    Address(SocketAddrV4, String),
+}
+
+impl std::fmt::Display for Listen {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Listen::Namespace(path) => write!(f, "in {path}"),
+            Listen::Address(addr, link) => write!(f, "on {addr} ({link})"),
+        }
+    }
+}
+
+/// Where it listens now, as something that changes when it is made again:
+/// the namespace's file, or the link's index.
+fn place(listen: &Listen) -> Option<(u64, u64)> {
+    match listen {
+        Listen::Namespace(path) => identity(path),
+        Listen::Address(_, link) => {
+            let name = std::ffi::CString::new(link.as_str()).ok()?;
+            let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+            (index != 0).then_some((u64::from(index), 0))
+        }
+    }
+}
+
+fn bind(listen: &Listen) -> io::Result<UdpSocket> {
+    let socket = match listen {
+        Listen::Namespace(path) => {
+            enter(path)?;
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 53))?
+        }
+        Listen::Address(addr, _) => UdpSocket::bind(addr)?,
+    };
+    socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+    Ok(socket)
+}
+
+pub fn spawn(state: Arc<State>, listen: Listen) -> io::Result<()> {
     // Made here, before any thread enters the namespace: this socket stays
     // in the node's own, where the mesh is.
     let upstream = UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::from(state.own6), 0, 0, 0))?;
@@ -110,31 +156,31 @@ pub fn spawn(state: Arc<State>, netns: String) -> io::Result<()> {
             let mut said = false;
             let mut buf = vec![0u8; BUFFER];
             loop {
-                let now_there = identity(&netns);
+                let now_there = place(&listen);
                 if now_there.is_none() || now_there != entered {
                     *listener.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     entered = None;
-                    // Looked for often: `up` makes the namespace just after
-                    // the daemon starts, and is done a moment later, when
-                    // what runs there may ask at once.
+                    // Looked for often: `up` makes the namespace (or the
+                    // link) just after the daemon starts, and is done a
+                    // moment later, when what runs there may ask at once.
                     let Some(there) = now_there else {
                         std::thread::sleep(Duration::from_millis(100));
                         continue;
                     };
-                    let bound = enter(&netns).and_then(|()| {
-                        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 53))?;
-                        socket.set_read_timeout(Some(Duration::from_secs(1)))?;
-                        Ok(socket)
-                    });
-                    match bound {
+                    match bind(&listen) {
                         Ok(socket) => {
                             *listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(socket));
                             entered = Some(there);
                             said = false;
                         }
+                        // The link is there, its address not yet: a moment.
+                        Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
                         Err(e) => {
                             if !said {
-                                eprintln!("fips-exit-client: the DNS relay in {netns}: {e} (trying again)");
+                                eprintln!("fips-exit-client: the DNS relay {listen}: {e} (trying again)");
                                 said = true;
                             }
                             std::thread::sleep(Duration::from_secs(1));

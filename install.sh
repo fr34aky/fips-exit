@@ -63,6 +63,7 @@ if [ "${1:-}" = client ]; then
   echo "  sudo systemctl enable --now fips-exit-client"
   echo "  sudo fips-exit-client check"
   echo "  fips-exit-client run -- <program>"
+  echo "Or the whole machine: MODE=machine in /etc/fips-exit/client.conf (docs/using-an-exit.md)"
   echo "What an exit costs: fips-exit-pay terms <the exit's npub>"
   [ -z "$features" ] || echo "Paying by channel: fips-exit-pay channel <the exit's npub> open --token-file <file>"
   exit 0

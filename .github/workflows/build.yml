@@ -113,3 +113,22 @@ jobs:
           # programs; the test is `unshare -Urnm`, as the README documents it.
           sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
           unshare -Urnm test/netns.sh
+
+  # What only root can try, on a machine with systemd (test/machine-root.sh):
+  # fips's sockets marked by the BPF program from a unit's ExecStartPre=,
+  # beside systemd's own programs, and the unit not started without it; the
+  # whole machine's check of that mark; and systemd-resolved sending the
+  # machine's names to the relay (systemd 255 here: the dummy link's own
+  # settings). A stand-in takes fips's place; no route is touched.
+  as-root:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, 2026-07-17
+
+      - name: the whole machine's mark and names, as root (test/machine-root.sh)
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p fips-exit-client
+          tests=$(cargo test --locked -p fips-exit-client --no-run --message-format=json \
+            | python3 -c 'import json, sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")][-1])')
+          sudo test/machine-root.sh "$tests"

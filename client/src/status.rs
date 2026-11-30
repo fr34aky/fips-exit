@@ -30,10 +30,21 @@ pub fn read(path: &str) -> Option<HashMap<String, String>> {
 pub fn show(config: &Config) -> Result<(), String> {
     let namespace = Path::new(&crate::up::netns_path(config)).exists();
     let alive = crate::up::daemon_alive(config);
+    let machine = config.mode == crate::config::Mode::Machine;
     let Some(s) = read(&config.status).filter(|_| alive) else {
         println!("The daemon is not running (no fresh {}).", config.status);
         if namespace {
             println!("Its namespace {} is there, with no way out until the daemon is back.", config.netns);
+        }
+        if crate::machine::is_up() {
+            println!(
+                "The whole machine's routes are set up{}: sudo fips-exit-client down takes them away.",
+                if config.kill_switch {
+                    ", and nothing leaves this machine around the exit until it is back"
+                } else {
+                    ""
+                }
+            );
         }
         return Err("not running".into());
     };
@@ -47,11 +58,30 @@ pub fn show(config: &Config) -> Result<(), String> {
         s.get("inner_ipv4").map_or("?", |v| v),
         s.get("inner_ipv6").map_or("?", |v| v)
     );
-    println!(
-        "Namespace {}: {}.",
-        config.netns,
-        if namespace { "there (fips-exit-client run -- <program>)" } else { "NOT THERE: fips-exit-client up" }
-    );
+    if machine {
+        println!(
+            "The whole machine: {}{}.",
+            if crate::machine::is_up() { "through the exit" } else { "NOT SET UP: sudo fips-exit-client up" },
+            if config.kill_switch { ", and nothing else while the tunnel is down" } else { " (KILL_SWITCH=off)" }
+        );
+        match s.get("fips_marked").map(String::as_str) {
+            Some("yes") => println!("fips's own traffic: marked, and kept out of the tunnel."),
+            Some("no") => println!(
+                "fips's own traffic: NOT MARKED, so no route into the tunnel until it is \
+                 (journalctl -u fips-exit-client says why)."
+            ),
+            _ => {}
+        }
+        if let Some(lan) = s.get("lan") {
+            println!("The LAN, reached directly: {}.", if lan.is_empty() { "none" } else { lan });
+        }
+    } else {
+        println!(
+            "Namespace {}: {}.",
+            config.netns,
+            if namespace { "there (fips-exit-client run -- <program>)" } else { "NOT THERE: fips-exit-client up" }
+        );
+    }
     println!(
         "Sent to the exit {} in {} packets; received {} in {} packets.",
         shown_bytes(n("to_exit_bytes")),

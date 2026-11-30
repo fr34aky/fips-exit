@@ -1108,9 +1108,15 @@ ok "nothing is lost when the daemon or the payment service starts again"
 # device is put in by itself alone, with the key, and can always take itself
 # out.
 http_post() { # netns path json -> status, then the body
+  # Each step may wait 90 s, as fips-exit-pay's own purchases do: an order
+  # waits for the mint's turn, which the service's background work (paying
+  # out, invoices it watches, open orders) holds for seconds at a time, on
+  # a busy runner longer than 4 s, and longer still just after a start.
+  # Every use here expects an answer, so the wait costs nothing when it
+  # comes.
   ip netns exec "$1" python3 -c '
 import http.client, sys
-c = http.client.HTTPConnection(sys.argv[1], 5170, timeout=4)
+c = http.client.HTTPConnection(sys.argv[1], 5170, timeout=90)
 try:
     c.request("POST", sys.argv[2], body=sys.argv[3], headers={"Host": sys.argv[4], "Content-Type": "application/json"})
     r = c.getresponse(); print(r.status); sys.stdout.write(r.read().decode())
@@ -1281,7 +1287,8 @@ print(d["key"])' $via) || fail "the key: $r"
 ip netns exec c1 python3 -c '
 import http.client, sys
 def post(origin):
-    c = http.client.HTTPConnection(sys.argv[1], 5170, timeout=4)
+    # As http_post: an invoice waits for the turn of the mint.
+    c = http.client.HTTPConnection(sys.argv[1], 5170, timeout=90)
     c.request("POST", "/buy", body="package=tiny&method=bolt11",
               headers={"Host": sys.argv[2], "Content-Type": "application/x-www-form-urlencoded", "Origin": origin})
     r = c.getresponse()
@@ -1308,7 +1315,9 @@ more=$(printf '%s' "$r" | tail -n +2 | python3 -c 'import json, sys; print(json.
 lost=$("$here/fips-exit" wallet token 4 2>/dev/null) || fail "a second token"
 name=$("$here/fips-exit" wallet tokens | awk 'NR == 1 { print $1 }')
 "$here/fips-exit" wallet take-back "$name" | grep -q "^4 sat are the wallet's again" || fail "taking a token back"
-[ "$(status_of "$(http_post c3 /v1/orders "{\"package\": \"tiny\", \"token\": \"$lost\"}")")" != 200 ] || fail "A TOKEN THAT WAS TAKEN BACK BOUGHT SOMETHING"
+r=$(status_of "$(http_post c3 /v1/orders "{\"package\": \"tiny\", \"token\": \"$lost\"}")")
+[ "$r" = 200 ] && fail "A TOKEN THAT WAS TAKEN BACK BOUGHT SOMETHING"
+[ "$r" = unreachable ] && fail "a token that was taken back: the service did not answer"
 # An invoice is paid out of the wallet, once, and what it cost is written down.
 invoice=$("$mint" invoice 5) || fail "no invoice to pay"
 "$here/fips-exit" wallet pay "$invoice" --yes > "$FIPS_EXIT_DIR/pay.out" 2>&1 || fail "paying an invoice out of the wallet: $(cat "$FIPS_EXIT_DIR/pay.out")"

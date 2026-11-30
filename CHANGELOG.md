@@ -11,10 +11,14 @@ its version, and that section becomes the release's notes
 
 A network behind a router: with `MODE=network`, a Linux router that runs
 fips sends what it forwards from the interfaces in `NETWORK_IF` through
-the exit, and its own traffic by its own connection. To upgrade, install
-0.5.0 (`./install.sh client`, which installs the new unit too) and restart
-the client (`sudo systemctl restart fips-exit-client`). The apps' and
-the whole machine's modes change only as Changed and Fixed say.
+the exit, and its own traffic by its own connection. To upgrade a client,
+install 0.5.0 (`./install.sh client`, which installs the new unit too; a
+node installed with payment channels runs `./install.sh client channels`
+from a checkout of `v0.5.0` again, since the release's `fips-exit-pay` has
+none) and restart the client (`sudo systemctl restart fips-exit-client`).
+The apps' and the whole machine's modes change only as Changed and Fixed
+say. An exit (`fips-exitd`, the payment service) is unchanged: nothing to
+do there.
 
 ### Added
 
@@ -27,13 +31,16 @@ the whole machine's modes change only as Changed and Fixed say.
   the exit's resolver. They reach the router's other networks only
   where `LAN_ACCESS` says so, and, with the kill switch, nothing while the
   tunnel is down. [Using an exit from
-  Linux](docs/using-an-exit.md#a-network-behind-a-router). OpenWrt's
-  package comes next.
+  Linux](https://github.com/fr34aky/fips-exit/blob/v0.5.0/docs/using-an-exit.md#a-network-behind-a-router).
+  OpenWrt's package comes next.
 
 ### Changed
 
-- The client's rules are written down as they are added, and only those
-  are taken away: a rule of someone else's at the same priority stays.
+- The client's rules are written down as they are added, and only the
+  client's own are taken away: those written down, and the whole
+  machine's as 0.4 made them (written down nowhere), which a rule of
+  someone else's can only match by being the same rule. A different rule
+  at the same priority stays.
 - The unit runs `fips-exit-client stopped` when it stops
   (`ExecStopPost=`): it changes something only for a network with
   `KILL_SWITCH=off`, whose DNS then goes to the servers the devices ask.

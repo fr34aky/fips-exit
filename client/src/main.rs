@@ -8,8 +8,10 @@
 //! chooses another exit (`choose.rs`); `check` says what of the way through
 //! it works (`check.rs`). With `MODE=machine`, `up` routes the whole
 //! machine through the exit instead (`machine.rs`), with fips's sockets
-//! kept out of it by a mark that `mark-fips` puts on them (`bpf.rs`). So
-//! far for Linux; a network behind a router comes with a later phase.
+//! kept out of it by a mark that `mark-fips` puts on them (`bpf.rs`); with
+//! `MODE=network`, on a router, what it forwards from `NETWORK_IF`
+//! (`network.rs`), whose rules both modes keep with `rules.rs`. So far for
+//! Linux; OpenWrt's package comes with phase 5's second half.
 
 use std::ffi::OsString;
 
@@ -29,13 +31,14 @@ mod up;
 const USAGE: &str = "usage: fips-exit-client <command> [--config FILE]   (default /etc/fips-exit/client.conf)\n\
   --version               the release it came with\n\
   daemon                  the tunnel to the exit, and its DNS relay (the service runs it)\n\
-  up                      the namespace the carried programs run in, or with MODE=machine the\n\
-                          whole machine's routes, firewall and DNS (the service runs it)\n\
+  up                      the namespace the carried programs run in; with MODE=machine the\n\
+                          whole machine's routes, firewall and DNS; with MODE=network, on a\n\
+                          router, those of the devices behind NETWORK_IF (the service runs it)\n\
   run -- <program> ...    a program in that namespace, through the exit (as yourself)\n\
   status                  what the daemon counted\n\
   use <npub>              go through this exit: written into the config, and the daemon told\n\
   check                   what of the way through the exit works\n\
-  down                    take away what up set up, either mode (stop the service first)\n\
+  down                    take away what up set up, any mode (stop the service first)\n\
   stopped                 the unit's ExecStopPost=: with MODE=network and KILL_SWITCH=off, the devices' DNS to the router's resolver\n\
   mark-fips <unit>        fips's sockets marked, from the unit's ExecStartPre= (up writes it)";
 

@@ -823,7 +823,10 @@ repository's release workflow beside the exit's tarballs:
   up and `stopped` are not run there (the daemon's `--up` is), and no real
   router has run them yet. Tried on 24.10 and 25.12; 22.03 and 23.05 have
   fw4 too and are not tried; before 22.03 there is no fw4, and the package
-  does not install. No MIPS routers, as fips has none.
+  does not install. No MIPS routers, as fips has none; and of aarch64's
+  targets only `aarch64_cortex-a53`, as fips's: the Raspberry Pi 4 and 5
+  (`-a72`, `-a76`) would run the same binaries, under a package of their
+  architecture's that is not built yet.
 - On OpenWrt, a device of `NETWORK_IF` whose interface was down when fw4
   last loaded is in no zone fw4 knows: no forwarding for it until the
   interface comes up and the service runs `up` again. Where fw4 is not

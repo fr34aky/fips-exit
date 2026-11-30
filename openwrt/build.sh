@@ -119,11 +119,12 @@ ipk)
 	pack "$file" "$work/ipk" ./debian-binary ./control.tar.gz ./data.tar.gz
 	;;
 apk)
-	# apk's versions: X.Y.Z-r0, a release candidate X.Y.Z_rcN-r0.
+	# apk's versions: X.Y.Z-r0, a pre-release X.Y.Z_rcN-r0 (alpha, beta,
+	# pre and rc are the suffixes apk knows).
 	core=${version%%-*}
 	case "$version" in
-	*-rc*) pre=$(echo "${version#*-}" | tr -d .); apk_version="${core}_${pre}-r0" ;;
-	*-*) echo "openwrt/build.sh: apk has no version for $version" >&2; exit 1 ;;
+	*-alpha* | *-beta* | *-pre* | *-rc*) pre=$(echo "${version#*-}" | tr -d .); apk_version="${core}_${pre}-r0" ;;
+	*-*) echo "openwrt/build.sh: apk has no version for $version (alpha, beta, pre or rc)" >&2; exit 1 ;;
 	*) apk_version="$core-r0" ;;
 	esac
 	apk=${APK:-apk}

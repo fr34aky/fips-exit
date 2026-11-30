@@ -214,8 +214,10 @@ relay a name. `down` takes it all away, as for the other modes.
 A router that runs fips's OpenWrt package gets the client as a package of
 its own, in each release beside the tarballs: an `.ipk` for OpenWrt 24.10
 and an `.apk` for 25.12, for `x86_64` and `aarch64_cortex-a53` routers
-(GL.iNet's MT3000 and MT6000, the Raspberry Pi 3 to 5, and others), as
-fips is packaged. It holds `fips-exit-client` and `fips-exit-pay`, and does
+(GL.iNet's MT3000 and MT6000, the Raspberry Pi 3, and others), as fips is
+packaged. Other aarch64 targets, the Raspberry Pi 4 and 5 among them
+(`aarch64_cortex-a72`, `-a76`), have no package yet: opkg and apk refuse
+another architecture's. It holds `fips-exit-client` and `fips-exit-pay`, and does
 a network's mode only: a router carries devices, not programs.
 
 ```sh

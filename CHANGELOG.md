@@ -14,12 +14,12 @@ its version, and that section becomes the release's notes
   the programs `run` starts. fips's own sockets carry a mark from their
   creation, put there by a BPF program that `fips-exit-client mark-fips`
   attaches from a drop-in on `fips.service` (fips does not start without
-  it), and keep the machine's connection; so do the mesh and the LAN,
-  which is the networks of the machine's private addresses, followed as
-  they change, and never routes a DHCP server hands out (TunnelVision).
-  Everything else is routed into the tunnel, with a blackhole behind it
-  and a firewall that drops what would leave around the exit, DNS to the
-  LAN too: nothing leaves while the tunnel is down (`KILL_SWITCH=off` for
+  it), and keep the machine's connection; so do the private networks
+  (RFC 1918, link-local, unique-local with the mesh), which no exit
+  carries. Everything else, the public internet, is routed into the
+  tunnel, never by routes a DHCP server hands out (TunnelVision), with a
+  blackhole behind it and a firewall that drops what would leave around
+  the exit, DNS to the LAN too: nothing leaves while the tunnel is down (`KILL_SWITCH=off` for
   the machine's own connection meanwhile). systemd-resolved sends every
   name to the relay, through a delegate (systemd 258 and later) or the
   relay's own dummy interface. Refused at a node that is an exit, and

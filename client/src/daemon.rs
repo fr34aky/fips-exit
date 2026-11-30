@@ -224,7 +224,7 @@ pub(crate) struct State {
     pub(crate) counters: Counters,
     mode: crate::config::Mode,
     /// What the whole machine's mode found, kept by its thread.
-    kept: Arc<crate::machine::Kept>,
+    pub(crate) kept: Arc<crate::machine::Kept>,
 }
 
 impl State {
@@ -377,7 +377,7 @@ fn status_text(state: &State) -> String {
          last_from_exit={}\nlast_to_exit={}\nnot_from_exit={}\nfrom_exit_malformed={}\nfrom_exit_not_to_us={}\n\
          from_exit_blocked_source={}\nfrom_exit_blocked_icmp_error={}\ntun_write_failed={}\n\
          tun_malformed={}\ntun_not_ours={}\ntun_link_local={}\ntun_fips_port={}\nsend_failed={}\n\
-         relay_queries={}\nrelay_answers={}\nrelay_dropped={}\nmode={}\nfips_marked={}\nlan={}\nupdated={}\n",
+         relay_queries={}\nrelay_answers={}\nrelay_dropped={}\nmode={}\nfips_marked={}\nupdated={}\n",
         std::process::id(),
         Ipv6Addr::from(state.exit()),
         state.exit_npub().unwrap_or_default(),
@@ -412,7 +412,6 @@ fn status_text(state: &State) -> String {
             2 => "no",
             _ => "",
         },
-        state.kept.lan.lock().unwrap_or_else(|e| e.into_inner()),
         unix_now(),
     )
 }
@@ -490,8 +489,8 @@ pub fn run(config_path: String) -> Result<(), String> {
     }
     if config.mode == crate::config::Mode::Machine {
         // What `up` set up, kept: fips's mark, the LAN, reverse paths, DNS.
-        let (config, kept, own6) = (config.clone(), state.kept.clone(), Ipv6Addr::from(state.own6));
-        std::thread::spawn(move || crate::machine::keep(config, own6, kept));
+        let (config, state) = (config.clone(), state.clone());
+        std::thread::spawn(move || crate::machine::keep(config, state));
     }
     for (socket, proto) in [(socket4.as_raw_fd(), PROTO_IPV4), (socket6.as_raw_fd(), PROTO_IPV6)] {
         let state = state.clone();

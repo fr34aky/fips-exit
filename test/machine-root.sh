@@ -27,7 +27,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 client="$here/target/release/fips-exit-client"
 [ -x "$client" ] || { echo "build the client first: cargo build --release -p fips-exit-client"; exit 1; }
 dir=$(mktemp -d)
-chmod 755 "$dir"
+chmod 777 "$dir"   # the stand-in runs as nobody
 unit=fips-exit-test-standin.service
 cleanup() {
   systemctl stop "$unit" 2>/dev/null || true
@@ -60,10 +60,17 @@ Description=fips-exit test: a stand-in for fips, whose sockets say their mark
 # systemd's own programs on the same cgroup, beside the client's.
 IPAccounting=yes
 IPAddressAllow=any
+# Sandboxed as a hardened fips would be, which mark-fips (+) is not: as
+# nobody, no capabilities, and no bpf() in its system calls.
+User=nobody
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
 ExecStart=/usr/bin/python3 $dir/standin.py $dir/marks
 UNIT
 mkdir -p "/etc/systemd/system/$unit.d"
-dropin() { printf '[Service]\nExecStartPre=%s mark-fips %s\n' "$client" "$1" > "/etc/systemd/system/$unit.d/fips-exit-client.conf"; systemctl daemon-reload; }
+# The drop-in as up writes it (machine.rs, dropin_text).
+dropin() { printf '[Service]\nExecStartPre=+%s mark-fips %s\n' "$client" "$1" > "/etc/systemd/system/$unit.d/fips-exit-client.conf"; systemctl daemon-reload; }
 wait_marks() { for _ in $(seq 50); do [ -s "$dir/marks" ] && return 0; sleep 0.1; done; return 1; }
 want="0x10000000 0x10000000 0x10000000 0x10000000"
 
@@ -76,7 +83,7 @@ wait_marks || fail "the stand-in did not start: $(systemctl status "$unit" --no-
 rm "$dir/marks"
 systemctl restart "$unit"
 wait_marks && [ "$(cat "$dir/marks")" = "$want" ] || fail "after a restart: $(cat "$dir/marks" 2>/dev/null)"
-ok "every socket of the unit carries the mark from its creation, beside systemd's own programs, again after a restart; others do not"
+ok "every socket of a sandboxed unit carries the mark from its creation, beside systemd's own programs, again after a restart; others do not"
 
 FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact machine::tests::root_fips_marked --test-threads=1 >/dev/null \
   || fail "fips_marked: $(FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact machine::tests::root_fips_marked 2>&1 | tail -20)"

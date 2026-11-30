@@ -72,9 +72,10 @@ pub fn show(config: &Config) -> Result<(), String> {
             ),
             _ => {}
         }
-        if let Some(lan) = s.get("lan") {
-            println!("The LAN, reached directly: {}.", if lan.is_empty() { "none" } else { lan });
-        }
+        println!(
+            "Private networks, reached directly, as no exit carries them: {}.",
+            crate::machine::PRIVATE4.iter().chain(&crate::machine::PRIVATE6).copied().collect::<Vec<_>>().join(", ")
+        );
     } else {
         println!(
             "Namespace {}: {}.",

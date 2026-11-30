@@ -13,20 +13,19 @@
 //! - **A routing table of its own** ([`ROUTE_TABLE`]): a default route for
 //!   each family into the TUN, and a blackhole behind them.
 //! - **The rules**, in order: what carries the mark, to the main table;
-//!   the mesh (`fd00::/8`) and IPv6's link-local addresses, to the main
-//!   table; the LAN, to the main table; everything else, to the table of
-//!   its own. The LAN is the host's connected prefixes that lie within the
-//!   private ranges, kept in step with its addresses by the daemon: not
-//!   the main table's routes in general, which a hostile DHCP server can
-//!   fill (TunnelVision, CVE-2024-3661).
+//!   the private networks ([`PRIVATE4`], [`PRIVATE6`]: RFC 1918, link-local,
+//!   unique-local with the mesh in it), to the main table, since no exit
+//!   carries them; everything else, the public internet, to the table of
+//!   its own. Never the main table's routes to public addresses, which a
+//!   hostile DHCP server can fill (TunnelVision, CVE-2024-3661).
 //! - **Loose reverse paths** on the uplinks: replies to fips come in
 //!   unmarked, and a strict check would look their source up in the
 //!   tunnel's table and drop them.
 //! - **The firewall**: from the TUN, replies only; TCP's MSS clamped; and,
 //!   with the kill switch, the guarantee behind the routes: what leaves by
 //!   any interface but the TUN, `lo`, fips's and the relay's is dropped
-//!   unless it carries fips's mark or goes to the LAN, and DNS does not
-//!   leave by them at all.
+//!   unless it carries fips's mark or goes to a private network, and DNS
+//!   does not leave by them at all.
 //! - **DNS**: the daemon's relay listens on [`RELAY`], on a dummy link of
 //!   its own ([`DNS_LINK`]), and systemd-resolved sends every name there: a
 //!   delegate of the client's (systemd 258 and later), or before 258 the
@@ -40,19 +39,18 @@ use crate::bpf;
 use crate::config::{Config, Dns, Resolver};
 use crate::up::{MSS_V4, MSS_V6, TABLE, command, ip, write_file};
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The routing table of the client's own (the exit's is 5170).
 pub const ROUTE_TABLE: &str = "5171";
 const PRIORITY_MARK: u32 = 32700;
-const PRIORITY_MESH: u32 = 32701;
-const PRIORITY_LAN: u32 = 32702;
-const PRIORITY_REST: u32 = 32703;
-const PRIORITIES: [u32; 4] = [PRIORITY_MARK, PRIORITY_MESH, PRIORITY_LAN, PRIORITY_REST];
+const PRIORITY_PRIVATE: u32 = 32701;
+const PRIORITY_REST: u32 = 32702;
+const PRIORITIES: [u32; 3] = [PRIORITY_MARK, PRIORITY_PRIVATE, PRIORITY_REST];
 const METRIC_TUN: &str = "1";
 const METRIC_BLACKHOLE: &str = "4000";
 /// The dummy link the relay's address is on.
@@ -65,149 +63,22 @@ const DELEGATE: &str = "/etc/systemd/dns-delegate.d/fips-exit-client.dns-delegat
 /// The exit's own TUN, there while a node is an exit.
 const EXIT_TUN: &str = "fipsexit0";
 
-// ---- The LAN --------------------------------------------------------------------
+// ---- The private networks -------------------------------------------------------
 
-/// A network: its address (the host part zero) and length.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Prefix {
-    pub addr: IpAddr,
-    pub len: u8,
-}
-
-impl std::fmt::Display for Prefix {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{}/{}", self.addr, self.len)
-    }
-}
-
-fn network(addr: IpAddr, len: u8) -> IpAddr {
-    match addr {
-        IpAddr::V4(a) => {
-            let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
-            IpAddr::V4(Ipv4Addr::from(u32::from(a) & mask))
-        }
-        IpAddr::V6(a) => {
-            let mask = if len == 0 { 0 } else { u128::MAX << (128 - u32::from(len)) };
-            IpAddr::V6(Ipv6Addr::from(u128::from(a) & mask))
-        }
-    }
-}
-
-/// The length of the private range an address is in: RFC 1918, IPv4's
-/// link-local, and unique-local IPv6. (IPv6's link-local addresses have a
-/// rule of their own, and the mesh is unique-local too.)
-fn private_range(addr: IpAddr) -> Option<u8> {
-    match addr {
-        IpAddr::V4(a) => match a.octets() {
-            [10, ..] => Some(8),
-            [172, b, ..] if b & 0xf0 == 16 => Some(12),
-            [192, 168, ..] => Some(16),
-            [169, 254, ..] => Some(16),
-            _ => None,
-        },
-        IpAddr::V6(a) => (a.octets()[0] & 0xfe == 0xfc).then_some(7),
-    }
-}
-
-/// The LAN: the networks of these addresses (interface, address, prefix
-/// length) that lie within a private range, not wider than it, on any
-/// interface but those in `skip`. Sorted, each once: IPv4's, then IPv6's.
-pub fn lan(addresses: &[(String, IpAddr, u8)], skip: &[&str]) -> (Vec<Prefix>, Vec<Prefix>) {
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
-    for (name, addr, len) in addresses {
-        if skip.contains(&name.as_str()) {
-            continue;
-        }
-        let Some(range) = private_range(*addr) else { continue };
-        if *len < range {
-            continue;
-        }
-        let prefix = Prefix { addr: network(*addr, *len), len: *len };
-        if addr.is_ipv4() { v4.push(prefix) } else { v6.push(prefix) }
-    }
-    for list in [&mut v4, &mut v6] {
-        list.sort();
-        list.dedup();
-    }
-    (v4, v6)
-}
-
-/// The host's addresses on interfaces that are up: (interface, address,
-/// prefix length).
-#[cfg(target_os = "linux")]
-fn addresses() -> Vec<(String, IpAddr, u8)> {
-    let mut out = Vec::new();
-    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut list) } != 0 {
-        return out;
-    }
-    let mut at = list;
-    while !at.is_null() {
-        let entry = unsafe { &*at };
-        at = entry.ifa_next;
-        if entry.ifa_addr.is_null() || entry.ifa_netmask.is_null() || entry.ifa_flags & libc::IFF_UP as u32 == 0 {
-            continue;
-        }
-        let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy().into_owned();
-        let family = i32::from(unsafe { (*entry.ifa_addr).sa_family });
-        let found = match family {
-            libc::AF_INET => unsafe {
-                let addr = &*(entry.ifa_addr as *const libc::sockaddr_in);
-                let mask = &*(entry.ifa_netmask as *const libc::sockaddr_in);
-                Some((
-                    IpAddr::V4(Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr))),
-                    u32::from_be(mask.sin_addr.s_addr).count_ones() as u8,
-                ))
-            },
-            libc::AF_INET6 => unsafe {
-                let addr = &*(entry.ifa_addr as *const libc::sockaddr_in6);
-                let mask = &*(entry.ifa_netmask as *const libc::sockaddr_in6);
-                Some((
-                    IpAddr::V6(Ipv6Addr::from(addr.sin6_addr.s6_addr)),
-                    u128::from_be_bytes(mask.sin6_addr.s6_addr).count_ones() as u8,
-                ))
-            },
-            _ => None,
-        };
-        if let Some((addr, len)) = found {
-            out.push((name, addr, len));
-        }
-    }
-    unsafe { libc::freeifaddrs(list) };
-    out
-}
-
-#[cfg(not(target_os = "linux"))]
-fn addresses() -> Vec<(String, IpAddr, u8)> {
-    Vec::new()
-}
-
-/// The LAN now: the host's private networks, but not those of the mesh,
-/// the TUN or the relay's link.
-pub fn lan_now(config: &Config) -> (Vec<Prefix>, Vec<Prefix>) {
-    lan(&addresses(), &["lo", &config.mesh_if, &config.tun, DNS_LINK])
-}
-
-/// What the firewall lets leave by the LAN's interfaces besides the LAN:
-/// multicast, IPv4's limited broadcast and IPv6's link-local addresses
-/// (neighbour discovery, router solicitations, DHCP's first message).
-const ALSO_LAN4: [&str; 2] = ["224.0.0.0/4", "255.255.255.255/32"];
-const ALSO_LAN6: [&str; 2] = ["fe80::/10", "ff00::/8"];
-
-fn set_elements(fixed: &[&str], lan: &[Prefix]) -> String {
-    fixed.iter().map(|s| s.to_string()).chain(lan.iter().map(Prefix::to_string)).collect::<Vec<_>>().join(", ")
-}
+/// What goes by the machine's own connection, not the tunnel: the private
+/// networks, which no exit carries (it refuses them: `BLOCKED_V4`, `_V6`),
+/// so that through the tunnel they would reach nothing. IPv4's RFC 1918
+/// ranges and its link-local addresses; IPv6's unique-local addresses (the
+/// mesh's `fd00::/8` among them) and its link-local ones.
+pub const PRIVATE4: [&str; 4] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"];
+pub const PRIVATE6: [&str; 2] = ["fc00::/7", "fe80::/10"];
+/// What else the firewall lets leave by the machine's own interfaces:
+/// multicast, and IPv4's limited broadcast (neighbour discovery, router
+/// solicitations, mDNS, DHCP's first message).
+const ALSO4: [&str; 2] = ["224.0.0.0/4", "255.255.255.255/32"];
+const ALSO6: [&str; 1] = ["ff00::/8"];
 
 // ---- Rules, routes and the firewall ------------------------------------------------
-
-fn flush_rules(family: &str, priority: u32) {
-    for _ in 0..512 {
-        if ip(&[family, "rule", "del", "pref", &priority.to_string()]).is_err() {
-            break;
-        }
-    }
-}
 
 /// The rules at one priority, as `ip rule show` prints them after `from
 /// all`: `to 192.168.1.0/24 lookup main`. A host's prefix, which it prints
@@ -228,50 +99,60 @@ fn rules_at(shown: &str, priority: u32, v6: bool) -> Vec<String> {
 }
 
 /// The rules one priority should hold, written as `rules_at` reads them.
-fn rules_wanted(v6: bool, priority: u32, lan: &(Vec<Prefix>, Vec<Prefix>)) -> Vec<String> {
+fn rules_wanted(v6: bool, priority: u32) -> Vec<String> {
     match priority {
         PRIORITY_MARK => vec![format!("fwmark {:#x}/{:#x} lookup main", bpf::MARK, bpf::MARK)],
-        PRIORITY_MESH if v6 => vec!["to fd00::/8 lookup main".into(), "to fe80::/10 lookup main".into()],
-        PRIORITY_LAN => {
-            (if v6 { &lan.1 } else { &lan.0 }).iter().map(|prefix| format!("to {prefix} lookup main")).collect()
+        PRIORITY_PRIVATE => {
+            (if v6 { &PRIVATE6[..] } else { &PRIVATE4[..] }).iter().map(|net| format!("to {net} lookup main")).collect()
         }
         PRIORITY_REST => vec![format!("lookup {ROUTE_TABLE}")],
         _ => Vec::new(),
     }
 }
 
+/// Is a rule at one of these priorities one of the client's, as it makes
+/// them? Others' rules there are left alone.
+fn ours(priority: u32, rule: &str) -> bool {
+    [true, false].iter().any(|&v6| rules_wanted(v6, priority).iter().any(|r| r == rule))
+}
+
+fn rule_args<'a>(family: &'a str, verb: &'a str, pref: &'a str, rule: &'a str) -> Vec<&'a str> {
+    let mut args = vec![family, "rule", verb, "pref", pref];
+    args.extend(rule.split_whitespace());
+    args
+}
+
 /// The rules made what they should be: what is missing added first, in the
-/// order of their priorities, then what is no longer wanted taken away, so
-/// that no moment is without them.
-fn sync_rules(lan: &(Vec<Prefix>, Vec<Prefix>)) -> Result<(), String> {
+/// order of their priorities, then what of the client's is no longer wanted
+/// taken away, so that no moment is without them.
+fn sync_rules() -> Result<(), String> {
     for (family, v6) in [("-4", false), ("-6", true)] {
         let shown = ip(&[family, "rule", "show"])?;
         for priority in PRIORITIES {
-            let (have, want) = (rules_at(&shown, priority, v6), rules_wanted(v6, priority, lan));
+            let (have, want) = (rules_at(&shown, priority, v6), rules_wanted(v6, priority));
+            let pref = priority.to_string();
             for rule in want.iter().filter(|r| !have.contains(r)) {
-                let pref = priority.to_string();
-                let mut args = vec![family, "rule", "add", "pref", &pref];
-                args.extend(rule.split_whitespace());
-                ip(&args)?;
+                ip(&rule_args(family, "add", &pref, rule))?;
             }
-            for rule in have.iter().filter(|r| !want.contains(r)) {
-                let pref = priority.to_string();
-                let mut args = vec![family, "rule", "del", "pref", &pref];
-                args.extend(rule.split_whitespace());
-                let _ = ip(&args);
+            for rule in have.iter().filter(|r| !want.contains(r) && ours(priority, r)) {
+                let _ = ip(&rule_args(family, "del", &pref, rule));
             }
         }
     }
     Ok(())
 }
 
-fn lan_sets(lan: &(Vec<Prefix>, Vec<Prefix>)) -> String {
-    format!(
-        "flush set inet {TABLE} lan4\nadd element inet {TABLE} lan4 {{ {} }}\n\
-         flush set inet {TABLE} lan6\nadd element inet {TABLE} lan6 {{ {} }}\n",
-        set_elements(&ALSO_LAN4, &lan.0),
-        set_elements(&ALSO_LAN6, &lan.1)
-    )
+/// The client's rules taken away, and only those.
+fn remove_rules() {
+    for (family, v6) in [("-4", false), ("-6", true)] {
+        let shown = ip(&[family, "rule", "show"]).unwrap_or_default();
+        for priority in PRIORITIES {
+            let pref = priority.to_string();
+            for rule in rules_at(&shown, priority, v6).iter().filter(|r| ours(priority, r)) {
+                let _ = ip(&rule_args(family, "del", &pref, rule));
+            }
+        }
+    }
 }
 
 /// The default routes into the TUN, in the table of the client's own.
@@ -301,7 +182,7 @@ fn blackholes(add: bool) -> Result<(), String> {
 
 /// The node's firewall in this mode, loaded whole in place of the apps'
 /// mode's (the same table).
-pub fn ruleset(config: &Config, exit: &Ipv6Addr, lan: &(Vec<Prefix>, Vec<Prefix>)) -> String {
+pub fn ruleset(config: &Config, exit: &Ipv6Addr) -> String {
     let (tun, mesh) = (config.tun.as_str(), config.mesh_if.as_str());
     let clamp = |dir: &str| {
         format!(
@@ -316,8 +197,8 @@ pub fn ruleset(config: &Config, exit: &Ipv6Addr, lan: &(Vec<Prefix>, Vec<Prefix>
              \t\toifname {{ \"{tun}\", \"lo\", \"{mesh}\", \"{DNS_LINK}\" }} accept\n\
              \t\tmeta l4proto {{ tcp, udp }} th dport {{ 53, 853 }} drop\n\
              \t\tmeta mark & {mark:#x} == {mark:#x} accept\n\
-             \t\tip daddr @lan4 accept\n\
-             \t\tip6 daddr @lan6 accept\n\
+             \t\tip daddr @direct4 accept\n\
+             \t\tip6 daddr @direct6 accept\n\
              \t\tdrop\n\
              \t}}\n",
             mark = bpf::MARK
@@ -329,14 +210,15 @@ pub fn ruleset(config: &Config, exit: &Ipv6Addr, lan: &(Vec<Prefix>, Vec<Prefix>
         "add table inet {TABLE}\n\
          delete table inet {TABLE}\n\
          table inet {TABLE} {{\n\
-         \tset lan4 {{\n\t\ttype ipv4_addr; flags interval; auto-merge;\n\t\telements = {{ {lan4} }}\n\t}}\n\
-         \tset lan6 {{\n\t\ttype ipv6_addr; flags interval; auto-merge;\n\t\telements = {{ {lan6} }}\n\t}}\n\
+         \tset direct4 {{\n\t\ttype ipv4_addr; flags interval;\n\t\telements = {{ {direct4} }}\n\t}}\n\
+         \tset direct6 {{\n\t\ttype ipv6_addr; flags interval;\n\t\telements = {{ {direct6} }}\n\t}}\n\
          \tchain output {{\n\
          \t\ttype filter hook output priority filter; policy accept;\n\
          \t\toifname \"{mesh}\" ip6 daddr {exit} icmpv6 type destination-unreachable drop\n\
          \t}}\n\
          \tchain input {{\n\
          \t\ttype filter hook input priority filter; policy accept;\n\
+         \t\tip daddr {RELAY} iifname != \"lo\" drop\n\
          \t\tiifname \"{tun}\" ct state established,related accept\n\
          \t\tiifname \"{tun}\" drop\n\
          \t}}\n\
@@ -350,8 +232,8 @@ pub fn ruleset(config: &Config, exit: &Ipv6Addr, lan: &(Vec<Prefix>, Vec<Prefix>
          \tchain clamp_in {{\n\t\ttype filter hook prerouting priority mangle; policy accept;\n{inward}\t}}\n\
          {guard}\
          }}\n",
-        lan4 = set_elements(&ALSO_LAN4, &lan.0),
-        lan6 = set_elements(&ALSO_LAN6, &lan.1),
+        direct4 = PRIVATE4.iter().chain(&ALSO4).copied().collect::<Vec<_>>().join(", "),
+        direct6 = PRIVATE6.iter().chain(&ALSO6).copied().collect::<Vec<_>>().join(", "),
         out = clamp("oifname"),
         inward = clamp("iifname"),
     )
@@ -364,12 +246,17 @@ fn state_lines() -> Vec<String> {
 }
 
 fn remember(line: &str) -> Result<(), String> {
+    if state_lines().iter().any(|l| l == line) {
+        return Ok(());
+    }
     let mut file =
         std::fs::OpenOptions::new().create(true).append(true).open(STATE).map_err(|e| format!("{STATE}: {e}"))?;
     file.write_all(format!("{line}\n").as_bytes()).map_err(|e| format!("{STATE}: {e}"))
 }
 
-/// Has `up` finished, so that the daemon may keep what it set up?
+/// Has `up` begun to change the machine's routing (written down before the
+/// first change), so that the daemon keeps it, even what a failed `up`
+/// left half done, and the apps' mode waits for `down`?
 pub fn is_up() -> bool {
     state_lines().iter().any(|line| line == "up")
 }
@@ -433,7 +320,9 @@ fn firewalld_strict(conf: &str) -> Option<String> {
 // ---- fips: its mark, and a peer it reaches without a name -----------------------------
 
 /// The drop-in on fips's unit: the mark before fips starts, and no fips
-/// without it (no `-` in front of the command).
+/// without it (no `-` in front of the command). `+`: with full privileges,
+/// whatever user and sandbox fips's unit gives fips, and still in its
+/// cgroup.
 fn dropin_path(unit: &str) -> String {
     format!("/etc/systemd/system/{unit}.d/fips-exit-client.conf")
 }
@@ -445,8 +334,17 @@ fn dropin_text(program: &str, unit: &str) -> String {
          # their creation, and fips does not start without it: unmarked, it would\n\
          # send its traffic into the tunnel it carries.\n\
          [Service]\n\
-         ExecStartPre={program} mark-fips {unit}\n"
+         ExecStartPre=+{program} mark-fips {unit}\n"
     )
+}
+
+/// What `up` writes into /etc starts with this: `down` removes what does,
+/// though /run, where the rest of what it changed is written down, was
+/// cleared by a boot since.
+const WRITTEN: &str = "# Written by fips-exit-client up (MODE=machine)";
+
+fn remove_if_ours(path: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| text.starts_with(WRITTEN)) && std::fs::remove_file(path).is_ok()
 }
 
 fn write_fips_dropin(unit: &str) -> Result<(), String> {
@@ -465,8 +363,15 @@ fn write_fips_dropin(unit: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A process's network namespace, by its file's inode.
+fn netns_of(pid: &str) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{pid}/ns/net")).ok().map(|m| m.ino())
+}
+
 /// Do fips's sockets carry the mark? Its unit runs, the program is on its
-/// cgroup, and no fips runs anywhere else.
+/// cgroup, and no process called `fips` runs outside it in this machine's
+/// network namespace (one in a container's own is not routed here).
 pub fn fips_marked(unit: &str) -> Result<(), String> {
     let group = command("systemctl", &["show", "-p", "ControlGroup", "--value", unit], None)?;
     let group = group.trim();
@@ -480,17 +385,25 @@ pub fn fips_marked(unit: &str) -> Result<(), String> {
     if !bpf::attached(&path)? {
         return Err(format!(
             "{unit} started before the mark was set up for it, and its sockets carry none: \
-             sudo systemctl restart {unit} (this service restarts with it)"
+             sudo systemctl restart {unit} fips-exit-client"
         ));
     }
+    let here = netns_of("self");
     for entry in std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))?.flatten() {
         let pid = entry.file_name();
         let Some(pid) = pid.to_str().filter(|p| p.bytes().all(|b| b.is_ascii_digit())) else { continue };
-        if std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().as_deref() != Some("fips\n") {
+        if std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().as_deref() != Some("fips\n")
+            || netns_of(pid) != here
+        {
             continue;
         }
+        // In the unit's cgroup, or one below it (a unit that delegates).
         let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
-        if cgroup.as_deref().and_then(bpf::own_cgroup).as_deref() != Some(path.as_str()) {
+        let inside = cgroup
+            .as_deref()
+            .and_then(bpf::own_cgroup)
+            .is_some_and(|c| c == path || c.starts_with(&format!("{path}/")));
+        if !inside {
             return Err(format!("a fips runs outside {unit} (pid {pid}), and its sockets carry no mark"));
         }
     }
@@ -717,6 +630,10 @@ pub fn up(config: &Config) -> Result<(), String> {
         write_fips_dropin(&config.fips_unit)?;
         fips_marked(&config.fips_unit)?;
     }
+    // From here the machine's routing changes: written down first, so that
+    // what a failure leaves half done is kept by the daemon (fails closed)
+    // and taken away by `down`.
+    remember("up")?;
 
     // The TUN, in the host's namespace, as the daemon made it.
     let tun = config.tun.as_str();
@@ -738,16 +655,12 @@ pub fn up(config: &Config) -> Result<(), String> {
     if config.dns == Dns::Exit {
         dns_link()?;
     }
-    let lan = lan_now(config);
-    sync_rules(&lan)?;
-    command("nft", &["-f", "-"], Some(&ruleset(config, &exit, &lan)))?;
+    sync_rules()?;
+    command("nft", &["-f", "-"], Some(&ruleset(config, &exit)))?;
     loosen_uplinks()?;
     crate::up::fips_firewall_dropin(config, &exit)?;
     if config.resolver == Resolver::Resolved && config.dns == Dns::Exit {
         resolved_up(config)?;
-    }
-    if !is_up() {
-        remember("up")?;
     }
 
     println!(
@@ -755,25 +668,32 @@ pub fn up(config: &Config) -> Result<(), String> {
         config.exit_shown(),
         if config.kill_switch { ", and nothing else while the tunnel is down" } else { "" }
     );
-    let shown: Vec<String> = lan.0.iter().chain(&lan.1).map(Prefix::to_string).collect();
-    println!("The LAN, reached directly: {}.", if shown.is_empty() { "none".into() } else { shown.join(", ") });
+    println!(
+        "Private networks, reached directly, as no exit carries them: {}.",
+        PRIVATE4.iter().chain(&PRIVATE6).copied().collect::<Vec<_>>().join(", ")
+    );
     Ok(())
 }
 
 /// Everything `up` set up in this mode, taken away; what it changed, put
 /// back. Run by `down` whatever the mode, so that a mode changed in the
-/// config does not leave the other's behind.
-pub fn down() -> Result<(), String> {
-    for family in ["-4", "-6"] {
-        for priority in PRIORITIES {
-            flush_rules(family, priority);
+/// config does not leave the other's behind. Only the client's own rules
+/// are taken away; its files in /etc wherever they carry its header, since
+/// /run, where the rest is written down, does not outlive a boot.
+pub fn down(config: &Config) -> Result<(), String> {
+    let lines = state_lines();
+    let rest = rules_wanted(false, PRIORITY_REST);
+    let ours_there = Path::new(STATE).exists()
+        || rules_at(&ip(&["-4", "rule", "show"]).unwrap_or_default(), PRIORITY_REST, false) == rest;
+    remove_rules();
+    if ours_there {
+        for family in ["-4", "-6"] {
+            let _ = ip(&[family, "route", "flush", "table", ROUTE_TABLE]);
         }
-        let _ = ip(&[family, "route", "flush", "table", ROUTE_TABLE]);
     }
     let _ = ip(&["link", "del", DNS_LINK]);
-    let lines = state_lines();
-    let mut reload = false;
-    let mut restart_resolved = false;
+    let mut reload = !config.fips_unit.is_empty() && remove_if_ours(&dropin_path(&config.fips_unit));
+    let mut restart_resolved = remove_if_ours(DELEGATE);
     let mut seen = std::collections::HashSet::new();
     for line in &lines {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -785,12 +705,9 @@ pub fn down() -> Result<(), String> {
             ["default_route", name] if seen.insert(format!("dr {name}")) => {
                 let _ = command("resolvectl", &["default-route", name, "yes"], None);
             }
-            ["dropin", path] if path.starts_with("/etc/systemd/system/") && std::fs::remove_file(path).is_ok() => {
-                reload = true;
-            }
-            ["delegate", path] if *path == DELEGATE && std::fs::remove_file(path).is_ok() => {
-                restart_resolved = true;
-            }
+            // Another FIPS_UNIT's, from before the config changed.
+            ["dropin", path] if path.starts_with("/etc/systemd/system/") && remove_if_ours(path) => reload = true,
+            ["delegate", path] if *path == DELEGATE && remove_if_ours(path) => restart_resolved = true,
             _ => {}
         }
     }
@@ -811,65 +728,66 @@ pub fn down() -> Result<(), String> {
 pub struct Kept {
     /// fips's sockets: 0 not looked at, 1 marked, 2 not.
     pub fips_marked: AtomicU8,
-    pub lan: Mutex<String>,
 }
 
-/// Every few seconds, once `up` has finished: are fips's sockets still
-/// marked (if not, no route into the TUN until they are, and the blackhole
-/// holds); the LAN; the uplinks' reverse paths; resolved's settings.
-pub fn keep(config: Config, own6: Ipv6Addr, kept: Arc<Kept>) {
-    let own4 = Ipv4Addr::from(fips_exit_net::inner_ipv4(&own6.octets()));
-    let mut lan: Option<(Vec<Prefix>, Vec<Prefix>)> = None;
-    let mut marked: Option<bool> = None;
+/// Every few seconds, once `up` has begun: what someone else took away put
+/// back (the firewall's table, after an nftables reload; the rules; the
+/// blackhole); are fips's sockets still marked (if not twice in a row, no
+/// route into the TUN until they are, and the blackhole holds); the
+/// uplinks' reverse paths; resolved's settings.
+pub fn keep(config: Config, state: Arc<crate::daemon::State>) {
+    let own6 = Ipv6Addr::from(state.own6);
+    let own4 = Ipv4Addr::from(fips_exit_net::inner_ipv4(&state.own6));
+    let kept = state.kept.clone();
+    // Whether the routes into the TUN are on, as last set here.
+    let mut routes_on: Option<bool> = None;
+    let mut failed = 0u32;
     loop {
-        std::thread::sleep(Duration::from_secs(if lan.is_none() { 1 } else { 5 }));
+        std::thread::sleep(Duration::from_secs(if routes_on.is_none() { 1 } else { 5 }));
         if !is_up() {
-            lan = None;
-            marked = None;
+            (routes_on, failed) = (None, 0);
             continue;
         }
+        if command("nft", &["list", "table", "inet", TABLE], None).is_err() {
+            let exit = Ipv6Addr::from(state.exit());
+            match command("nft", &["-f", "-"], Some(&ruleset(&config, &exit))) {
+                Ok(_) => {
+                    eprintln!("fips-exit-client: the firewall's table was gone (an nftables reload?): loaded again")
+                }
+                Err(e) => eprintln!("fips-exit-client: the firewall's table is gone, and loading it failed: {e}"),
+            }
+        }
+        if let Err(e) = sync_rules() {
+            eprintln!("fips-exit-client: the rules: {e}");
+        }
+        let shown = [("-4", "route"), ("-6", "route")]
+            .map(|(family, what)| ip(&[family, what, "show", "table", ROUTE_TABLE]).unwrap_or_default());
+        if config.kill_switch && !shown.iter().all(|r| r.contains("blackhole")) {
+            eprintln!("fips-exit-client: the blackhole behind the tunnel was gone: set again");
+            let _ = blackholes(true);
+        }
+
+        let marked = if config.fips_unit.is_empty() { Ok(()) } else { fips_marked(&config.fips_unit) };
+        failed = if marked.is_ok() { 0 } else { failed + 1 };
         if !config.fips_unit.is_empty() {
-            let now = fips_marked(&config.fips_unit);
-            if marked != Some(now.is_ok()) {
-                match &now {
-                    Ok(()) => {
-                        if marked.is_some() {
-                            eprintln!(
-                                "fips-exit-client: fips's sockets carry the mark again: the tunnel's routes are back"
-                            );
-                        }
-                        let _ = tun_routes(true, &config.tun, own4, own6);
-                    }
-                    Err(e) => {
-                        eprintln!("fips-exit-client: {e}: no route into the tunnel until they do");
-                        let _ = tun_routes(false, &config.tun, own4, own6);
-                    }
-                }
-                marked = Some(now.is_ok());
-            }
-            kept.fips_marked.store(if now.is_ok() { 1 } else { 2 }, Ordering::Relaxed);
+            kept.fips_marked.store(if marked.is_ok() { 1 } else { 2 }, Ordering::Relaxed);
         }
-        let now = lan_now(&config);
-        let changed = if lan.as_ref() == Some(&now) {
-            Ok(())
-        } else {
-            sync_rules(&now).and_then(|()| command("nft", &["-f", "-"], Some(&lan_sets(&now))).map(|_| ()))
-        };
-        match changed {
-            Ok(()) => {
-                if lan.as_ref().is_some_and(|before| *before != now) {
-                    let shown: Vec<String> = now.0.iter().chain(&now.1).map(Prefix::to_string).collect();
-                    eprintln!(
-                        "fips-exit-client: the LAN is now: {}",
-                        if shown.is_empty() { "none".into() } else { shown.join(", ") }
-                    );
-                }
-                *kept.lan.lock().unwrap_or_else(|e| e.into_inner()) =
-                    now.0.iter().chain(&now.1).map(Prefix::to_string).collect::<Vec<_>>().join(" ");
-                lan = Some(now);
+        // Once may be a moment: a fips started by hand to say its version.
+        let on = failed < 2;
+        let present = shown.iter().all(|r| r.contains(&format!("dev {} ", config.tun)));
+        if on && (!present || routes_on != Some(true)) {
+            if routes_on == Some(false) {
+                eprintln!("fips-exit-client: fips's sockets carry the mark again: the tunnel's routes are back");
             }
-            Err(e) => eprintln!("fips-exit-client: the LAN's rules: {e}"),
+            let _ = tun_routes(true, &config.tun, own4, own6);
+        } else if !on && routes_on != Some(false) {
+            if let Err(e) = &marked {
+                eprintln!("fips-exit-client: {e}: no route into the tunnel until they do");
+            }
+            let _ = tun_routes(false, &config.tun, own4, own6);
         }
+        routes_on = Some(on);
+
         if let Err(e) = loosen_uplinks() {
             eprintln!("fips-exit-client: {e}");
         }
@@ -883,96 +801,64 @@ pub fn keep(config: Config, own6: Ipv6Addr, kept: Arc<Kept>) {
 mod tests {
     use super::*;
 
-    fn p(s: &str) -> Prefix {
-        let (addr, len) = s.split_once('/').unwrap();
-        Prefix { addr: addr.parse().unwrap(), len: len.parse().unwrap() }
-    }
-
-    fn a(name: &str, addr: &str, len: u8) -> (String, IpAddr, u8) {
-        (name.into(), addr.parse().unwrap(), len)
-    }
-
-    #[test]
-    fn the_lan_is_the_connected_private_networks() {
-        let (v4, v6) = lan(
-            &[
-                a("wlo1", "192.168.1.23", 24),
-                a("wlo1", "2a02:1234::5", 64), // public: through the exit
-                a("wlo1", "fd12:3456::5", 64),
-                a("wlo1", "fe80::1", 64), // link-local: a rule of its own
-                a("docker0", "172.17.0.1", 16),
-                a("eth1", "10.1.2.3", 7),    // wider than 10/8: public space in it
-                a("eth2", "100.70.0.5", 10), // carrier-grade NAT: not a LAN
-                a("eth3", "8.8.4.4", 24),
-                a("fips0", "fd99::1", 128),
-                a("lo", "127.0.0.1", 8),
-                a("eth4", "192.168.1.99", 24),
-            ],
-            &["lo", "fips0"],
-        );
-        assert_eq!(v4, vec![p("172.17.0.0/16"), p("192.168.1.0/24")]);
-        assert_eq!(v6, vec![p("fd12:3456::/64")]);
-        assert_eq!(network("10.1.2.3".parse().unwrap(), 0), "0.0.0.0".parse::<IpAddr>().unwrap());
-        assert_eq!(p("169.254.0.0/16").to_string(), "169.254.0.0/16");
-        assert_eq!(private_range("172.31.0.1".parse().unwrap()), Some(12));
-        assert_eq!(private_range("172.32.0.1".parse().unwrap()), None);
-    }
-
     #[test]
     fn the_ruleset() {
         let config = crate::config::parse("MODE=machine\n").unwrap();
-        let lan = (vec![p("192.168.1.0/24")], vec![p("fd12::/64")]);
-        let r = ruleset(&config, &"fd99::2".parse().unwrap(), &lan);
-        assert!(r.contains("elements = { 224.0.0.0/4, 255.255.255.255/32, 192.168.1.0/24 }"), "{r}");
-        assert!(r.contains("elements = { fe80::/10, ff00::/8, fd12::/64 }"), "{r}");
+        let r = ruleset(&config, &"fd99::2".parse().unwrap());
+        assert!(
+            r.contains("elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255/32 }"),
+            "{r}"
+        );
+        assert!(r.contains("elements = { fc00::/7, fe80::/10, ff00::/8 }"), "{r}");
         assert!(
             r.contains("iifname \"fipsexitc0\" ct state established,related accept\n\t\tiifname \"fipsexitc0\" drop")
         );
-        assert!(r.contains("oifname { \"fipsexitc0\", \"lo\", \"fips0\", \"fipsexitdns0\" } accept\n\t\tmeta l4proto { tcp, udp } th dport { 53, 853 } drop\n\t\tmeta mark & 0x10000000 == 0x10000000 accept"), "{r}");
+        assert!(r.contains("oifname { \"fipsexitc0\", \"lo\", \"fips0\", \"fipsexitdns0\" } accept\n\t\tmeta l4proto { tcp, udp } th dport { 53, 853 } drop\n\t\tmeta mark & 0x10000000 == 0x10000000 accept\n\t\tip daddr @direct4 accept\n\t\tip6 daddr @direct6 accept\n\t\tdrop"), "{r}");
         assert!(r.contains("oifname \"fips0\" ip6 daddr fd99::2 icmpv6 type destination-unreachable drop"));
+        assert!(r.contains("ip daddr 169.254.53.53 iifname != \"lo\" drop"), "the relay is the machine's alone");
         assert!(
             r.contains("hook prerouting priority mangle") && r.contains("iifname \"fipsexitc0\" meta nfproto ipv4")
         );
         // Without the kill switch, no guarantee.
         let config = crate::config::parse("MODE=machine\nKILL_SWITCH=off\n").unwrap();
-        assert!(!ruleset(&config, &"fd99::2".parse().unwrap(), &lan).contains("chain guard"));
-        assert_eq!(
-            lan_sets(&lan),
-            "flush set inet fips_exit_client lan4\nadd element inet fips_exit_client lan4 { 224.0.0.0/4, 255.255.255.255/32, 192.168.1.0/24 }\n\
-             flush set inet fips_exit_client lan6\nadd element inet fips_exit_client lan6 { fe80::/10, ff00::/8, fd12::/64 }\n"
-        );
+        assert!(!ruleset(&config, &"fd99::2".parse().unwrap()).contains("chain guard"));
     }
 
     #[test]
     fn the_rules_as_ip_shows_them() {
         let shown = "0:\tfrom all lookup local\n32700:\tfrom all fwmark 0x10000000/0x10000000 lookup main\n\
-                     32702:\tfrom all to 192.168.1.0/24 lookup main\n32702:\tfrom all to 10.0.0.7 lookup main\n\
-                     32703:\tfrom all lookup 5171\n32766:\tfrom all lookup main\n";
-        let lan = (vec![p("192.168.1.0/24"), p("172.17.0.0/16")], vec![p("fd12::/64")]);
-        assert_eq!(rules_at(shown, PRIORITY_MARK, false), rules_wanted(false, PRIORITY_MARK, &lan));
-        assert_eq!(rules_at(shown, PRIORITY_REST, false), rules_wanted(false, PRIORITY_REST, &lan));
+                     32701:\tfrom all to 10.0.0.0/8 lookup main\n32701:\tfrom all to 10.0.0.7 lookup main\n\
+                     32702:\tfrom all lookup 5171\n32766:\tfrom all lookup main\n";
+        assert_eq!(rules_at(shown, PRIORITY_MARK, false), rules_wanted(false, PRIORITY_MARK));
+        assert_eq!(rules_at(shown, PRIORITY_REST, false), rules_wanted(false, PRIORITY_REST));
         assert_eq!(
-            rules_at(shown, PRIORITY_LAN, false),
-            vec!["to 192.168.1.0/24 lookup main", "to 10.0.0.7/32 lookup main"]
+            rules_at(shown, PRIORITY_PRIVATE, false),
+            vec!["to 10.0.0.0/8 lookup main", "to 10.0.0.7/32 lookup main"]
         );
         assert_eq!(
-            rules_wanted(false, PRIORITY_LAN, &lan),
-            vec!["to 192.168.1.0/24 lookup main", "to 172.17.0.0/16 lookup main"]
+            rules_wanted(false, PRIORITY_PRIVATE),
+            vec![
+                "to 10.0.0.0/8 lookup main",
+                "to 172.16.0.0/12 lookup main",
+                "to 192.168.0.0/16 lookup main",
+                "to 169.254.0.0/16 lookup main"
+            ]
         );
-        assert_eq!(rules_wanted(true, PRIORITY_LAN, &lan), vec!["to fd12::/64 lookup main"]);
+        assert_eq!(rules_wanted(true, PRIORITY_PRIVATE), vec!["to fc00::/7 lookup main", "to fe80::/10 lookup main"]);
         assert_eq!(
-            rules_wanted(true, PRIORITY_MESH, &lan),
-            vec!["to fd00::/8 lookup main", "to fe80::/10 lookup main"]
-        );
-        assert!(rules_wanted(false, PRIORITY_MESH, &lan).is_empty());
-        assert_eq!(
-            rules_at("32701:\tfrom all to fd00::/8 lookup main\n", PRIORITY_MESH, true),
-            vec!["to fd00::/8 lookup main"]
+            rules_at("32701:\tfrom all to fc00::/7 lookup main\n", PRIORITY_PRIVATE, true),
+            vec!["to fc00::/7 lookup main"]
         );
         assert_eq!(
-            rules_at("32702:\tfrom all to fd12::5 lookup main\n", PRIORITY_LAN, true),
+            rules_at("32701:\tfrom all to fd12::5 lookup main\n", PRIORITY_PRIVATE, true),
             vec!["to fd12::5/128 lookup main"]
         );
+        // Only the client's own are its to take away.
+        assert!(
+            ours(PRIORITY_PRIVATE, "to 10.0.0.0/8 lookup main") && ours(PRIORITY_PRIVATE, "to fc00::/7 lookup main")
+        );
+        assert!(!ours(PRIORITY_PRIVATE, "to 10.0.0.7/32 lookup main"), "someone else's, at the same priority");
+        assert!(!ours(PRIORITY_REST, "lookup 52"));
     }
 
     #[test]
@@ -1120,7 +1006,7 @@ mod tests {
         }
         let answer = asker.join().unwrap();
         let shown = command("resolvectl", &["status"], None).unwrap_or_default();
-        down().unwrap();
+        down(&config).unwrap();
         up.unwrap();
         assert!(reached, "the name did not reach the relay; resolvectl status said:\n{shown}");
         let answer = answer.expect("no answer from systemd-resolved");
@@ -1131,8 +1017,9 @@ mod tests {
     #[test]
     fn the_drop_in_fails_closed() {
         let text = dropin_text("/usr/local/bin/fips-exit-client", "fips.service");
-        assert!(text.contains("\n[Service]\nExecStartPre=/usr/local/bin/fips-exit-client mark-fips fips.service\n"));
+        assert!(text.contains("\n[Service]\nExecStartPre=+/usr/local/bin/fips-exit-client mark-fips fips.service\n"));
         assert!(!text.contains("ExecStartPre=-"), "without the mark, no fips");
+        assert!(text.starts_with(WRITTEN) && delegate_text().starts_with(WRITTEN), "down knows them by it");
         assert_eq!(dropin_path("fips.service"), "/etc/systemd/system/fips.service.d/fips-exit-client.conf");
     }
 }

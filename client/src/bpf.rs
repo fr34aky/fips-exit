@@ -248,6 +248,15 @@ pub fn own_cgroup(text: &str) -> Option<String> {
     (path.starts_with('/') && !path.split('/').any(|part| part == "..")).then(|| format!("/sys/fs/cgroup{path}"))
 }
 
+/// The unit's own cgroup, if `path` is it, or its `.control` below it,
+/// where systemd runs `ExecStartPre=` for a unit that delegates its cgroup:
+/// a program on the unit's applies to everything below it.
+fn unit_cgroup(path: &str, unit: &str) -> Option<String> {
+    let own = format!("/{unit}");
+    let path = path.strip_suffix("/.control").unwrap_or(path);
+    path.ends_with(&own).then(|| path.to_string())
+}
+
 /// `fips-exit-client mark-fips <unit>`: the program onto this process's
 /// cgroup, which has to be that unit's own. Run by the unit as
 /// `ExecStartPre=`; anywhere else it would mark what is not fips, and send
@@ -255,12 +264,11 @@ pub fn own_cgroup(text: &str) -> Option<String> {
 pub fn mark_fips(unit: &str) -> Result<(), String> {
     let text = std::fs::read_to_string("/proc/self/cgroup").map_err(|e| format!("/proc/self/cgroup: {e}"))?;
     let path = own_cgroup(&text).ok_or("no cgroup v2 path in /proc/self/cgroup: the mark needs cgroup v2")?;
-    if !path.ends_with(&format!("/{unit}")) {
-        return Err(format!(
+    attach(&unit_cgroup(&path, unit).ok_or_else(|| {
+        format!(
             "this runs in {path}, not in {unit}'s cgroup: it is {unit}'s ExecStartPre=, which fips-exit-client up writes"
-        ));
-    }
-    attach(&path)
+        )
+    })?)
 }
 
 #[cfg(test)]
@@ -294,5 +302,16 @@ mod tests {
         );
         assert_eq!(own_cgroup("12:pids:/system.slice/fips.service\n"), None, "cgroup v1 only");
         assert_eq!(own_cgroup("0::/../etc\n"), None);
+    }
+
+    #[test]
+    fn only_the_units_own_cgroup_is_marked() {
+        let unit = "fips.service";
+        let own = "/sys/fs/cgroup/system.slice/fips.service";
+        assert_eq!(unit_cgroup(own, unit).as_deref(), Some(own));
+        assert_eq!(unit_cgroup(&format!("{own}/.control"), unit).as_deref(), Some(own), "a unit that delegates");
+        assert_eq!(unit_cgroup("/sys/fs/cgroup/user.slice/user-1000.slice/session-2.scope", unit), None);
+        assert_eq!(unit_cgroup("/sys/fs/cgroup/system.slice/notfips.service", unit), None);
+        assert_eq!(unit_cgroup(&format!("{own}/payload"), unit), None);
     }
 }

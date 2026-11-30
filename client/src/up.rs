@@ -273,13 +273,17 @@ fn apps_up(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// Is the daemon running? Its status file is rewritten every few seconds.
+/// Is the daemon running? Its status file is rewritten every few seconds,
+/// and names its process, which is gone at once when it stops: a file
+/// still fresh from a daemon just stopped does not count.
 pub fn daemon_alive(config: &Config) -> bool {
-    std::fs::metadata(&config.status)
+    let fresh = std::fs::metadata(&config.status)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_secs(10))
+        .is_some_and(|age| age < Duration::from_secs(10));
+    let pid = crate::status::read(&config.status).and_then(|s| s.get("pid")?.parse::<u32>().ok());
+    fresh && pid.is_none_or(|pid| Path::new(&format!("/proc/{pid}")).exists())
 }
 
 pub fn down(config: &Config) -> Result<(), String> {
@@ -308,7 +312,7 @@ pub fn down(config: &Config) -> Result<(), String> {
     }
     let _ = command("nft", &["delete", "table", "inet", TABLE], None);
     let machine = Path::new(crate::machine::STATE).exists();
-    crate::machine::down()?;
+    crate::machine::down(config)?;
     if machine || config.mode == Mode::Machine {
         println!("down: the whole machine's routes, rules, firewall and DNS are gone, and what they changed is back.");
     }

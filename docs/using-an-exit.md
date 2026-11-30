@@ -72,13 +72,16 @@ on, come later ([the client's design](client.md)).
 With `MODE=machine` in `/etc/fips-exit/client.conf`, everything the machine
 sends to the internet goes through the exit, not only what `run` starts:
 its programs, its updates, its containers. fips's own traffic keeps the
-machine's connection (it carries the tunnel), and so does the LAN.
+machine's connection (it carries the tunnel), and so do the private
+networks: the LAN, and any other network in `10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7` (the mesh among them) or
+`fe80::/10`. An exit carries only the public internet.
 
 ```sh
 sudo fips-exit-client use npub1…          # as before
 sudo sed -i 's/^#\?MODE=.*/MODE=machine/' /etc/fips-exit/client.conf
-sudo systemctl restart fips-exit-client
-sudo systemctl restart fips                # once: see below; this service restarts with it
+sudo systemctl restart fips-exit-client    # writes fips's drop-in, and says fips is to restart
+sudo systemctl restart fips fips-exit-client   # once: see below
 sudo fips-exit-client check
 ```
 
@@ -88,9 +91,9 @@ What it needs, and `up` says so where it is missing:
   another). `up` adds a drop-in to it, so that every socket fips makes is
   marked from the moment it is made, and the mark keeps it out of the
   tunnel. A fips that was already running has unmarked sockets: restart it
-  once, and this service restarts with it. From then on fips does not
-  start without the mark, rather than send its traffic into the tunnel it
-  carries; `down` removes the drop-in.
+  once, with this service. From then on fips does not start without the
+  mark, rather than send its traffic into the tunnel it carries; `down`
+  removes the drop-in (also after a reboot).
 - **A peer fips reaches without a name**: a static peer by its IP address,
   an Ethernet peer, or LAN rendezvous. Names resolve through the exit, so
   through fips: a fips that knows its peers only by name never comes up.
@@ -101,34 +104,38 @@ What it needs, and `up` says so where it is missing:
 
 **What happens.** The daemon's TUN stays in the machine's own namespace,
 with a routing table of its own: a default route for each family into the
-TUN, and a blackhole behind it. Rules send fips's marked traffic, the mesh
-and the LAN to the main table, and everything else to that table. The LAN
-is the networks of the machine's own private addresses (`192.168.1.0/24`,
-`10.…`, `fd…::/64`), followed as they change: never routes a DHCP server
-hands out, which could otherwise pull traffic out of the tunnel. A firewall
-lets in from the TUN only replies, and, behind the routes, drops what would
-leave by any other interface unless it is fips's or goes to the LAN, and
-DNS that would leave by them at all. A strict reverse-path check on the
+TUN, and a blackhole behind it. Rules send fips's marked traffic and the
+private networks to the main table, wherever its routes to them lead (the
+LAN, a network behind the router, a container's), and everything else to
+that table: a public address never follows the main table's routes, which a
+DHCP server could otherwise fill to pull traffic out of the tunnel. A
+firewall lets in from the TUN only replies, and, behind the routes, drops
+what would leave by any other interface unless it is fips's or goes to a
+private network, and DNS that would leave by them at all, to the LAN's
+resolver too. A strict reverse-path check on the
 uplinks is made loose, since replies to fips come in unmarked; `down` puts
 it back.
 
 **Names.** The daemon's relay listens on `169.254.53.53`, on a small dummy
-interface of its own (`fipsexitdns0`), and systemd-resolved sends every name
-there, through a delegate (systemd 258 and later) or that interface's own
+interface of its own (`fipsexitdns0`), for this machine alone (the firewall
+drops what comes for it from anywhere else), and systemd-resolved sends
+every name there, through a delegate (systemd 258 and later) or that interface's own
 settings (before); the other interfaces stop being asked. `.fips` names stay
 with fips's own resolver. `RESOLVER=none` leaves resolved alone, for a
 machine whose resolver you point at the relay yourself (then `DNS=<address>`
 is allowed too).
 
 **When the tunnel is down** (the daemon stopped), nothing leaves the
-machine around the exit but fips's own traffic and the LAN's: no internet,
+machine around the exit but fips's own traffic and the private networks': no internet,
 no names, until it is back or `sudo fips-exit-client down` takes it all
 away. `KILL_SWITCH=off` lets the machine use its own connection meanwhile.
 The same holds while fips's sockets are not marked: the daemon looks every
-five seconds, and takes the routes into the tunnel away until they are.
+five seconds, and after two looks in a row takes the routes into the tunnel
+away until they are. What someone else takes away meanwhile, the daemon puts
+back: the firewall after an nftables reload, a rule, the blackhole.
 
 **Status** says that the whole machine goes through the exit, whether fips's
-traffic is marked, and what the LAN is; **`check`** pings through the exit
+traffic is marked, and which networks go directly; **`check`** pings through the exit
 from the machine itself, and asks a name of the relay and of resolved.
 
 **Taking it away**, as for programs:

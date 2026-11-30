@@ -685,6 +685,16 @@ try:
     else: print("timeout")
 except OSError: print("unreachable")' "$2" "${3:-4446}" "${4:-0}"
 }
+ask_name() { # netns server -> "answered", "timeout" or "unreachable": a DNS question to port 53
+  ip netns exec "$1" python3 -c '
+import socket, sys
+q = b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2)
+try:
+    s.sendto(q, (sys.argv[1], 53)); s.recv(4096); print("answered")
+except socket.timeout: print("timeout")
+except OSError: print("unreachable")' "$2"
+}
 FIPSMARK=$((0x10000000))
 [ "$(seen c5 8.8.8.2)" = 192.168.88.5 ] && [ "$(seen c5 2001:4860:1::2)" = 2001:db8:88::5 ] \
   && [ "$(seen c5 192.168.88.1 53)" = 192.168.88.5 ] \
@@ -759,15 +769,36 @@ wait $heard_pid
 [ "$(cat "$FIPS_EXIT_DIR/c5.heard")" = quiet ] || fail "A PACKET NOBODY ASKED FOR REACHED THE MACHINE THROUGH THE TUNNEL"
 ok "nothing comes in through the tunnel that was not asked for"
 
-# The LAN follows the machine's addresses.
-ip -n c5 addr add 192.168.99.5/24 dev lan5
-ip -n inet addr add 192.168.99.1/24 dev lan5
-for _ in $(seq 20); do [ "$(seen c5 192.168.99.1)" = 192.168.99.5 ] && break; sleep 0.5; done
-[ "$(seen c5 192.168.99.1)" = 192.168.99.5 ] || fail "a network added to the machine did not become part of its LAN"
-ip -n c5 addr del 192.168.99.5/24 dev lan5
-for _ in $(seq 20); do ip -n c5 rule | grep -q "to 192.168.99.0/24" || break; sleep 0.5; done
-ip -n c5 rule | grep -q "to 192.168.99.0/24" && fail "a network gone from the machine stayed in its LAN"
-ok "the LAN follows the machine's addresses"
+# Private networks go directly, wherever the machine's routes to them
+# lead, since no exit carries them: one it has no address in, behind the
+# LAN's router, and one reached by the default route. (A public network
+# behind the same router does not: the TunnelVision test above.)
+ip -n inet addr add 10.20.0.1/16 dev lan5
+ip -n inet addr add 172.31.0.1/24 dev lan5
+ip -n c5 route add 10.20.0.0/16 via 192.168.88.1
+[ "$(seen c5 10.20.0.1)" = 192.168.88.5 ] || fail "a private network behind the LAN's router is not reached directly: $(seen c5 10.20.0.1)"
+[ "$(seen c5 172.31.0.1)" = 192.168.88.5 ] || fail "a private network by the default route is not reached directly: $(seen c5 172.31.0.1)"
+ip -n c5 route del 10.20.0.0/16 via 192.168.88.1
+ok "private networks go directly, those the machine has no address in too"
+
+# What someone else takes away is put back: the firewall, by an nftables
+# reload's flush; a rule, deleted. And the relay answers this machine
+# alone: a LAN neighbour that routes to its address gets nothing.
+ip netns exec c5 nft flush ruleset
+ip -n c5 rule del pref 32702 lookup 5171
+for _ in $(seq 30); do
+  ip netns exec c5 nft list chain inet fips_exit_client guard >/dev/null 2>&1 && ip -n c5 rule | grep -q "^32702:.*lookup 5171" && break
+  sleep 0.5
+done
+ip netns exec c5 nft list chain inet fips_exit_client guard >/dev/null 2>&1 || fail "the firewall was not put back after a flush"
+ip -n c5 rule | grep -q "^32702:.*lookup 5171" || fail "a deleted rule was not put back: $(ip -n c5 rule)"
+[ "$(seen c5 8.8.8.2)" = 8.8.8.1 ] || fail "not through the exit once the rules were put back"
+[ "$(ask_name c5 169.254.53.53)" = answered ] || fail "the relay does not answer the machine itself"
+ip -n inet route add 169.254.53.53/32 dev lan5
+r=$(ask_name inet 169.254.53.53)
+ip -n inet route del 169.254.53.53/32 dev lan5
+[ "$r" = answered ] && fail "THE RELAY ANSWERED A LAN NEIGHBOUR, THROUGH THE EXIT"
+ok "a flushed firewall and a deleted rule are put back, and the relay answers this machine alone"
 
 # use: another exit, the routes as they are; and apps' up is refused while
 # the whole machine's mode is set up.
@@ -801,8 +832,8 @@ kill $client5_pid; wait $client5_pid 2>/dev/null || true
 [ "$(seen c5 8.8.8.2)" = 192.168.88.5 ] || fail "KILL_SWITCH=off: the machine's own connection with the tunnel down"
 ok "with KILL_SWITCH=off the machine uses its own connection while the tunnel is down"
 
-# down: everything goes, and what up changed is back.
-sleep 10.5   # the status file's age is how down knows the daemon is gone
+# down: everything goes, and what up changed is back. At once: the status
+# file names the daemon's process, which is gone.
 c5 down --config "$cconf5" >/dev/null || fail "down"
 ip -n c5 rule | grep -Eq "^327(00|01|02|03):" && fail "down left a rule: $(ip -n c5 rule)"
 ip -n c5 -6 rule | grep -Eq "^327(00|01|02|03):" && fail "down left an IPv6 rule: $(ip -n c5 -6 rule)"

@@ -505,7 +505,10 @@ the uplink's default route and connected routes. Every socket fips opens is
 in that FIB from the start, its TCP transport, relays and STUN included. FIB
 0, everyone else's, gets the default route into the TUN, the mesh's route
 (`fd00::/8` on fips's `tunN`, which fips, now in FIB 1, adds there only),
-and the blackhole. IPv6 from FIB 0 into the TUN would take the uplink's
+and the blackhole. (On Linux a blackhole the reverse-path check could
+reach kept fips from its peers while the tunnel was down, until 0.4.1:
+whether uRPF here reaches FIB 0's, for what comes in to fips in FIB 1, is
+*to be tried* in this phase.) IPv6 from FIB 0 into the TUN would take the uplink's
 global address as its source (FreeBSD's routes name no source), so `pf`
 translates it to the fips address on the way in (`nat on <tun> inet6`).
 
@@ -583,6 +586,10 @@ nothing of fips's needs marking.
 - **Routing:** a rule takes what comes in on the chosen interfaces (or from
   chosen source addresses) to the table of the tunnel, with its blackhole;
   what goes to the router itself is delivered locally before any rule.
+  The reverse-path check's lookups do not match a rule on an incoming
+  interface, so they do not reach that blackhole, which on the whole
+  machine kept fips from its peers until 0.4.1 (*to be tried* in this
+  phase).
   Traffic from those devices to the router's other networks goes into the
   tunnel too, and the exit refuses it, unless `LAN_ACCESS` lets it through
   first: a guest network is cut off from the LAN by default.

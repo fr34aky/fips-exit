@@ -7,6 +7,13 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-30
+
+The whole machine's kill switch no longer keeps fips from its peers while
+the tunnel is down. On a node in that mode, install 0.4.1 and restart the
+client (`sudo systemctl restart fips-exit-client`): `up` takes away the
+blackhole 0.4.0 left in the tunnel's table.
+
 ### Fixed
 
 - The whole machine's mode kept fips from its peers while the tunnel was
@@ -21,6 +28,13 @@ its version, and that section becomes the release's notes
   away. `up` takes away a blackhole 0.4.0 left there first, and `status`
   says when, with the daemon stopped, the route behind the tunnel's is
   gone.
+
+### Changed
+
+- With the kill switch on, the client's dummy link (`fipsexitdns0`) is
+  there whatever `DNS` and `RESOLVER` say, and carries the node's inner
+  addresses besides the relay's: the route behind the tunnel's goes into
+  it.
 
 ## [0.4.0] - 2026-11-30
 
@@ -163,7 +177,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/fr34aky/fips-exit/releases/tag/v0.4.1
 [0.4.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.4.0
 [0.3.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.3.0
 [0.2.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.2.0

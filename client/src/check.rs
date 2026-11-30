@@ -262,7 +262,7 @@ pub fn check(config: &Config) -> Result<(), String> {
     use std::os::fd::AsRawFd;
 
     if !crate::up::daemon_alive(config) {
-        return Err("the daemon is not running: sudo systemctl start fips-exit-client".into());
+        return Err(format!("the daemon is not running: {}", crate::openwrt::service("start")));
     }
     // The exit the daemon goes through, which the config names unless it
     // was changed and the daemon not told.
@@ -275,8 +275,9 @@ pub fn check(config: &Config) -> Result<(), String> {
     let named = npub.map_or(exit.to_string(), |npub| format!("{npub} ({exit})"));
     if config.exit != Some(exit.octets()) {
         println!(
-            "The daemon goes through {named}; the config names {}: sudo systemctl reload fips-exit-client, for that one.",
-            config.exit_shown()
+            "The daemon goes through {named}; the config names {}: {}, for that one.",
+            config.exit_shown(),
+            crate::openwrt::service("reload")
         );
     }
     let machine = config.mode == Mode::Machine;
@@ -339,8 +340,9 @@ pub fn check(config: &Config) -> Result<(), String> {
         Ok(Some((_, code))) => format!("a failure (code {code})"),
         Ok(None) => "no answer".into(),
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && config.dns == Dns::Exit => format!(
-            "refused: the daemon's relay does not listen {} (journalctl -u fips-exit-client)",
-            if machine || network { format!("on {server}") } else { "in the namespace".into() }
+            "refused: the daemon's relay does not listen {} ({})",
+            if machine || network { format!("on {server}") } else { "in the namespace".into() },
+            crate::openwrt::logs()
         ),
         Err(e) => format!("not asked ({e})"),
     };

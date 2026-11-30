@@ -184,15 +184,18 @@ pub fn up(config: &Config) -> Result<(), String> {
     let exit = Ipv6Addr::from(config.exit()?);
     if Path::new(&crate::up::netns_path(config)).exists() {
         return Err(format!(
-            "the apps' namespace {} is still there: sudo systemctl stop fips-exit-client, \
-             sudo fips-exit-client down, then start the service again",
-            config.netns
+            "the apps' namespace {} is still there: {}, {}fips-exit-client down, then start the service again",
+            config.netns,
+            crate::openwrt::service("stop"),
+            crate::openwrt::sudo()
         ));
     }
     if machine::up_mode() == Some(Mode::Machine) {
-        return Err("the whole machine's mode is still set up: sudo systemctl stop fips-exit-client, \
-                    sudo fips-exit-client down, then start the service again"
-            .into());
+        return Err(format!(
+            "the whole machine's mode is still set up: {}, {}fips-exit-client down, then start the service again",
+            crate::openwrt::service("stop"),
+            crate::openwrt::sudo()
+        ));
     }
     if sysctl("/proc/sys/net/ipv4/ip_forward").as_deref() != Some("1") {
         return Err(
@@ -219,7 +222,13 @@ pub fn up(config: &Config) -> Result<(), String> {
     crate::rules::sync(&network_rules(config), &[])?;
     command("nft", &["-f", "-"], Some(&ruleset(config, &exit, own4, own6)))?;
     loosen_tun(tun)?;
-    crate::up::fips_firewall_dropin(config, &exit)?;
+    // fips's firewall opened to the exit's tunnel: on OpenWrt, fw4's, with
+    // what else fw4 has to be told.
+    let openwrt = crate::openwrt::is_openwrt();
+    let fw4_notes = if openwrt { crate::openwrt::firewall_up(config, &exit)? } else { Vec::new() };
+    if !openwrt {
+        crate::up::fips_firewall_dropin(config, &exit)?;
+    }
 
     println!(
         "up: what {} forward{} goes through the exit {}, as {own4} and {own6}{}.",
@@ -240,10 +249,16 @@ pub fn up(config: &Config) -> Result<(), String> {
     if sysctl("/proc/sys/net/ipv6/conf/all/forwarding").as_deref() != Some("1") {
         println!("This router does not forward IPv6 (net.ipv6.conf.all.forwarding): the devices' IPv6 is not carried.");
     }
-    println!(
-        "The router's own firewall has to let {} forward to {tun}, as it lets them forward to the uplink.",
-        config.network_if.join(", ")
-    );
+    if openwrt {
+        for note in fw4_notes {
+            println!("{note}");
+        }
+    } else {
+        println!(
+            "The router's own firewall has to let {} forward to {tun}, as it lets them forward to the uplink.",
+            config.network_if.join(", ")
+        );
+    }
     Ok(())
 }
 

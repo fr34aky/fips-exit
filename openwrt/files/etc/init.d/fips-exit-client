@@ -1,0 +1,63 @@
+#!/bin/sh /etc/rc.common
+# fips-exit-client: what this router forwards from chosen interfaces goes
+# through a fips exit (docs/using-an-exit.md, OpenWrt).
+#
+# The daemon carries the devices' packets between the mesh and its TUN, and
+# runs `fips-exit-client up` once the TUN is there (--up), again until it
+# works: the rules, the client's own table, and fw4's zone and rules for the
+# TUN. What `up` set up outlives a stop, as on Linux: with the kill switch,
+# nothing of the devices' leaves around the exit while the daemon is down.
+# `fips-exit-client down` takes it all away, once the service is stopped.
+
+USE_PROCD=1
+START=96
+STOP=09
+
+PROG=/usr/bin/fips-exit-client
+CONFIG=/etc/fips-exit/client.conf
+
+# EXIT and NETWORK_IF set in the config, as the service needs them, read
+# as the client reads them: spaces around the key and the value are not
+# part of either.
+set_in_config() {
+	grep -q "^[[:space:]]*$1[[:space:]]*=[[:space:]]*[^[:space:]]" "$CONFIG" 2>/dev/null
+}
+configured() {
+	set_in_config EXIT && set_in_config NETWORK_IF
+}
+
+start_service() {
+	if ! configured; then
+		echo "fips-exit-client: set EXIT and NETWORK_IF in $CONFIG first (fips-exit-client use <npub> sets EXIT), then $initscript start" >&2
+		return 1
+	fi
+	modprobe tun 2>/dev/null || true
+	modprobe dummy 2>/dev/null || true
+	procd_open_instance
+	procd_set_param command "$PROG" daemon --up --config "$CONFIG"
+	# Again 5 s after every exit, without giving up, as fips's own service.
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+# An interface that comes up may be one of NETWORK_IF's, whose zone fw4
+# knows only then: up again, which changes nothing where nothing changed.
+service_triggers() {
+	procd_add_raw_trigger "interface.*.up" 3000 "$initscript" reload
+}
+
+# EXIT read again (SIGHUP), then up with the config as it is now: what
+# `systemctl reload` does on Linux.
+reload_service() {
+	service_running || return 0
+	procd_send_signal fips-exit-client '*' HUP
+	"$PROG" up --config "$CONFIG"
+}
+
+# With KILL_SWITCH=off, the devices' DNS goes back to the servers they ask
+# while there is no relay (ExecStopPost= on Linux).
+service_stopped() {
+	"$PROG" stopped --config "$CONFIG" 2>/dev/null || true
+}

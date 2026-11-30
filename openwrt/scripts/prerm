@@ -1,0 +1,34 @@
+#!/bin/sh
+# Before the package is removed or replaced: the .ipk's prerm, and the
+# .apk's pre-deinstall, and pre-upgrade as "upgrade" (openwrt/build.sh).
+#
+# An upgrade stops the service and leaves what `up` set up: with the kill
+# switch, nothing of the devices' leaves around the exit until the new
+# daemon runs. A removal also takes that away (`fips-exit-client down`: the
+# rules, the client's table, fw4's sections) and disables the service; the
+# config stays, as opkg and apk keep a changed one.
+
+[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+
+/etc/init.d/fips-exit-client stop 2>/dev/null || true
+if [ "${1:-}" = upgrade ] || [ "${PKG_UPGRADE:-0}" = 1 ]; then
+	exit 0
+fi
+# Something to take away: up's state, or fw4's sections of the client's.
+if [ -e /run/fips-exit-client.machine ] || uci -q show firewall 2>/dev/null | grep -q '^firewall\.fips_exit[._=]'; then
+	# down refuses while the daemon runs: tried again while it ends.
+	i=0
+	until r=$(/usr/bin/fips-exit-client down 2>&1); do
+		i=$((i + 1))
+		if [ "$i" -ge 30 ]; then
+			# The removal stops here, so that the client is still there to
+			# take it away: what it set up would hold the devices without it.
+			echo "fips-exit-client: down did not work, so the package stays: $r" >&2
+			echo "Once it does (fips-exit-client down), remove the package again." >&2
+			exit 1
+		fi
+		sleep 1
+	done
+fi
+/etc/init.d/fips-exit-client disable 2>/dev/null || true
+exit 0

@@ -203,6 +203,11 @@ pub(crate) fn fips_firewall_dropin(config: &Config, exit: &Ipv6Addr) -> Result<(
 
 /// `up`, in the config's mode.
 pub fn up(config: &Config) -> Result<(), String> {
+    if crate::openwrt::is_openwrt() && config.mode != Mode::Network {
+        return Err("on OpenWrt only a network's mode is built: MODE=network and NETWORK_IF= \
+                    (docs/using-an-exit.md, A network behind a router)"
+            .into());
+    }
     match config.mode {
         Mode::Apps => apps_up(config),
         Mode::Machine => crate::machine::up(config),
@@ -294,7 +299,7 @@ pub fn down(config: &Config) -> Result<(), String> {
         return Err("down: not on this system yet (docs/client.md, Phases)".into());
     }
     if daemon_alive(config) {
-        return Err("the daemon is still running: stop it first (systemctl stop fips-exit-client)".into());
+        return Err(format!("the daemon is still running: stop it first ({})", crate::openwrt::service("stop")));
     }
     let ns = config.netns.as_str();
     let mut still = String::new();
@@ -315,7 +320,12 @@ pub fn down(config: &Config) -> Result<(), String> {
     }
     let _ = command("nft", &["delete", "table", "inet", TABLE], None);
     let machine = Path::new(crate::machine::STATE).exists();
-    crate::machine::down(config)?;
+    // The rules and routes first, then fw4's sections: a failure of either
+    // leaves the other done.
+    let routing = crate::machine::down(config);
+    let firewall = crate::openwrt::firewall_down();
+    routing?;
+    firewall?;
     if machine || config.mode != Mode::Apps {
         println!(
             "down: the routes, rules, firewall and DNS of the whole machine's or a network's mode are gone, and what they changed is back."

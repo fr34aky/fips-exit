@@ -5,9 +5,9 @@ through an exit on the mesh, as fips2go does on a phone; the other programs
 keep the machine's own connection. Or that of the whole machine ([The whole
 machine](#the-whole-machine)), or, on a router, that of the devices behind
 chosen interfaces ([A network behind a router](#a-network-behind-a-router)).
-It is the other side of `fips-exitd`, for a Linux fips node; OpenWrt's
-package and the other systems fips runs on come later ([the client's
-design](client.md)).
+It is the other side of `fips-exitd`, for a Linux fips node, and for an
+OpenWrt router as a package of its own ([On OpenWrt](#on-openwrt)); the
+other systems fips runs on come later ([the client's design](client.md)).
 
 ## Set up
 
@@ -198,7 +198,8 @@ resolver knows (`printer.lan`) do not resolve for the carried devices.
 **What it needs.** The router forwards (`net.ipv4.ip_forward=1`; IPv6
 only where `net.ipv6.conf.all.forwarding=1`), and its own firewall lets
 the chosen interfaces forward to `fipsexitc0`, as it lets them forward to
-its uplink. Nothing of fips's is changed: no drop-in, no mark.
+its uplink (on OpenWrt the package tells fw4 so: [On
+OpenWrt](#on-openwrt)). Nothing of fips's is changed: no drop-in, no mark.
 
 **When the tunnel is down**, the devices reach nothing but the router
 itself and `LAN_ACCESS`; `KILL_SWITCH=off` lets them use the router's own
@@ -207,6 +208,58 @@ connection meanwhile, for their names too: the service's stop
 again, until the daemon is back. `status` says which interfaces are carried; `check`
 pings through the exit from the router's inner addresses and asks the
 relay a name. `down` takes it all away, as for the other modes.
+
+## On OpenWrt
+
+A router that runs fips's OpenWrt package gets the client as a package of
+its own, in each release beside the tarballs: an `.ipk` for OpenWrt 24.10
+and an `.apk` for 25.12, for `x86_64` and `aarch64_cortex-a53` routers
+(GL.iNet's MT3000 and MT6000, the Raspberry Pi 3 to 5, and others), as
+fips is packaged. It holds `fips-exit-client` and `fips-exit-pay`, and does
+a network's mode only: a router carries devices, not programs.
+
+```sh
+opkg update && opkg install /tmp/fips-exit-client_<version>_aarch64_cortex-a53.ipk                   # 24.10
+apk update && apk add --allow-untrusted /tmp/fips-exit-client_<version>_aarch64_cortex-a53.apk       # 25.12
+
+fips-exit-client use npub1…              # the exit
+vi /etc/fips-exit/client.conf            # NETWORK_IF=br-guest; MODE=network is set
+/etc/init.d/fips-exit-client start
+fips-exit-client check
+```
+
+The packages come unsigned, as fips's own do; `ip-full`, `kmod-tun` and
+`kmod-dummy` come with them from OpenWrt's feeds. The settings are those
+above, in the same file, `/etc/fips-exit/client.conf`, as fips keeps its
+own in `/etc/fips/fips.yaml`.
+
+**fw4.** OpenWrt's firewall drops what goes to an interface in no zone,
+and a guest network's zone rejects the router's ports. So `up` writes
+sections of its own into `/etc/config/firewall`, all named `fips_exit…`,
+and reloads fw4 when they change:
+
+- a zone `fips_exit` for `fipsexitc0`, which takes in nothing but replies;
+- for the zone of each device in `NETWORK_IF`, a forwarding into it, and a
+  rule that lets those devices reach the relay's port, 5370;
+- a rule that lets the exit's tunnel packets in from fips's zone.
+
+They show in LuCI's firewall pages; `down`, and removing the package, take
+them away (where `down` does not work, the removal stops and says why, so
+that the client is still there to take away what holds the devices). Each device in `NETWORK_IF` has to be in a zone (its network in
+one): `up` says which is not. The router's own forwardings (guest to wan)
+stay as they are; with the kill switch, the client's table keeps the
+devices from them while the tunnel is down. IPv6 for the devices needs
+what IPv6 on that network needs anyway: the router forwarding it, and a
+guest zone that lets neighbour discovery in.
+
+**The service** (procd) starts once `EXIT` and `NETWORK_IF` are set. Its
+daemon runs `up` by itself once its TUN is there, and again until that
+works (`fips-exit-client daemon --up`). `/etc/init.d/fips-exit-client
+reload` reads `EXIT` again and runs `up`, as `use` does by itself; an
+interface that comes up runs it too, so that a network that was down gets
+its forwarding. The daemon's messages: `logread -e fips-exit-client`. A
+sysupgrade keeps `/etc/fips-exit/` and what `fips-exit-pay` keeps of the
+packages bought (`/root/.local/state/fips-exit-pay/`).
 
 ## In detail
 

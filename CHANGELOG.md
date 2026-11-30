@@ -7,6 +7,20 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-30
+
+Exits on the local network: an exit with `ADVERT_MDNS=on` announces its
+signed advert there by mDNS, through Avahi, and `fips-exit-pay find`
+(0.4.0) lists it, with no relay and no internet needed. To announce, on
+the exit: install 0.7.0, `ADVERT_MDNS=on` in `/etc/fips-exit/config`, Avahi
+running, then `sudo fips-exit advert` or the hourly timer ([Being
+found](https://github.com/fr34aky/fips-exit/blob/v0.7.0/docs/being-found.md#on-the-local-network)).
+To find, on a client: install 0.7.0 (on OpenWrt, its package), and `find`
+listens by itself; a node installed with payment channels runs
+`./install.sh client channels` from a checkout of `v0.7.0`, since the
+release's `fips-exit-pay` has none. Nothing else changes for an exit or a
+client.
+
 ### Added
 
 - **Exits on the local network.** With `ADVERT_MDNS=on`, `fips-exit
@@ -16,7 +30,7 @@ its version, and that section becomes the release's notes
   seconds to the network it is on, checks what is announced as it checks
   a relay's adverts, and marks those exits *announced on this network* (`--no-lan`
   leaves the network out). [Being
-  found](https://github.com/fr34aky/fips-exit/blob/main/docs/being-found.md#on-the-local-network).
+  found](https://github.com/fr34aky/fips-exit/blob/v0.7.0/docs/being-found.md#on-the-local-network).
 
 ## [0.6.0] - 2026-11-30
 
@@ -267,7 +281,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.7.0
 [0.6.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.6.0
 [0.5.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.5.0
 [0.4.1]: https://github.com/fr34aky/fips-exit/releases/tag/v0.4.1

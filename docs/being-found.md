@@ -92,7 +92,8 @@ client there finds it without a relay, and without the internet.
 ```sh
 ADVERT_MDNS=on                        # in /etc/fips-exit/config; ADVERT_RELAYS may be left out
 sudo apt install avahi-daemon         # where Avahi is not there yet
-sudo fips-exit advert                 # now; the timer does it every hour
+sudo fips-exit advert                 # now
+sudo systemctl enable --now fips-exit-advert.timer   # and every hour: an advert is valid for three
 ```
 
 `fips-exit-pay find` on the same network then lists it, marked *announced

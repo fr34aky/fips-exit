@@ -11,15 +11,24 @@ its version, and that section becomes the release's notes
 
 Exits on the local network: an exit with `ADVERT_MDNS=on` announces its
 signed advert there by mDNS, through Avahi, and `fips-exit-pay find`
-(0.4.0) lists it, with no relay and no internet needed. To announce, on
-the exit: install 0.7.0, `ADVERT_MDNS=on` in `/etc/fips-exit/config`, Avahi
-running, then `sudo fips-exit advert` or the hourly timer ([Being
-found](https://github.com/fr34aky/fips-exit/blob/v0.7.0/docs/being-found.md#on-the-local-network)).
-To find, on a client: install 0.7.0 (on OpenWrt, its package), and `find`
-listens by itself; a node installed with payment channels runs
-`./install.sh client channels` from a checkout of `v0.7.0`, since the
-release's `fips-exit-pay` has none. Nothing else changes for an exit or a
-client.
+(0.4.0) lists it, with no relay and no internet needed.
+
+To announce, on the exit: install 0.7.0 (an exit whose payment service
+takes channels runs `./install.sh channels` from a checkout of `v0.7.0`,
+since the release's has none), set `ADVERT_MDNS=on` in
+`/etc/fips-exit/config`, have Avahi running, and enable the hourly
+timer, which keeps the advert fresh: `sudo systemctl enable --now
+fips-exit-advert.timer` (an advert is valid for three hours, so one run
+alone drops out then). [Being
+found](https://github.com/fr34aky/fips-exit/blob/v0.7.0/docs/being-found.md#on-the-local-network).
+`ADVERT_MDNS` is `on` or `off`; anything else stops `fips-exit advert`.
+
+To find, on a client: install 0.7.0 (on OpenWrt, its package; a node
+installed with payment channels runs `./install.sh client channels` from
+a checkout of `v0.7.0`, since the release's `fips-exit-pay` has none).
+`find` then listens to the local network by itself, for three seconds of
+each run: that says on the network that something here looks for exits,
+and `--no-lan` leaves it out.
 
 ### Added
 

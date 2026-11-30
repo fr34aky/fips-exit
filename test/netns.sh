@@ -649,6 +649,11 @@ ip -n c5 -6 addr add 2001:db8:88::5/64 dev lan5 nodad
 ip -n inet -6 addr add 2001:db8:88::1/64 dev lan5 nodad
 ip -n c5 route add default via 192.168.88.1
 ip -n c5 -6 route add default via 2001:db8:88::1
+# And a public network on the same link, with one of fips's peers on it:
+# what reaches fips from there is looked up by the kernel's reverse-path
+# check in the tunnel's table, with the tunnel up or down.
+ip -n c5 addr add 203.0.113.5/24 dev lan5
+ip -n inet addr add 203.0.113.1/24 dev lan5
 no_offload c5 fips0 lan5
 # A strict reverse-path check on the uplink, as RHEL has it: up loosens it.
 ip netns exec c5 sh -c 'echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter; echo 1 > /proc/sys/net/ipv4/conf/lan5/rp_filter'
@@ -732,6 +737,7 @@ start_c5
 [ "$(fetch c5 8.8.8.2)" = 200000 ] || fail "TCP from the machine through the exit"
 [ "$(seen c5 8.8.8.2 4446 $FIPSMARK)" = 192.168.88.5 ] || fail "fips's marked socket did not go around the exit"
 [ "$(seen c5 2001:4860:1::2 4446 $FIPSMARK)" = 2001:db8:88::5 ] || fail "fips's marked IPv6 socket did not go around the exit"
+[ "$(seen c5 203.0.113.1 4446 $FIPSMARK)" = 203.0.113.5 ] || fail "fips's peer on a public network of the link is not answered"
 [ "$(seen c5 192.168.88.1)" = 192.168.88.5 ] || fail "the LAN is not reached directly: $(seen c5 192.168.88.1)"
 r=$(c5 check --config "$cconf5" 2>&1) || fail "check: $r"
 echo "$r" | grep -q "^All of it works\.$" || fail "check: $r"
@@ -811,11 +817,19 @@ r=$(c5 up --config "$cconf5.apps" 2>&1) && fail "apps' up while the whole machin
 echo "$r" | grep -q "whole machine's mode is still set up" || fail "apps' up: $r"
 ok "use moves the whole machine to another exit and back, and the apps' mode waits for down"
 
-# The tunnel down: the blackhole holds, and only fips and the LAN go out.
+# The tunnel down: the firewall holds, and only fips and the LAN go out.
+# fips's replies come in too, from a peer on a public network of the link
+# as well: nothing in the tunnel's table makes the reverse-path check drop
+# them (0.4.0's blackhole did, and fips lost its peers until the tunnel
+# was back, which it carries).
+rpdrops() { ip netns exec c5 nstat -asz TcpExtIPReversePathFilter | awk '/ReversePath/ {print $2}'; }
 kill $client5_pid; wait $client5_pid 2>/dev/null || true
+before=$(rpdrops)
 r=$(seen c5 8.8.8.2)
 [ "$r" = 192.168.88.5 ] && fail "THE MACHINE REACHED THE INTERNET AROUND THE EXIT WITH THE TUNNEL DOWN"
 [ "$(seen c5 8.8.8.2 4446 $FIPSMARK)" = 192.168.88.5 ] || fail "fips's socket did not get out with the tunnel down"
+[ "$(seen c5 203.0.113.1 4446 $FIPSMARK)" = 203.0.113.5 ] || fail "FIPS'S PEER WAS NOT ANSWERED WITH THE TUNNEL DOWN: the reverse-path check dropped its replies"
+[ "$(rpdrops)" = "$before" ] || fail "the reverse-path check dropped $(( $(rpdrops) - before )) packets with the tunnel down"
 [ "$(seen c5 192.168.88.1)" = 192.168.88.5 ] || fail "the LAN went with the tunnel"
 "$client" status --config "$cconf5" 2>/dev/null | grep -q "nothing leaves this machine around the exit" \
   || fail "status with the tunnel down: $("$client" status --config "$cconf5" 2>&1)"

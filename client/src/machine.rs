@@ -11,7 +11,12 @@
 //!   before the drop-in) this mode is refused, and the daemon takes the
 //!   routes into the TUN away again (`keep`).
 //! - **A routing table of its own** ([`ROUTE_TABLE`]): a default route for
-//!   each family into the TUN, and a blackhole behind them.
+//!   each family into the TUN, and nothing behind them. Not a blackhole:
+//!   the kernel's reverse-path check looks the source of what comes in up
+//!   in this table too, and while the tunnel is down a blackhole there
+//!   would drop the replies to fips, which carries the tunnel back. With
+//!   the table empty the lookup goes on to the main table; what would
+//!   leave around the exit then is the firewall's to drop.
 //! - **The rules**, in order: what carries the mark, to the main table;
 //!   the private networks ([`PRIVATE4`], [`PRIVATE6`]: RFC 1918, link-local,
 //!   unique-local with the mesh in it), to the main table, since no exit
@@ -52,6 +57,7 @@ const PRIORITY_PRIVATE: u32 = 32701;
 const PRIORITY_REST: u32 = 32702;
 const PRIORITIES: [u32; 3] = [PRIORITY_MARK, PRIORITY_PRIVATE, PRIORITY_REST];
 const METRIC_TUN: &str = "1";
+/// The blackhole 0.4.0 put behind the tunnel's routes, taken away again.
 const METRIC_BLACKHOLE: &str = "4000";
 /// The dummy link the relay's address is on.
 pub const DNS_LINK: &str = "fipsexitdns0";
@@ -169,15 +175,12 @@ fn tun_routes(add: bool, tun: &str, own4: Ipv4Addr, own6: Ipv6Addr) -> Result<()
     Ok(())
 }
 
-fn blackholes(add: bool) -> Result<(), String> {
+/// 0.4.0's blackhole, where it is still there: while the tunnel was down
+/// it made the reverse-path check drop the replies to fips.
+fn remove_blackholes() {
     for family in ["-4", "-6"] {
-        let verb = if add { "replace" } else { "del" };
-        let r = ip(&[family, "route", verb, "blackhole", "default", "table", ROUTE_TABLE, "metric", METRIC_BLACKHOLE]);
-        if add {
-            r?;
-        }
+        let _ = ip(&[family, "route", "del", "blackhole", "default", "table", ROUTE_TABLE, "metric", METRIC_BLACKHOLE]);
     }
-    Ok(())
 }
 
 /// The node's firewall in this mode, loaded whole in place of the apps'
@@ -651,7 +654,7 @@ pub fn up(config: &Config) -> Result<(), String> {
     ip(&["addr", "replace", &format!("{own4}/32"), "dev", tun])?;
     ip(&["-6", "addr", "replace", &format!("{own6}/128"), "dev", tun, "nodad"])?;
     tun_routes(true, tun, own4, own6)?;
-    blackholes(config.kill_switch)?;
+    remove_blackholes();
     if config.dns == Dns::Exit {
         dns_link()?;
     }
@@ -731,10 +734,10 @@ pub struct Kept {
 }
 
 /// Every few seconds, once `up` has begun: what someone else took away put
-/// back (the firewall's table, after an nftables reload; the rules; the
-/// blackhole); are fips's sockets still marked (if not twice in a row, no
-/// route into the TUN until they are, and the blackhole holds); the
-/// uplinks' reverse paths; resolved's settings.
+/// back (the firewall's table, after an nftables reload; the rules); are
+/// fips's sockets still marked (if not twice in a row, no route into the
+/// TUN until they are, and the firewall holds what would leave around the
+/// exit); the uplinks' reverse paths; resolved's settings.
 pub fn keep(config: Config, state: Arc<crate::daemon::State>) {
     let own6 = Ipv6Addr::from(state.own6);
     let own4 = Ipv4Addr::from(fips_exit_net::inner_ipv4(&state.own6));
@@ -762,10 +765,6 @@ pub fn keep(config: Config, state: Arc<crate::daemon::State>) {
         }
         let shown = [("-4", "route"), ("-6", "route")]
             .map(|(family, what)| ip(&[family, what, "show", "table", ROUTE_TABLE]).unwrap_or_default());
-        if config.kill_switch && !shown.iter().all(|r| r.contains("blackhole")) {
-            eprintln!("fips-exit-client: the blackhole behind the tunnel was gone: set again");
-            let _ = blackholes(true);
-        }
 
         let marked = if config.fips_unit.is_empty() { Ok(()) } else { fips_marked(&config.fips_unit) };
         failed = if marked.is_ok() { 0 } else { failed + 1 };

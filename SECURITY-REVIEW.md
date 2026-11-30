@@ -424,7 +424,10 @@ IPv4 address derived from the client's fips address.
     (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`,
     `fc00::/7`, `fe80::/10`, which no exit carries), to `main`; everything
     else, to table 5171, whose default routes go into the TUN with a
-    blackhole behind them (with `KILL_SWITCH`). A public destination never
+    nothing behind them: a blackhole there would be where the kernel's
+    reverse-path check finds the source of a reply to fips while the
+    tunnel is down, and drop it (0.4.0 had one). The kill switch is the
+    firewall's guarantee. A public destination never
     follows the main table's routes, which a DHCP server can fill
     (TunnelVision); a private one does, wherever they lead. Rules
     are made what they should be by adding first and removing after,
@@ -437,7 +440,7 @@ IPv4 address derived from the client's fips address.
     `forward`, replies only; to the relay's address, from `lo` only. Only
     the client's own rules are ever removed (at its priorities, as it
     writes them). Every five seconds the daemon loads the table again if
-    it is gone, puts back missing rules and the blackhole, and checks
+    it is gone, puts back missing rules, and checks
     fips's mark (`fips_marked`: the unit's cgroup from systemd, the program
     on it by name, and no process called `fips` in this network namespace
     outside that cgroup and those below it); after two failed checks in a
@@ -1033,8 +1036,10 @@ IPv4 address derived from the client's fips address.
   where the daemon drops what comes from fips's ports; they do not leave
   around it.
 - **What someone else takes away is put back within five seconds.** Until
-  then, after an nftables reload, the guarantee is gone; the blackhole and
-  the rules, if left, still hold.
+  then, after an nftables reload, the guarantee is gone: with the tunnel
+  up, the rules still send what is not fips's or private into it; with
+  the tunnel down, what would leave around the exit does, for those five
+  seconds.
 
 ## Deliberate design choices — not findings
 

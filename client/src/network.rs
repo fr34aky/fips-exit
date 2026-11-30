@@ -27,10 +27,16 @@
 //! - **Reverse path:** a reply that comes in on the TUN has a source the
 //!   main table routes by the uplink, so the TUN's check is set loose.
 //! - **DNS:** the devices' questions on UDP port 53, to whatever address,
-//!   are redirected to the relay ([`RELAY_PORT`], beside the router's own
-//!   resolver), and on to the exit's resolver. TCP to the router's port 53
-//!   is refused, since the router's resolver would answer by the uplink;
-//!   TCP to other resolvers goes through the tunnel like the rest.
+//!   are sent (DNAT) to the relay at fixed addresses of the client's dummy
+//!   link, [`machine::RELAY`] and [`RELAY6`], port [`RELAY_PORT`], and on to
+//!   the exit's resolver: one socket for each, so that an answer comes
+//!   from the address the question was sent to, whatever addresses the
+//!   devices' interface has, and nothing listens before `up` has made the
+//!   link and the firewall that guards it. TCP to the router's port 53 is
+//!   refused, since the router's resolver would answer by the uplink; TCP
+//!   to other resolvers goes through the tunnel like the rest. With
+//!   `KILL_SWITCH=off` the service's stop takes both away ([`stopped`]), so
+//!   that the devices ask the router's resolver while there is no relay.
 
 use crate::config::{Config, Mode};
 use crate::machine::{self, ROUTE_TABLE};
@@ -41,9 +47,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Where the relay listens in this mode, on every address of the router's
-/// (the firewall lets the chosen interfaces and `lo` reach it, nothing else).
+/// Where the relay listens in this mode: on the dummy link's
+/// [`machine::RELAY`] and [`RELAY6`] (the firewall lets the chosen
+/// interfaces and `lo` reach it, nothing else).
 pub const RELAY_PORT: u16 = 5370;
+/// The relay's IPv6 address, on the dummy link: unique-local, outside the
+/// mesh's `fd00::/8`, and routed to nobody but this router.
+pub const RELAY6: Ipv6Addr = Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0x53);
 const PRIORITY_PROBE: u32 = 32700;
 /// What `check` marks its probes with, in this mode: they, and only they,
 /// of what the router sends itself, go into the tunnel. Not the whole
@@ -118,12 +128,16 @@ pub fn ruleset(config: &Config, exit: &Ipv6Addr, own4: Ipv4Addr, own6: Ipv6Addr)
          \t}}\n\
          \tchain dns {{\n\
          \t\ttype nat hook prerouting priority dstnat; policy accept;\n\
-         \t\tiifname {{ {devices} }} udp dport 53 redirect to :{RELAY_PORT}\n\
+         \t\tiifname {{ {devices} }} meta nfproto ipv4 udp dport 53 dnat ip to {relay4}:{RELAY_PORT}\n\
+         \t\tiifname {{ {devices} }} meta nfproto ipv6 udp dport 53 dnat ip6 to [{RELAY6}]:{RELAY_PORT}\n\
+         \t}}\n\
+         \tchain dns_tcp {{\n\
+         \t\ttype filter hook input priority filter; policy accept;\n\
+         \t\tiifname {{ {devices} }} tcp dport 53 reject with tcp reset\n\
          \t}}\n\
          \tchain input {{\n\
          \t\ttype filter hook input priority filter; policy accept;\n\
          \t\tudp dport {RELAY_PORT} iifname != {{ {devices}, \"lo\" }} drop\n\
-         \t\tiifname {{ {devices} }} tcp dport 53 reject with tcp reset\n\
          \t\tiifname \"{tun}\" ct state established,related accept\n\
          \t\tiifname \"{tun}\" drop\n\
          \t}}\n\
@@ -143,6 +157,7 @@ pub fn ruleset(config: &Config, exit: &Ipv6Addr, own4: Ipv4Addr, own6: Ipv6Addr)
          }}\n",
         out = clamp("oifname"),
         inward = clamp("iifname"),
+        relay4 = machine::RELAY,
     )
 }
 
@@ -184,6 +199,7 @@ pub fn up(config: &Config) -> Result<(), String> {
             "this node does not forward (net.ipv4.ip_forward is not 1): a network's mode is for a router".into()
         );
     }
+    machine::firewalld_ready("the devices")?;
     let own6 = crate::up::own_address(config)?;
     let own4 = Ipv4Addr::from(fips_exit_net::inner_ipv4(&own6.octets()));
     machine::remember("mode network")?;
@@ -191,6 +207,9 @@ pub fn up(config: &Config) -> Result<(), String> {
 
     let tun = config.tun.as_str();
     machine::tun_up(tun, own4, own6)?;
+    // The relay's addresses, which the devices' questions are sent to.
+    machine::dns_link()?;
+    ip(&["-6", "addr", "replace", &format!("{RELAY6}/128"), "dev", machine::DNS_LINK, "nodad"])?;
     if config.kill_switch {
         machine::dummy_for_routes(own4, own6)?;
         machine::behind_routes(true, own4, own6)?;
@@ -230,8 +249,9 @@ pub fn up(config: &Config) -> Result<(), String> {
 
 /// Every few seconds, once `up` has begun: the firewall's table, the rules
 /// and the routes put back when someone took them away; the TUN's reverse
-/// path loose.
-pub fn keep(config: Config, state: Arc<crate::daemon::State>) {
+/// path loose. By the config as it is now, which `up` set up last (a
+/// reload runs it), not as it was when the daemon started.
+pub fn keep(started: Config, state: Arc<crate::daemon::State>) {
     let own6 = Ipv6Addr::from(state.own6);
     let own4 = Ipv4Addr::from(fips_exit_net::inner_ipv4(&state.own6));
     let mut first = true;
@@ -242,6 +262,7 @@ pub fn keep(config: Config, state: Arc<crate::daemon::State>) {
             continue;
         }
         first = false;
+        let config = state.config_now(&started);
         if command("nft", &["list", "table", "inet", TABLE], None).is_err() {
             let exit = Ipv6Addr::from(state.exit());
             match command("nft", &["-f", "-"], Some(&ruleset(&config, &exit, own4, own6))) {
@@ -268,7 +289,23 @@ pub fn keep(config: Config, state: Arc<crate::daemon::State>) {
 
 /// What `check` asks the relay at, in this mode.
 pub fn relay_address() -> std::net::SocketAddr {
-    std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), RELAY_PORT)
+    std::net::SocketAddr::new(IpAddr::V4(machine::RELAY), RELAY_PORT)
+}
+
+/// The service stopped (`ExecStopPost=`): with `KILL_SWITCH=off`, the
+/// devices' DNS is no longer sent to a relay that is not there, so that
+/// they ask the router's resolver, as they use its connection, until the
+/// daemon is back and `up` loads the whole table again. With the kill
+/// switch nothing changes: nothing of theirs is to leave meanwhile.
+pub fn stopped(config: &Config) {
+    if config.mode != Mode::Network || config.kill_switch || machine::up_mode() != Some(Mode::Network) {
+        return;
+    }
+    for chain in ["dns", "dns_tcp"] {
+        // Its rules first: a chain is deleted only empty.
+        let script = format!("flush chain inet {TABLE} {chain}\ndelete chain inet {TABLE} {chain}\n");
+        let _ = command("nft", &["-f", "-"], Some(&script));
+    }
 }
 
 #[cfg(test)]
@@ -301,7 +338,18 @@ mod tests {
     fn the_ruleset() {
         let c = config("LAN_ACCESS=192.168.1.0/24\n");
         let r = ruleset(&c, &"fd99::2".parse().unwrap(), "100.84.0.5".parse().unwrap(), "fd14::5".parse().unwrap());
-        assert!(r.contains("iifname { \"br-guest\", \"wg0\" } udp dport 53 redirect to :5370"), "{r}");
+        assert!(
+            r.contains(
+                "iifname { \"br-guest\", \"wg0\" } meta nfproto ipv4 udp dport 53 dnat ip to 169.254.53.53:5370"
+            ),
+            "{r}"
+        );
+        assert!(
+            r.contains("iifname { \"br-guest\", \"wg0\" } meta nfproto ipv6 udp dport 53 dnat ip6 to [fc00::53]:5370"),
+            "{r}"
+        );
+        // The refusal in a chain of its own, which `stopped` takes away with the dns chain.
+        assert!(r.contains("chain dns_tcp {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiifname { \"br-guest\", \"wg0\" } tcp dport 53 reject with tcp reset\n\t}"), "{r}");
         assert!(r.contains("udp dport 5370 iifname != { \"br-guest\", \"wg0\", \"lo\" } drop"), "{r}");
         assert!(r.contains("iifname { \"br-guest\", \"wg0\" } tcp dport 53 reject with tcp reset"));
         assert!(r.contains("oifname \"fipsexitc0\" meta nfproto ipv4 snat ip to 100.84.0.5"));

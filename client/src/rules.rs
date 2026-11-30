@@ -128,7 +128,12 @@ pub fn sync(wanted: &[Rule], also_ours: &[Rule]) -> Result<(), String> {
         for rule in want.iter().filter(|r| !have.contains(r)) {
             crate::machine::remember(&rule.line())?;
             let args = rule.args("add");
-            ip(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+            // There already: added meanwhile by the other of `up` and the
+            // daemon, which both keep the rules.
+            match ip(&args.iter().map(String::as_str).collect::<Vec<_>>()) {
+                Err(e) if !e.contains("File exists") => return Err(e),
+                _ => {}
+            }
         }
         for rule in have.iter().filter(|r| !wanted.contains(r) && (recorded.contains(r) || also_ours.contains(r))) {
             let args = rule.args("del");

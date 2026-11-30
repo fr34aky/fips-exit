@@ -37,17 +37,21 @@ pub fn show(config: &Config) -> Result<(), String> {
             println!("Its namespace {} is there, with no way out until the daemon is back.", config.netns);
         }
         if let Some(mode) = crate::machine::up_mode() {
-            let (what, whose, nothing) = match mode {
-                crate::config::Mode::Network => {
-                    ("A network's", "the devices'", "Nothing of the devices' leaves around the exit")
-                }
-                _ => ("The whole machine's", "this machine's", "Nothing leaves this machine around the exit"),
+            let (what, meanwhile, nothing) = match mode {
+                crate::config::Mode::Network => (
+                    "A network's",
+                    "the devices' traffic, their names too, goes by the router's own connection",
+                    "Nothing of the devices' leaves around the exit",
+                ),
+                _ => (
+                    "The whole machine's",
+                    "this machine's traffic goes by its own connection",
+                    "Nothing leaves this machine around the exit",
+                ),
             };
             println!("{what} routes are set up: sudo fips-exit-client down takes them away.");
             if !config.kill_switch {
-                println!(
-                    "With KILL_SWITCH=off, {whose} traffic goes by the router's own connection until the daemon is back."
-                );
+                println!("With KILL_SWITCH=off, {meanwhile} until the daemon is back.");
             } else if crate::machine::behind_present() {
                 println!("{nothing} until it is back.");
             } else {

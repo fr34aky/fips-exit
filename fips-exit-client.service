@@ -24,6 +24,9 @@ Requires=fips.service
 # the route behind the tunnel's sends it to nothing, and holds without the
 # firewall, which nothing puts back while the daemon is stopped.
 # `fips-exit-client down` takes either away, after the service is stopped.
+# `stopped` changes one thing: with MODE=network and KILL_SWITCH=off, the
+# devices' DNS goes to the router's resolver while there is no relay (`up`
+# sends it to the relay again).
 RuntimeDirectory=fips-exit-client
 ExecStart=/usr/local/bin/fips-exit-client daemon
 ExecStartPost=/usr/local/bin/fips-exit-client up
@@ -31,6 +34,7 @@ ExecStartPost=/usr/local/bin/fips-exit-client up
 # it into fips's firewall drop-in and the node's own rule.
 ExecReload=/bin/kill -HUP $MAINPID
 ExecReload=/usr/local/bin/fips-exit-client up
+ExecStopPost=-/usr/local/bin/fips-exit-client stopped
 Restart=on-failure
 RestartSec=5
 

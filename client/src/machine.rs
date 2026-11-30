@@ -336,6 +336,21 @@ fn loosen_uplinks() -> Result<(), String> {
     Ok(())
 }
 
+/// Refused while firewalld checks IPv6's reverse paths strictly: replies
+/// come in where the main table would not send their source (to `whose`).
+pub(crate) fn firewalld_ready(whose: &str) -> Result<(), String> {
+    if command("systemctl", &["is-active", "firewalld"], None).is_ok_and(|s| s.trim() == "active")
+        && let Some(value) =
+            firewalld_strict(&std::fs::read_to_string("/etc/firewalld/firewalld.conf").unwrap_or_default())
+    {
+        return Err(format!(
+            "firewalld checks IPv6's reverse paths strictly (IPv6_rpfilter={value}), and would drop the \
+             replies to {whose}: set IPv6_rpfilter=loose in /etc/firewalld/firewalld.conf and reload firewalld"
+        ));
+    }
+    Ok(())
+}
+
 /// firewalld checks IPv6's reverse paths itself, before connection tracking:
 /// strictly, unless told `IPv6_rpfilter=loose`.
 fn firewalld_strict(conf: &str) -> Option<String> {
@@ -604,7 +619,7 @@ fn is_exit() -> bool {
 }
 
 /// The relay's dummy link, with its address.
-fn dns_link() -> Result<(), String> {
+pub(crate) fn dns_link() -> Result<(), String> {
     if ip(&["link", "show", "dev", DNS_LINK]).is_err() {
         ip(&["link", "add", DNS_LINK, "type", "dummy"])?;
     }
@@ -660,15 +675,7 @@ pub fn up(config: &Config) -> Result<(), String> {
             ));
         }
     }
-    if command("systemctl", &["is-active", "firewalld"], None).is_ok_and(|s| s.trim() == "active")
-        && let Some(value) =
-            firewalld_strict(&std::fs::read_to_string("/etc/firewalld/firewalld.conf").unwrap_or_default())
-    {
-        return Err(format!(
-            "firewalld checks IPv6's reverse paths strictly (IPv6_rpfilter={value}), and would drop the \
-             replies to fips: set IPv6_rpfilter=loose in /etc/firewalld/firewalld.conf and reload firewalld"
-        ));
-    }
+    firewalld_ready("fips")?;
     if config.resolver == Resolver::Resolved && config.dns == Dns::Exit {
         resolved_ready()?;
     }
@@ -775,8 +782,9 @@ pub struct Kept {
 /// route behind the tunnel's); are fips's sockets still marked (if not
 /// twice in a row, no route into the TUN until they are, and what would
 /// leave around the exit goes to nothing); the uplinks' reverse paths;
-/// resolved's settings.
-pub fn keep(config: Config, state: Arc<crate::daemon::State>) {
+/// resolved's settings. By the config as `up` last set it up (a reload runs
+/// it), not as it was when the daemon started.
+pub fn keep(started: Config, state: Arc<crate::daemon::State>) {
     let own6 = Ipv6Addr::from(state.own6);
     let own4 = Ipv4Addr::from(fips_exit_net::inner_ipv4(&state.own6));
     let kept = state.kept.clone();
@@ -789,6 +797,7 @@ pub fn keep(config: Config, state: Arc<crate::daemon::State>) {
             (routes_on, failed) = (None, 0);
             continue;
         }
+        let config = state.config_now(&started);
         if command("nft", &["list", "table", "inet", TABLE], None).is_err() {
             let exit = Ipv6Addr::from(state.exit());
             match command("nft", &["-f", "-"], Some(&ruleset(&config, &exit))) {

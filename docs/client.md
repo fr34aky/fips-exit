@@ -601,12 +601,14 @@ second.
   interface, so they never reach that table. One more rule routes what
   carries a probe mark into the tunnel, for `check`'s probes: not a rule
   by the router's inner addresses, since its fips address is one, and
-  what fips and the daemon send from it over the mesh must stay there. Traffic from those devices to the router's other
-  networks goes into the tunnel too, and the exit refuses it, unless
-  `LAN_ACCESS` lets it through first: a guest network is cut off from the
-  LAN by default. Every rule the client adds is written down, so that a
-  changed `NETWORK_IF` or `LAN_ACCESS`, and `down`, take away exactly the
-  client's own.
+  what fips and the daemon send from it over the mesh must stay there.
+  Traffic from those devices to the router's other networks goes into the
+  tunnel too, and the exit refuses it, unless `LAN_ACCESS` lets it through
+  first: a guest network is cut off from the LAN by default. Every rule
+  the client adds is written down, so that a changed `NETWORK_IF` or
+  `LAN_ACCESS`, and `down`, take away exactly the client's own; the daemon
+  keeps what `up` set up last, reading the config again (a reload runs
+  `up`), not what it started with.
 - **NAT:** the exit carries only this node's inner addresses, so what the
   devices send is translated to them on its way into the TUN, by naming
   the address (`snat`, `pf`'s `nat ... -> <address>`): IPv4 to the inner
@@ -623,13 +625,22 @@ second.
   interface's value and `all`'s is used; and the mode is refused while
   firewalld's IPv6 check is strict, as for the whole machine.
 - **DNS:** the devices' queries on UDP port 53, to whatever address, are
-  redirected to the relay, which listens on a port of its own (5370) beside
-  the router's own resolver; the firewall lets the chosen interfaces and
-  `lo` reach that port, nothing else. TCP to the router's own port 53 is
-  refused, since the router's resolver would answer by its uplink; TCP to
-  any other resolver, and DNS over TLS or HTTPS, goes through the tunnel
-  like the rest. Local names the router's resolver knows do not resolve
-  for the carried devices.
+  sent (`dnat`) to the relay at addresses of its own on the client's dummy
+  link, `169.254.53.53` and `fc00::53`, port 5370, beside the router's own
+  resolver. One socket for each: an answer comes from the address the
+  question was sent to, so that it is translated back, whatever addresses
+  the devices' interface has (a `redirect` sends to the interface's first
+  one, which a reply from a socket bound to all of them may not come
+  from). Nothing listens before `up` has made the link and loaded the
+  firewall, which lets the chosen interfaces and `lo` reach that port,
+  nothing else. TCP to the router's own port 53 is refused, since the
+  router's resolver would answer by its uplink; TCP to any other resolver,
+  and DNS over TLS or HTTPS, goes through the tunnel like the rest. Local
+  names the router's resolver knows do not resolve for the carried
+  devices. With `KILL_SWITCH=off` the unit's `ExecStopPost=`
+  (`fips-exit-client stopped`) takes the redirect and the refusal away,
+  so that the devices ask their own servers by the router's connection
+  while there is no relay; `up` puts them back.
 - **OpenWrt:** an fw4 zone for the TUN (forwarding from the chosen zones
   into it; the translation in the client's include, not fw4's `masq`), the
   rule as netifd's (`config rule` in
@@ -765,6 +776,10 @@ repository's release workflow beside the exit's tarballs:
   leave. One on this machine that asks over the mesh (fips-pub-domains,
   for the names published there) sends those questions by fips's
   interface, which the firewall lets out as it lets fips's own traffic.
+- With `KILL_SWITCH=off` and the daemon stopped, the whole machine's
+  names fail: resolved still sends them to the relay (its delegate, or
+  the dummy link as the only default route), which is not there. Putting
+  resolved back on every stop, and again on every start, is not done yet.
 - fips started outside its service (by hand, or under another init) has no
   mark on its sockets: the whole machine's mode is then refused, or its
   routes into the tunnel are taken away when that is found later, and

@@ -340,7 +340,7 @@ pub fn check(config: &Config) -> Result<(), String> {
         Ok(None) => "no answer".into(),
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && config.dns == Dns::Exit => format!(
             "refused: the daemon's relay does not listen {} (journalctl -u fips-exit-client)",
-            if machine { format!("on {relay}") } else { "in the namespace".into() }
+            if machine || network { format!("on {server}") } else { "in the namespace".into() }
         ),
         Err(e) => format!("not asked ({e})"),
     };

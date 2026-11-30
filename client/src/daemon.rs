@@ -228,6 +228,16 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// The config as it is now, for what keeps the routing: `up`, which
+    /// `systemctl reload` runs, may have set up changed settings. The one
+    /// the daemon started with where it does not read, or names another mode.
+    pub(crate) fn config_now(&self, started: &crate::config::Config) -> crate::config::Config {
+        crate::config::read(&self.config_path)
+            .ok()
+            .filter(|now| now.mode == started.mode && now.tun == started.tun)
+            .unwrap_or_else(|| started.clone())
+    }
+
     pub(crate) fn exit(&self) -> [u8; 16] {
         self.exit.read().unwrap_or_else(|e| e.into_inner()).0
     }
@@ -479,15 +489,28 @@ pub fn run(config_path: String) -> Result<(), String> {
     );
 
     if config.dns == crate::config::Dns::Exit {
+        let link = crate::machine::DNS_LINK.to_string();
         let listen = match config.mode {
-            crate::config::Mode::Apps => crate::relay::Listen::Namespace(format!("/run/netns/{}", config.netns)),
-            crate::config::Mode::Machine => crate::relay::Listen::Address(
-                std::net::SocketAddrV4::new(crate::machine::RELAY, 53),
-                crate::machine::DNS_LINK.into(),
-            ),
-            crate::config::Mode::Network => crate::relay::Listen::Port(crate::network::RELAY_PORT),
+            crate::config::Mode::Apps => vec![crate::relay::Listen::Namespace(format!("/run/netns/{}", config.netns))],
+            crate::config::Mode::Machine => {
+                vec![crate::relay::Listen::Address(std::net::SocketAddrV4::new(crate::machine::RELAY, 53), link)]
+            }
+            // One for each family, on the dummy link, which `up` makes:
+            // nothing listens before the firewall that guards it is there.
+            crate::config::Mode::Network => vec![
+                crate::relay::Listen::Address(
+                    std::net::SocketAddrV4::new(crate::machine::RELAY, crate::network::RELAY_PORT),
+                    link.clone(),
+                ),
+                crate::relay::Listen::Address6(
+                    std::net::SocketAddrV6::new(crate::network::RELAY6, crate::network::RELAY_PORT, 0, 0),
+                    link,
+                ),
+            ],
         };
-        crate::relay::spawn(state.clone(), listen).map_err(|e| format!("the DNS relay: {e}"))?;
+        for listen in listen {
+            crate::relay::spawn(state.clone(), listen).map_err(|e| format!("the DNS relay: {e}"))?;
+        }
     }
     if config.mode == crate::config::Mode::Machine {
         // What `up` set up, kept: fips's mark, the rules, reverse paths, DNS.

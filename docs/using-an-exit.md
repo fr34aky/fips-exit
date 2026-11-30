@@ -132,7 +132,9 @@ is allowed too).
 **When the tunnel is down** (the daemon stopped), nothing leaves the
 machine around the exit but fips's own traffic and the private networks': no internet,
 no names, until it is back or `sudo fips-exit-client down` takes it all
-away. `KILL_SWITCH=off` lets the machine use its own connection meanwhile.
+away. `KILL_SWITCH=off` lets the machine use its own connection meanwhile,
+but not for names: resolved still sends them to the relay, which is not
+there until the daemon is back (or `down`).
 The same holds while fips's sockets are not marked: the daemon looks every
 five seconds, and after two looks in a row takes the routes into the tunnel
 away until they are. What someone else takes away meanwhile, the daemon puts
@@ -187,10 +189,11 @@ may reach directly. What they send to the router itself (DHCP, its web
 page) stays on the router.
 
 **Names.** The devices' DNS questions (UDP port 53, to whatever address)
-are redirected to the client's relay on port 5370, and on to the exit's
-resolver. TCP to the router's own port 53 is refused, since the router's
-resolver would answer by its uplink; so local names the router's resolver
-knows (`printer.lan`) do not resolve for the carried devices.
+are sent to the client's relay, on addresses of its own (`169.254.53.53`
+and `fc00::53`, port 5370, on its dummy link `fipsexitdns0`), and on to
+the exit's resolver. TCP to the router's own port 53 is refused, since the
+router's resolver would answer by its uplink; so local names the router's
+resolver knows (`printer.lan`) do not resolve for the carried devices.
 
 **What it needs.** The router forwards (`net.ipv4.ip_forward=1`; IPv6
 only where `net.ipv6.conf.all.forwarding=1`), and its own firewall lets
@@ -199,7 +202,9 @@ its uplink. Nothing of fips's is changed: no drop-in, no mark.
 
 **When the tunnel is down**, the devices reach nothing but the router
 itself and `LAN_ACCESS`; `KILL_SWITCH=off` lets them use the router's own
-connection meanwhile. `status` says which interfaces are carried; `check`
+connection meanwhile, for their names too: the service's stop
+(`fips-exit-client stopped`) sends their DNS to the servers they ask
+again, until the daemon is back. `status` says which interfaces are carried; `check`
 pings through the exit from the router's inner addresses and asks the
 relay a name. `down` takes it all away, as for the other modes.
 

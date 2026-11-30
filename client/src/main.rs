@@ -36,6 +36,7 @@ const USAGE: &str = "usage: fips-exit-client <command> [--config FILE]   (defaul
   use <npub>              go through this exit: written into the config, and the daemon told\n\
   check                   what of the way through the exit works\n\
   down                    take away what up set up, either mode (stop the service first)\n\
+  stopped                 the unit's ExecStopPost=: with MODE=network and KILL_SWITCH=off, the devices' DNS to the router's resolver\n\
   mark-fips <unit>        fips's sockets marked, from the unit's ExecStartPre= (up writes it)";
 
 /// `[--config FILE]` and nothing else. A config of one's own is root's: a
@@ -80,6 +81,7 @@ fn main() {
         "daemon" => config_path(rest).and_then(daemon::run),
         "up" => root().and_then(|()| config_only(rest)).and_then(|c| up::up(&c)),
         "down" => root().and_then(|()| config_only(rest)).and_then(|c| up::down(&c)),
+        "stopped" => root().and_then(|()| config_only(rest)).map(|c| network::stopped(&c)),
         "run" => run::main(rest),
         "status" => config_only(rest).and_then(|c| status::show(&c)),
         "use" => root().and_then(|()| choose::main(rest)),

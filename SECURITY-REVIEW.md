@@ -491,14 +491,27 @@ IPv4 address derived from the client's fips address.
     only; with the kill switch, the devices reach nothing but the TUN and
     `LAN_ACCESS`; what they send into the TUN is translated (`snat`) to
     this node's inner addresses, the only ones the exit carries; their UDP
-    to port 53, to any address, is redirected to the relay's port (5370),
-    which the firewall lets only the chosen interfaces and `lo` reach; TCP
-    to the router's own port 53 is refused. The relay is item 20's, on
-    both families of every address; what it relays is counted as this
-    node's at the exit, which is what carrying the devices means. The
+    to port 53, to any address, is sent (`dnat`) to the relay at its own
+    addresses on the client's dummy link (`169.254.53.53`, `fc00::53`,
+    port 5370), one socket each, which the firewall lets only the chosen
+    interfaces and `lo` reach, and which are bound only once `up` has made
+    the link and loaded that firewall; TCP to the router's own port 53 is
+    refused. The relay is item 20's; what it relays is counted as this
+    node's at the exit, which is what carrying the devices means. With
+    `KILL_SWITCH=off`, the unit's `ExecStopPost=` (`stopped`) deletes the
+    two DNS chains, so that the devices' names go by the router's own
+    connection as the rest does; with the kill switch it changes nothing,
+    and if it fails, the redirect stays (closed). The
     TUN's reverse-path check is set loose (the daemon's own interface,
     made again when it starts). Interface names are held to an
-    interface's characters, `LAN_ACCESS` to networks.
+    interface's characters, and not `lo` or the client's dummy link
+    (`iif lo` would take the router's own traffic, fips's too);
+    `LAN_ACCESS` to networks, not `/0`, each once. The daemon keeps the
+    rules and the table by the config as it is now (a reload runs `up`
+    with it); a config that no longer reads, or names another mode, is
+    not followed. Adding a rule that is there already (`up` and the daemon
+    at once) counts as done. The mode is refused while firewalld checks
+    IPv6's reverse paths strictly, which would drop the devices' replies.
 
 ## Things that would be serious in this codebase
 

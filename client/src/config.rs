@@ -221,18 +221,37 @@ pub fn parse(text: &str) -> Result<Config, String> {
                 _ => return Err(format!("MODE={value}: neither apps, machine nor network")),
             },
             "NETWORK_IF" => {
-                config.network_if = value
-                    .split(|c: char| c == ',' || c.is_whitespace())
-                    .filter(|w| !w.is_empty())
-                    .map(|w| interface_name(key, w))
-                    .collect::<Result<_, _>>()?;
+                let mut names: Vec<String> = Vec::new();
+                for word in value.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+                    let name = interface_name(key, word)?;
+                    // lo would take the router's own traffic, fips's too; the
+                    // dummy link is the client's own.
+                    if name == "lo" || name == crate::machine::DNS_LINK {
+                        return Err(format!("NETWORK_IF: {name} is not an interface devices are behind"));
+                    }
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                config.network_if = names;
             }
             "LAN_ACCESS" => {
-                config.lan_access = value
-                    .split(|c: char| c == ',' || c.is_whitespace())
-                    .filter(|w| !w.is_empty())
-                    .map(|w| Net::parse(w).ok_or_else(|| format!("LAN_ACCESS: {w} is not a network (192.168.1.0/24)")))
-                    .collect::<Result<_, _>>()?;
+                let mut nets: Vec<Net> = Vec::new();
+                for word in value.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+                    let net = Net::parse(word)
+                        .ok_or_else(|| format!("LAN_ACCESS: {word} is not a network (192.168.1.0/24)"))?;
+                    if net.len == 0 {
+                        return Err(format!(
+                            "LAN_ACCESS: {word} is everything: for the devices to use the router's own \
+                             connection, do not carry them"
+                        ));
+                    }
+                    // The same network twice (192.168.1.0/24 and 192.168.1.5/24): once.
+                    if !nets.contains(&net) {
+                        nets.push(net);
+                    }
+                }
+                config.lan_access = nets;
             }
             "KILL_SWITCH" if !value.is_empty() => {
                 config.kill_switch = match value {
@@ -420,6 +439,13 @@ mod tests {
         assert!(parse("MODE=network\nNETWORK_IF=br;x\n").unwrap_err().contains("not an interface name"));
         assert!(parse("LAN_ACCESS=lan\n").unwrap_err().contains("not a network"));
         assert!(parse("LAN_ACCESS=10.0.0.0/33\n").unwrap_err().contains("not a network"));
+        assert!(parse("LAN_ACCESS=0.0.0.0/0\n").unwrap_err().contains("everything"));
+        assert!(parse("LAN_ACCESS=::/0\n").unwrap_err().contains("everything"));
+        assert!(parse("NETWORK_IF=lo\n").unwrap_err().contains("not an interface devices are behind"));
+        assert!(parse("NETWORK_IF=fipsexitdns0\n").unwrap_err().contains("not an interface devices are behind"));
+        // Each once, however often named.
+        let c = parse("NETWORK_IF=br0 br0,wg0\nLAN_ACCESS=192.168.1.0/24 192.168.1.5/24\n").unwrap();
+        assert_eq!((c.network_if.len(), c.lan_access.len()), (2, 1));
         assert!(parse("MODE=network\nNETWORK_IF=br0\nDNS=9.9.9.9\n").unwrap_err().contains("apps' mode"));
         assert_eq!(Net::parse("10.1.2.3/8").unwrap().to_string(), "10.0.0.0/8", "the host part cleared");
     }

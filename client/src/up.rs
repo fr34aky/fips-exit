@@ -1,5 +1,6 @@
 //! `fips-exit-client up` and `down`, for the apps' mode on Linux
-//! (docs/client.md, *Apps*).
+//! (docs/client.md, *Apps*); the whole machine's is in `machine.rs`, and
+//! `down` takes away what either left.
 //!
 //! `up` makes the network namespace the carried programs run in, and moves
 //! the daemon's TUN into it: the namespace's only way out. It gives the TUN
@@ -19,7 +20,7 @@
 //! Everything here is done with `ip` and `nft`, with names the config has
 //! already held to what such a name may be (`config.rs`).
 
-use crate::config::{Config, Dns};
+use crate::config::{Config, Dns, Mode};
 use fips_exit_net::{inner_ipv4, mesh_address};
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -28,13 +29,13 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// The name of the nftables table, in the namespace and in the node's own.
-const TABLE: &str = "fips_exit_client";
+pub(crate) const TABLE: &str = "fips_exit_client";
 /// TCP's MSS through the exit: 1280 bytes of mesh packet, less the outer
 /// IPv6 header (40), the inner header and TCP's (the exit clamps the same).
-const MSS_V4: u16 = 1200;
-const MSS_V6: u16 = 1180;
+pub(crate) const MSS_V4: u16 = 1200;
+pub(crate) const MSS_V6: u16 = 1180;
 
-fn command(program: &str, args: &[&str], input: Option<&str>) -> Result<String, String> {
+pub(crate) fn command(program: &str, args: &[&str], input: Option<&str>) -> Result<String, String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -52,7 +53,7 @@ fn command(program: &str, args: &[&str], input: Option<&str>) -> Result<String, 
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn ip(args: &[&str]) -> Result<String, String> {
+pub(crate) fn ip(args: &[&str]) -> Result<String, String> {
     command("ip", args, None)
 }
 
@@ -167,29 +168,61 @@ fn namespace_resolv(dns: Dns) -> String {
 }
 
 /// Written whole and renamed into place.
-fn write_file(path: &str, text: &str) -> Result<(), String> {
+pub(crate) fn write_file(path: &str, text: &str) -> Result<(), String> {
     let temp = format!("{path}.tmp");
     std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, path)).map_err(|e| format!("{path}: {e}"))
 }
 
-pub fn up(config: &Config) -> Result<(), String> {
-    if !cfg!(target_os = "linux") {
-        return Err("up: not on this system yet (docs/client.md, Phases)".into());
-    }
-    let exit = config.exit()?;
-    let ns = config.netns.as_str();
-    let tun = config.tun.as_str();
-    let own6 = (0..60)
+/// This node's fips address, once fips has put it on its interface.
+pub(crate) fn own_address(config: &Config) -> Result<Ipv6Addr, String> {
+    (0..60)
         .find_map(|i| {
             if i > 0 {
                 std::thread::sleep(Duration::from_millis(500));
             }
             mesh_address(&config.mesh_if)
         })
-        .ok_or_else(|| format!("{} has no fips address: is fips running?", config.mesh_if))?;
-    let own4 = Ipv4Addr::from(inner_ipv4(&own6));
-    let own6 = Ipv6Addr::from(own6);
-    let exit = Ipv6Addr::from(exit);
+        .map(Ipv6Addr::from)
+        .ok_or_else(|| format!("{} has no fips address: is fips running?", config.mesh_if))
+}
+
+/// fips's own firewall, opened to the exit's tunnel packets by a drop-in
+/// beside it, where it has the directory for one.
+pub(crate) fn fips_firewall_dropin(config: &Config, exit: &Ipv6Addr) -> Result<(), String> {
+    if let Some(dropin) = dropin_path(config) {
+        let rule = format!(
+            "# Written by fips-exit-client; do not edit.\nip6 saddr {exit} ip6 nexthdr {{ 4, 41, 44 }} accept\n"
+        );
+        if std::fs::read_to_string(&dropin).ok().as_deref() != Some(rule.as_str()) {
+            write_file(&dropin, &rule)?;
+            reload_fips_firewall(config)?;
+        }
+    }
+    Ok(())
+}
+
+/// `up`, in the config's mode.
+pub fn up(config: &Config) -> Result<(), String> {
+    match config.mode {
+        Mode::Apps => apps_up(config),
+        Mode::Machine => crate::machine::up(config),
+    }
+}
+
+fn apps_up(config: &Config) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err("up: not on this system yet (docs/client.md, Phases)".into());
+    }
+    if crate::machine::is_up() {
+        return Err("the whole machine's mode is still set up: sudo systemctl stop fips-exit-client, \
+                    sudo fips-exit-client down, then start the service again"
+            .into());
+    }
+    let exit = Ipv6Addr::from(config.exit()?);
+    let ns = config.netns.as_str();
+    let tun = config.tun.as_str();
+    let own6 = own_address(config)?;
+    let own4 = Ipv4Addr::from(inner_ipv4(&own6.octets()));
 
     if !Path::new(&netns_path(config)).exists() {
         ip(&["netns", "add", ns])?;
@@ -232,15 +265,7 @@ pub fn up(config: &Config) -> Result<(), String> {
         .unwrap_or_default();
     write_file(&format!("{etc}/nsswitch.conf"), &namespace_nsswitch(&host))?;
 
-    if let Some(dropin) = dropin_path(config) {
-        let rule = format!(
-            "# Written by fips-exit-client; do not edit.\nip6 saddr {exit} ip6 nexthdr {{ 4, 41, 44 }} accept\n"
-        );
-        if std::fs::read_to_string(&dropin).ok().as_deref() != Some(rule.as_str()) {
-            write_file(&dropin, &rule)?;
-            reload_fips_firewall(config)?;
-        }
-    }
+    fips_firewall_dropin(config, &exit)?;
     command("nft", &["-f", "-"], Some(&host_ruleset(&config.mesh_if, &exit)))?;
 
     println!("up: {ns} reaches the internet through the exit {}, as {own4} and {own6}.", config.exit_shown());
@@ -248,13 +273,17 @@ pub fn up(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-/// Is the daemon running? Its status file is rewritten every few seconds.
+/// Is the daemon running? Its status file is rewritten every few seconds,
+/// and names its process, which is gone at once when it stops: a file
+/// still fresh from a daemon just stopped does not count.
 pub fn daemon_alive(config: &Config) -> bool {
-    std::fs::metadata(&config.status)
+    let fresh = std::fs::metadata(&config.status)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_secs(10))
+        .is_some_and(|age| age < Duration::from_secs(10));
+    let pid = crate::status::read(&config.status).and_then(|s| s.get("pid")?.parse::<u32>().ok());
+    fresh && pid.is_none_or(|pid| Path::new(&format!("/proc/{pid}")).exists())
 }
 
 pub fn down(config: &Config) -> Result<(), String> {
@@ -266,7 +295,8 @@ pub fn down(config: &Config) -> Result<(), String> {
     }
     let ns = config.netns.as_str();
     let mut still = String::new();
-    if Path::new(&netns_path(config)).exists() {
+    let namespace = Path::new(&netns_path(config)).exists();
+    if namespace {
         still = ip(&["netns", "pids", ns]).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
         ip(&["netns", "del", ns])?;
     }
@@ -281,7 +311,14 @@ pub fn down(config: &Config) -> Result<(), String> {
         reload_fips_firewall(config)?;
     }
     let _ = command("nft", &["delete", "table", "inet", TABLE], None);
-    println!("down: {ns} and its firewall, DNS and drop-in are gone.");
+    let machine = Path::new(crate::machine::STATE).exists();
+    crate::machine::down(config)?;
+    if machine || config.mode == Mode::Machine {
+        println!("down: the whole machine's routes, rules, firewall and DNS are gone, and what they changed is back.");
+    }
+    if namespace || config.mode == Mode::Apps {
+        println!("down: {ns} and its firewall, DNS and drop-in are gone.");
+    }
     if !still.is_empty() {
         println!("Still running in it, now with no way out at all: {still}");
     }

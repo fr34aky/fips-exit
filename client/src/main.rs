@@ -6,16 +6,19 @@
 //! firewall and resolver (`up.rs`); `run` starts a program there
 //! (`run.rs`); `status` says what the daemon counted (`status.rs`); `use`
 //! chooses another exit (`choose.rs`); `check` says what of the way through
-//! it works (`check.rs`). So far for Linux, and for programs (the apps'
-//! mode): the whole machine and a network behind a router come with later
-//! phases.
+//! it works (`check.rs`). With `MODE=machine`, `up` routes the whole
+//! machine through the exit instead (`machine.rs`), with fips's sockets
+//! kept out of it by a mark that `mark-fips` puts on them (`bpf.rs`). So
+//! far for Linux; a network behind a router comes with a later phase.
 
 use std::ffi::OsString;
 
+mod bpf;
 mod check;
 mod choose;
 mod config;
 mod daemon;
+mod machine;
 mod relay;
 mod run;
 mod status;
@@ -24,12 +27,14 @@ mod up;
 const USAGE: &str = "usage: fips-exit-client <command> [--config FILE]   (default /etc/fips-exit/client.conf)\n\
   --version               the release it came with\n\
   daemon                  the tunnel to the exit, and its DNS relay (the service runs it)\n\
-  up                      the namespace the carried programs run in (the service runs it)\n\
+  up                      the namespace the carried programs run in, or with MODE=machine the\n\
+                          whole machine's routes, firewall and DNS (the service runs it)\n\
   run -- <program> ...    a program in that namespace, through the exit (as yourself)\n\
   status                  what the daemon counted\n\
   use <npub>              go through this exit: written into the config, and the daemon told\n\
   check                   what of the way through the exit works\n\
-  down                    take the namespace away (stop the service first)";
+  down                    take away what up set up, either mode (stop the service first)\n\
+  mark-fips <unit>        fips's sockets marked, from the unit's ExecStartPre= (up writes it)";
 
 /// `[--config FILE]` and nothing else. A config of one's own is root's: a
 /// command run as root for someone else (through sudo, doas or pkexec)
@@ -77,6 +82,12 @@ fn main() {
         "status" => config_only(rest).and_then(|c| status::show(&c)),
         "use" => root().and_then(|()| choose::main(rest)),
         "check" => root().and_then(|()| config_only(rest)).and_then(|c| check::check(&c)),
+        // The unit's name, not a config: a config that does not read must
+        // not keep fips from starting.
+        "mark-fips" => root().and_then(|()| match rest {
+            [unit] => unit.to_str().ok_or_else(|| USAGE.to_string()).and_then(bpf::mark_fips),
+            _ => Err(USAGE.into()),
+        }),
         "-h" | "--help" => {
             println!("{USAGE}");
             return;

@@ -9,9 +9,21 @@
 # its list, or this node has a package there (fips-exit-pay).
 EXIT=
 
-# Programs, started with `fips-exit-client run -- <program>`. The whole
-# machine and a network behind a router come with later versions.
+# What goes through the exit: programs started with `fips-exit-client run
+# -- <program>` (apps), or the whole machine (machine; docs/using-an-exit.md,
+# The whole machine). A network behind a router comes with a later version.
 #MODE=apps
+
+# The whole machine: with the tunnel down, nothing leaves around the exit
+# (on), or the machine uses its own connection meanwhile (off).
+#KILL_SWITCH=on
+# The whole machine: fips's unit, whose sockets are marked to keep them out
+# of the tunnel, and fips's config, read for a peer reached without a name.
+#FIPS_UNIT=fips.service
+#FIPS_CONFIG=/etc/fips/fips.yaml
+# The whole machine: systemd-resolved sends every name to the relay
+# (resolved), or the machine's resolver is yours to point there (none).
+#RESOLVER=resolved
 
 # Where the carried programs' names are looked up: the exit's resolver
 # (exit), or a public resolver reached through the exit (an address).

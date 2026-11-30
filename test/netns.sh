@@ -621,6 +621,232 @@ ok "down refuses while the daemon runs, and then takes the namespace, its files 
 kill $dns_pid
 "$here/fips-exit" remove laptop >/dev/null
 
+# --- the whole machine (MODE=machine) --------------------------------------------
+# A node c5 whose own uplink goes straight to the "internet": its LAN,
+# 192.168.88.0/24, and a public IPv6 network. What leaves around the exit
+# would arrive there too, and the server below says from where it came.
+# fips here is a stand-in that marks its own socket (FIPS_UNIT= : the BPF
+# program that marks fips's is tried as root in CI), and the names are the
+# relay's, without systemd-resolved (RESOLVER=none).
+C5=fd55:6677:8899:aabb::5
+C5V4=$(python3 -c '
+import ipaddress, sys
+a = ipaddress.IPv6Address(sys.argv[1]).packed
+print(ipaddress.IPv4Address(0x64400000 | ((a[1] << 16 | a[2] << 8 | a[3]) & 0x3fffff)))' $C5)
+ip netns add c5
+ip link add vc5 type veth peer name fips0 netns c5
+ip link set vc5 mtu 1280 master fips0 up
+ip -n c5 link set lo up
+ip -n c5 link set fips0 mtu 1280 up
+ip -n c5 -6 addr add $C5/128 dev fips0 nodad
+ip -n c5 -6 route add fd00::/8 dev fips0
+ip link add lan5 netns c5 type veth peer name lan5 netns inet
+ip -n c5 link set lan5 up
+ip -n inet link set lan5 up
+ip -n c5 addr add 192.168.88.5/24 dev lan5
+ip -n inet addr add 192.168.88.1/24 dev lan5
+ip -n c5 -6 addr add 2001:db8:88::5/64 dev lan5 nodad
+ip -n inet -6 addr add 2001:db8:88::1/64 dev lan5 nodad
+ip -n c5 route add default via 192.168.88.1
+ip -n c5 -6 route add default via 2001:db8:88::1
+no_offload c5 fips0 lan5
+# A strict reverse-path check on the uplink, as RHEL has it: up loosens it.
+ip netns exec c5 sh -c 'echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter; echo 1 > /proc/sys/net/ipv4/conf/lan5/rp_filter'
+cat > "$FIPS_EXIT_DIR/whoami.py" <<'PY'
+# Answers each datagram with the address it came from.
+import select, socket, sys
+sockets = []
+for host in sys.argv[2:]:
+    s = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM)
+    if ":" in host: s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+    s.bind((host, int(sys.argv[1]))); sockets.append(s)
+while True:
+    for s in select.select(sockets, [], [])[0]:
+        data, peer = s.recvfrom(4096)
+        s.sendto(peer[0].encode(), peer)
+PY
+ip netns exec inet python3 "$FIPS_EXIT_DIR/whoami.py" 4446 0.0.0.0 :: &
+whoami_pid=$!
+ip netns exec inet python3 "$FIPS_EXIT_DIR/whoami.py" 53 192.168.88.1 &
+lan_dns_pid=$!
+ip netns exec inet python3 "$FIPS_EXIT_DIR/dns.py" &
+dns_pid=$!
+seen() { # netns address [port] [mark] -> the source the other end saw, "timeout", or "unreachable"
+  ip netns exec "$1" python3 -c '
+import socket, sys
+to, port, mark = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+s = socket.socket(socket.AF_INET6 if ":" in to else socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1.5)
+if mark: s.setsockopt(socket.SOL_SOCKET, 36, mark)  # SO_MARK, as fips'"'"'s sockets carry it
+try:
+    for _ in range(2):
+        s.sendto(b"?", (to, port))
+        try: print(s.recv(4096).decode()); break
+        except socket.timeout: pass
+    else: print("timeout")
+except OSError: print("unreachable")' "$2" "${3:-4446}" "${4:-0}"
+}
+ask_name() { # netns server -> "answered", "timeout" or "unreachable": a DNS question to port 53
+  ip netns exec "$1" python3 -c '
+import socket, sys
+q = b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2)
+try:
+    s.sendto(q, (sys.argv[1], 53)); s.recv(4096); print("answered")
+except socket.timeout: print("timeout")
+except OSError: print("unreachable")' "$2"
+}
+FIPSMARK=$((0x10000000))
+[ "$(seen c5 8.8.8.2)" = 192.168.88.5 ] && [ "$(seen c5 2001:4860:1::2)" = 2001:db8:88::5 ] \
+  && [ "$(seen c5 192.168.88.1 53)" = 192.168.88.5 ] \
+  || fail "the stand-in internet or LAN resolver does not see c5 directly: $(seen c5 8.8.8.2) $(seen c5 2001:4860:1::2)"
+"$here/fips-exit" add $C5 desk >/dev/null
+cconf5="$FIPS_EXIT_DIR/client5.conf"
+printf 'peers:\n  - npub: npub1x\n    addresses:\n      - transport: udp\n        addr: "198.51.100.7:2121"\n' > "$FIPS_EXIT_DIR/fips.yaml"
+printf 'peers:\n  - npub: npub1x\n    addresses:\n      - transport: udp\n        addr: "peer.example:2121"\n' > "$FIPS_EXIT_DIR/fips-names.yaml"
+c5conf() { # the config, with what differs
+  printf 'EXIT=%s\nMODE=machine\nSTATUS=%s\nFIPS_FIREWALL=\nFIPS_UNIT=\nFIPS_CONFIG=%s\nRESOLVER=none\nCHECK_TO=8.8.8.2\n%b' \
+    $E "$FIPS_EXIT_DIR/c5.status" "$FIPS_EXIT_DIR/fips.yaml" "${1:-}" > "$cconf5"
+}
+c5conf
+c5() { nsenter --net=/run/netns/c5 "$client" "$@"; }
+start_c5() {
+  ip netns exec c5 "$client" daemon --config "$cconf5" 2>>"$FIPS_EXIT_DIR/client5.log" &
+  client5_pid=$!
+  c5 up --config "$cconf5" >/dev/null 2>>"$FIPS_EXIT_DIR/client5.log" || fail "up: $(cat "$FIPS_EXIT_DIR/client5.log")"
+}
+
+# Refused, before anything is changed: at a node that is an exit, and where
+# fips would need a name to come up at all.
+r=$("$client" up --config "$cconf5" 2>&1) && fail "up in the whole machine's mode at the exit itself"
+echo "$r" | grep -q "this node is an exit" || fail "up at the exit: $r"
+c5conf "FIPS_CONFIG=$FIPS_EXIT_DIR/fips-names.yaml\n"
+r=$(c5 up --config "$cconf5" 2>&1) && fail "up with every fips peer by a host name"
+echo "$r" | grep -q "reached by a host name" || fail "up with fips's peers by name: $r"
+ip -n c5 rule | grep -q "lookup 5171" && fail "a refused up left a rule behind"
+c5conf
+ok "the whole machine's mode is refused at an exit, and where fips needs a name to come up"
+
+start_c5
+[ "$(seen c5 8.8.8.2)" = 8.8.8.1 ] || fail "IPv4 from the machine did not go through the exit: $(seen c5 8.8.8.2)"
+[ "$(seen c5 2001:4860:1::2)" = 2001:4860:1::1 ] || fail "IPv6 from the machine did not go through the exit: $(seen c5 2001:4860:1::2)"
+[ "$(fetch c5 8.8.8.2)" = 200000 ] || fail "TCP from the machine through the exit"
+[ "$(seen c5 8.8.8.2 4446 $FIPSMARK)" = 192.168.88.5 ] || fail "fips's marked socket did not go around the exit"
+[ "$(seen c5 2001:4860:1::2 4446 $FIPSMARK)" = 2001:db8:88::5 ] || fail "fips's marked IPv6 socket did not go around the exit"
+[ "$(seen c5 192.168.88.1)" = 192.168.88.5 ] || fail "the LAN is not reached directly: $(seen c5 192.168.88.1)"
+r=$(c5 check --config "$cconf5" 2>&1) || fail "check: $r"
+echo "$r" | grep -q "^All of it works\.$" || fail "check: $r"
+"$client" status --config "$cconf5" | grep -q "^The whole machine: through the exit, and nothing else" \
+  || fail "status: $("$client" status --config "$cconf5")"
+[ "$(ip netns exec c5 cat /proc/sys/net/ipv4/conf/lan5/rp_filter)" = 2 ] || fail "the uplink's reverse-path check is still strict"
+ok "the whole machine goes through the exit, both families; fips's marked sockets and the LAN go directly; check and status say so"
+
+# What a hostile DHCP server can push (TunnelVision): a route in the main
+# table changes nothing, since everything but fips and the LAN is routed
+# by the table of the client's own. And a rule of someone else's that
+# routes past it: the firewall drops what would leave around the exit.
+ip -n c5 route add 8.8.8.0/25 via 192.168.88.1
+[ "$(seen c5 8.8.8.2)" = 8.8.8.1 ] || fail "A ROUTE IN THE MAIN TABLE PULLED TRAFFIC OUT OF THE TUNNEL: $(seen c5 8.8.8.2)"
+ip -n c5 route del 8.8.8.0/25 via 192.168.88.1
+ip -n c5 rule add pref 100 to 8.8.8.2 lookup main
+r=$(seen c5 8.8.8.2)
+ip -n c5 rule del pref 100 to 8.8.8.2 lookup main
+[ "$r" = 192.168.88.5 ] && fail "TRAFFIC LEFT AROUND THE EXIT BY A RULE OF SOMEONE ELSE'S"
+# (A packet the firewall drops on its way out fails its send at once:
+# "unreachable" here.)
+[ "$(seen c5 192.168.88.1 53)" = 192.168.88.5 ] && fail "DNS REACHED THE LAN'S RESOLVER AROUND THE EXIT"
+ok "routes a DHCP server pushes change nothing, and the firewall drops what leaves around the exit, DNS to the LAN too"
+
+# Nothing comes in through the tunnel unasked.
+ip netns exec c5 python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 7777)); s.settimeout(3)
+try: s.recvfrom(4096); print("HEARD")
+except socket.timeout: print("quiet")' > "$FIPS_EXIT_DIR/c5.heard" &
+heard_pid=$!
+sleep 0.5
+python3 "$FIPS_EXIT_DIR/inject.py" 8.8.8.2 $C5V4 $C5
+wait $heard_pid
+[ "$(cat "$FIPS_EXIT_DIR/c5.heard")" = quiet ] || fail "A PACKET NOBODY ASKED FOR REACHED THE MACHINE THROUGH THE TUNNEL"
+ok "nothing comes in through the tunnel that was not asked for"
+
+# Private networks go directly, wherever the machine's routes to them
+# lead, since no exit carries them: one it has no address in, behind the
+# LAN's router, and one reached by the default route. (A public network
+# behind the same router does not: the TunnelVision test above.)
+ip -n inet addr add 10.20.0.1/16 dev lan5
+ip -n inet addr add 172.31.0.1/24 dev lan5
+ip -n c5 route add 10.20.0.0/16 via 192.168.88.1
+[ "$(seen c5 10.20.0.1)" = 192.168.88.5 ] || fail "a private network behind the LAN's router is not reached directly: $(seen c5 10.20.0.1)"
+[ "$(seen c5 172.31.0.1)" = 192.168.88.5 ] || fail "a private network by the default route is not reached directly: $(seen c5 172.31.0.1)"
+ip -n c5 route del 10.20.0.0/16 via 192.168.88.1
+ok "private networks go directly, those the machine has no address in too"
+
+# What someone else takes away is put back: the firewall, by an nftables
+# reload's flush; a rule, deleted. And the relay answers this machine
+# alone: a LAN neighbour that routes to its address gets nothing.
+ip netns exec c5 nft flush ruleset
+ip -n c5 rule del pref 32702 lookup 5171
+for _ in $(seq 30); do
+  ip netns exec c5 nft list chain inet fips_exit_client guard >/dev/null 2>&1 && ip -n c5 rule | grep -q "^32702:.*lookup 5171" && break
+  sleep 0.5
+done
+ip netns exec c5 nft list chain inet fips_exit_client guard >/dev/null 2>&1 || fail "the firewall was not put back after a flush"
+ip -n c5 rule | grep -q "^32702:.*lookup 5171" || fail "a deleted rule was not put back: $(ip -n c5 rule)"
+[ "$(seen c5 8.8.8.2)" = 8.8.8.1 ] || fail "not through the exit once the rules were put back"
+[ "$(ask_name c5 169.254.53.53)" = answered ] || fail "the relay does not answer the machine itself"
+ip -n inet route add 169.254.53.53/32 dev lan5
+r=$(ask_name inet 169.254.53.53)
+ip -n inet route del 169.254.53.53/32 dev lan5
+[ "$r" = answered ] && fail "THE RELAY ANSWERED A LAN NEIGHBOUR, THROUGH THE EXIT"
+ok "a flushed firewall and a deleted rule are put back, and the relay answers this machine alone"
+
+# use: another exit, the routes as they are; and apps' up is refused while
+# the whole machine's mode is set up.
+c5 use $C1 --config "$cconf5" >/dev/null 2>>"$FIPS_EXIT_DIR/client5.log" || fail "use: $(cat "$FIPS_EXIT_DIR/client5.log")"
+[ "$(seen c5 8.8.8.2)" = timeout ] || fail "the machine kept going through the old exit after use"
+c5 use $E --config "$cconf5" >/dev/null || fail "use, back"
+[ "$(seen c5 8.8.8.2)" = 8.8.8.1 ] || fail "the machine did not come back to the exit after use"
+sed 's/^MODE=machine$/MODE=apps/' "$cconf5" > "$cconf5.apps"
+r=$(c5 up --config "$cconf5.apps" 2>&1) && fail "apps' up while the whole machine's mode is set up"
+echo "$r" | grep -q "whole machine's mode is still set up" || fail "apps' up: $r"
+ok "use moves the whole machine to another exit and back, and the apps' mode waits for down"
+
+# The tunnel down: the blackhole holds, and only fips and the LAN go out.
+kill $client5_pid; wait $client5_pid 2>/dev/null || true
+r=$(seen c5 8.8.8.2)
+[ "$r" = 192.168.88.5 ] && fail "THE MACHINE REACHED THE INTERNET AROUND THE EXIT WITH THE TUNNEL DOWN"
+[ "$(seen c5 8.8.8.2 4446 $FIPSMARK)" = 192.168.88.5 ] || fail "fips's socket did not get out with the tunnel down"
+[ "$(seen c5 192.168.88.1)" = 192.168.88.5 ] || fail "the LAN went with the tunnel"
+"$client" status --config "$cconf5" 2>/dev/null | grep -q "nothing leaves this machine around the exit" \
+  || fail "status with the tunnel down: $("$client" status --config "$cconf5" 2>&1)"
+start_c5
+[ "$(seen c5 8.8.8.2)" = 8.8.8.1 ] || fail "the machine is not carried again once the daemon is back"
+ok "with the daemon stopped nothing leaves around the exit, but fips and the LAN; started again, it is carried again"
+
+# KILL_SWITCH=off: the machine's own connection, while the tunnel is down.
+kill $client5_pid; wait $client5_pid 2>/dev/null || true
+c5conf "KILL_SWITCH=off\n"
+start_c5
+[ "$(seen c5 8.8.8.2)" = 8.8.8.1 ] || fail "KILL_SWITCH=off: not through the exit while it is up"
+kill $client5_pid; wait $client5_pid 2>/dev/null || true
+[ "$(seen c5 8.8.8.2)" = 192.168.88.5 ] || fail "KILL_SWITCH=off: the machine's own connection with the tunnel down"
+ok "with KILL_SWITCH=off the machine uses its own connection while the tunnel is down"
+
+# down: everything goes, and what up changed is back. At once: the status
+# file names the daemon's process, which is gone.
+c5 down --config "$cconf5" >/dev/null || fail "down"
+ip -n c5 rule | grep -Eq "^327(00|01|02|03):" && fail "down left a rule: $(ip -n c5 rule)"
+ip -n c5 -6 rule | grep -Eq "^327(00|01|02|03):" && fail "down left an IPv6 rule: $(ip -n c5 -6 rule)"
+ip -n c5 route show table 5171 | grep -q . && fail "down left routes in the table"
+ip -n c5 link show fipsexitdns0 >/dev/null 2>&1 && fail "down left the relay's link"
+ip netns exec c5 nft list table inet fips_exit_client >/dev/null 2>&1 && fail "down left the firewall"
+[ -e /run/fips-exit-client.machine ] && fail "down left its state"
+[ "$(ip netns exec c5 cat /proc/sys/net/ipv4/conf/lan5/rp_filter)" = 1 ] || fail "down did not put the reverse-path check back"
+[ "$(seen c5 8.8.8.2)" = 192.168.88.5 ] || fail "after down the machine does not use its own connection"
+ok "down takes the routes, rules, firewall and relay's link away, and puts the reverse-path check back"
+kill $whoami_pid $lan_dns_pid $dns_pid
+"$here/fips-exit" remove desk >/dev/null
+
 # --- removal and teardown -----------------------------------------------------
 "$here/fips-exit" remove phone-one >/dev/null
 [ "$(ask c1 4 8.8.8.2 100)" = timeout ] || fail "removed client still passes"

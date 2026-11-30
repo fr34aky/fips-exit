@@ -7,6 +7,26 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- **The whole machine through an exit** (`MODE=machine` in
+  `client.conf`): everything the machine sends to the internet, not only
+  the programs `run` starts. fips's own sockets carry a mark from their
+  creation, put there by a BPF program that `fips-exit-client mark-fips`
+  attaches from a drop-in on `fips.service` (fips does not start without
+  it), and keep the machine's connection; so do the private networks
+  (RFC 1918, link-local, unique-local with the mesh), which no exit
+  carries. Everything else, the public internet, is routed into the
+  tunnel, never by routes a DHCP server hands out (TunnelVision), with a
+  blackhole behind it and a firewall that drops what would leave around
+  the exit, DNS to the LAN too: nothing leaves while the tunnel is down (`KILL_SWITCH=off` for
+  the machine's own connection meanwhile). systemd-resolved sends every
+  name to the relay, through a delegate (systemd 258 and later) or the
+  relay's own dummy interface. Refused at a node that is an exit, and
+  where fips could come up only by a name. `status` and `check` say what
+  they find in this mode; `down` takes either mode away.
+- New settings: `KILL_SWITCH`, `FIPS_UNIT`, `FIPS_CONFIG`, `RESOLVER`.
+
 ## [0.3.0] - 2026-11-29
 
 Exits are found where clients look, and clients look where exits publish:

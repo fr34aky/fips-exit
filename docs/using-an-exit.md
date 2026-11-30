@@ -1,10 +1,11 @@
 # Using an exit from Linux
 
 `fips-exit-client` sends the internet traffic of the programs you choose
-through an exit on the mesh, as fips2go does on a phone. The other programs
-keep the machine's own connection. It is the other side of `fips-exitd`, for
-a Linux fips node; the whole machine, a network behind a router, and the
-other systems fips runs on come later ([the client's design](client.md)).
+through an exit on the mesh, as fips2go does on a phone; the other programs
+keep the machine's own connection. Or that of the whole machine ([The whole
+machine](#the-whole-machine)). It is the other side of `fips-exitd`, for a
+Linux fips node; a network behind a router, and the other systems fips runs
+on, come later ([the client's design](client.md)).
 
 ## Set up
 
@@ -65,6 +66,89 @@ other systems fips runs on come later ([the client's design](client.md)).
 
    Through sudo every command reads the default config only, so such a rule
    gives no more than `run`.
+
+## The whole machine
+
+With `MODE=machine` in `/etc/fips-exit/client.conf`, everything the machine
+sends to the internet goes through the exit, not only what `run` starts:
+its programs, its updates, its containers. fips's own traffic keeps the
+machine's connection (it carries the tunnel), and so do the private
+networks: the LAN, and any other network in `10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7` (the mesh among them) or
+`fe80::/10`. An exit carries only the public internet.
+
+```sh
+sudo fips-exit-client use npub1…          # as before
+sudo sed -i 's/^#\?MODE=.*/MODE=machine/' /etc/fips-exit/client.conf
+sudo systemctl restart fips-exit-client    # writes fips's drop-in, and says fips is to restart
+sudo systemctl restart fips fips-exit-client   # once: see below
+sudo fips-exit-client check
+```
+
+What it needs, and `up` says so where it is missing:
+
+- **fips as its systemd service** (`fips.service`; `FIPS_UNIT` names
+  another). `up` adds a drop-in to it, so that every socket fips makes is
+  marked from the moment it is made, and the mark keeps it out of the
+  tunnel. A fips that was already running has unmarked sockets: restart it
+  once, with this service. From then on fips does not start without the
+  mark, rather than send its traffic into the tunnel it carries; `down`
+  removes the drop-in (also after a reboot).
+- **A peer fips reaches without a name**: a static peer by its IP address,
+  an Ethernet peer, or LAN rendezvous. Names resolve through the exit, so
+  through fips: a fips that knows its peers only by name never comes up.
+  `up` reads `/etc/fips/fips.yaml` for one (`FIPS_CONFIG`).
+- **systemd-resolved**, with `/etc/resolv.conf` leading to it, and
+  nftables. Not a node that is an exit itself, and firewalld only with
+  `IPv6_rpfilter=loose`.
+
+**What happens.** The daemon's TUN stays in the machine's own namespace,
+with a routing table of its own: a default route for each family into the
+TUN, and a blackhole behind it. Rules send fips's marked traffic and the
+private networks to the main table, wherever its routes to them lead (the
+LAN, a network behind the router, a container's), and everything else to
+that table: a public address never follows the main table's routes, which a
+DHCP server could otherwise fill to pull traffic out of the tunnel. A
+firewall lets in from the TUN only replies, and, behind the routes, drops
+what would leave by any other interface unless it is fips's or goes to a
+private network, and DNS that would leave by them at all, to the LAN's
+resolver too. A strict reverse-path check on the
+uplinks is made loose, since replies to fips come in unmarked; `down` puts
+it back.
+
+**Names.** The daemon's relay listens on `169.254.53.53`, on a small dummy
+interface of its own (`fipsexitdns0`), for this machine alone (the firewall
+drops what comes for it from anywhere else), and systemd-resolved sends
+every name there, through a delegate (systemd 258 and later) or that interface's own
+settings (before); the other interfaces stop being asked. `.fips` names stay
+with fips's own resolver. `RESOLVER=none` leaves resolved alone, for a
+machine whose resolver you point at the relay yourself (then `DNS=<address>`
+is allowed too).
+
+**When the tunnel is down** (the daemon stopped), nothing leaves the
+machine around the exit but fips's own traffic and the private networks': no internet,
+no names, until it is back or `sudo fips-exit-client down` takes it all
+away. `KILL_SWITCH=off` lets the machine use its own connection meanwhile.
+The same holds while fips's sockets are not marked: the daemon looks every
+five seconds, and after two looks in a row takes the routes into the tunnel
+away until they are. What someone else takes away meanwhile, the daemon puts
+back: the firewall after an nftables reload, a rule, the blackhole.
+
+**Status** says that the whole machine goes through the exit, whether fips's
+traffic is marked, and which networks go directly; **`check`** pings through the exit
+from the machine itself, and asks a name of the relay and of resolved.
+
+**Taking it away**, as for programs:
+
+```sh
+sudo systemctl disable --now fips-exit-client
+sudo fips-exit-client down
+```
+
+`down` removes the routes, the rules, the firewall, the relay's interface,
+resolved's settings and fips's drop-in, and puts back what they changed.
+fips keeps the mark on its sockets until it restarts, which changes
+nothing.
 
 ## In detail
 
@@ -161,7 +245,11 @@ anything but `EXIT`.
 | Setting | Default | |
 |---|---|---|
 | `EXIT` | — | The exit's npub (`fips-exit-client use` writes it), or its fips address. |
-| `MODE` | `apps` | Programs started with `run`. The others come later. |
+| `MODE` | `apps` | `apps`: programs started with `run`. `machine`: the whole machine ([The whole machine](#the-whole-machine)). A network behind a router comes later. |
+| `KILL_SWITCH` | `on` | The whole machine: `on`, nothing leaves around the exit while the tunnel is down; `off`, the machine's own connection meanwhile. |
+| `FIPS_UNIT` | `fips.service` | The whole machine: fips's systemd unit, whose sockets are marked. Empty for a fips that marks its sockets itself. |
+| `FIPS_CONFIG` | `/etc/fips/fips.yaml` | The whole machine: read for a peer fips reaches without a name. Empty to leave that to you. |
+| `RESOLVER` | `resolved` | The whole machine: `resolved` sends its names to the relay; `none` leaves the machine's resolver to you. |
 | `DNS` | `exit` | The exit's resolver, or the address of a public resolver reached through the exit. |
 | `FIPS_PORTS` | `2121` | fips's own UDP ports. A packet from one of them is never carried: fips's traffic inside the tunnel it carries would take the tunnel down. |
 | `NETNS` | `fips-exit` | The namespace's name. |
@@ -191,7 +279,16 @@ anything but `EXIT`.
 - **The exit's resolver is UDP only**: an answer too large for one mesh
   packet comes back truncated, and cannot be asked again over TCP.
 - **No mesh in the namespace**: `.fips` names and mesh nodes are not reached
-  from it, only the internet.
+  from it, only the internet. In the whole machine's mode the mesh stays
+  reached directly, as the LAN does.
+- **The whole machine's mode begins when the service starts**: after a
+  boot, until then, the machine uses its own connection. Connections open
+  when `up` runs are cut, as with any VPN: they were made from the
+  machine's own address.
+- **A resolver in systemd-resolved's global scope** (`DNS=` in
+  `resolved.conf`) is asked beside the relay in the whole machine's mode,
+  and its queries go through the exit (or are dropped, where they would
+  leave around it).
 - **An exit behind a home router** sends its own ICMP errors from its LAN
   address, which the client refuses like anything else from a private
   address: traceroute loses that hop.

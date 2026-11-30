@@ -15,11 +15,15 @@
 //! - From inside the namespace: is a name answered, by the exit's resolver
 //!   through the daemon's relay, or by `DNS`?
 //!
+//! In the whole machine's mode the same, from the machine itself, with the
+//! relay at its own address; and one more: does systemd-resolved answer
+//! the machine's names, which it should send to the relay?
+//!
 //! The pings are ICMP echo requests on raw sockets, and so this is root's.
 
 use crate::config::Config;
 #[cfg(target_os = "linux")]
-use crate::config::Dns;
+use crate::config::{Dns, Mode, Resolver};
 
 #[cfg(target_os = "linux")]
 mod probe {
@@ -181,12 +185,12 @@ mod probe {
         Ok(None)
     }
 
-    /// A question for `example.com`'s address (type A), with `id`.
-    pub fn query(id: u16) -> Vec<u8> {
-        let mut query = Vec::with_capacity(29);
+    /// A question for a name's address (type A), with `id`.
+    pub fn query(id: u16, name: &str) -> Vec<u8> {
+        let mut query = Vec::with_capacity(17 + name.len());
         query.extend_from_slice(&id.to_be_bytes());
         query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
-        for label in ["example", "com"] {
+        for label in name.split('.') {
             query.push(label.len() as u8);
             query.extend_from_slice(label.as_bytes());
         }
@@ -196,7 +200,7 @@ mod probe {
 
     /// Ask `server` for a name. How long the answer took and its code
     /// (RFC 1035's RCODE: 0 an answer, 2 a failure, 3 no such name).
-    pub fn ask(server: SocketAddr) -> io::Result<Option<(Duration, u8)>> {
+    pub fn ask(server: SocketAddr, name: &str) -> io::Result<Option<(Duration, u8)>> {
         let socket = UdpSocket::bind(if server.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })?;
         socket.connect(server)?;
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
@@ -204,7 +208,7 @@ mod probe {
         let mut buffer = [0u8; 1500];
         for try_ in 0..TRIES {
             let start = Instant::now();
-            socket.send(&query(id))?;
+            socket.send(&query(id, name))?;
             while let Some(left) = WAIT.checked_sub(start.elapsed()) {
                 socket.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
                 match socket.recv(&mut buffer) {
@@ -262,8 +266,13 @@ pub fn check(config: &Config) -> Result<(), String> {
             config.exit_shown()
         );
     }
+    let machine = config.mode == Mode::Machine;
     let netns = crate::up::netns_path(config);
-    let namespace = std::fs::File::open(&netns).map_err(|e| format!("{netns}: {e}: sudo fips-exit-client up"))?;
+    let namespace = if machine {
+        None
+    } else {
+        Some(std::fs::File::open(&netns).map_err(|e| format!("{netns}: {e}: sudo fips-exit-client up"))?)
+    };
     let own6 = fips_exit_net::mesh_address(&config.mesh_if)
         .ok_or_else(|| format!("{} has no fips address: is fips running?", config.mesh_if))?;
     println!("Through the exit {named}:");
@@ -281,8 +290,10 @@ pub fn check(config: &Config) -> Result<(), String> {
     }
     println!();
 
-    // Through the tunnel, from inside the namespace.
-    if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+    // Through the tunnel: from inside the namespace, or from the machine.
+    if let Some(namespace) = &namespace
+        && unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) } != 0
+    {
         return Err(format!("entering {netns}: {}", std::io::Error::last_os_error()));
     }
     let to = config.check_to;
@@ -294,22 +305,37 @@ pub fn check(config: &Config) -> Result<(), String> {
         shown(&small),
         shown(&large)
     );
+    let relay = if machine { crate::machine::RELAY } else { Ipv4Addr::LOCALHOST };
     let (resolver, server) = match config.dns {
-        Dns::Exit => ("the exit's resolver".to_string(), SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53)),
+        Dns::Exit => ("the exit's resolver".to_string(), SocketAddr::new(IpAddr::V4(relay), 53)),
         Dns::Server(addr) => (format!("{addr} through the exit"), SocketAddr::new(addr, 53)),
     };
-    let name = probe::ask(server);
+    let name = probe::ask(server, "example.com");
     let name_shown = match &name {
         Ok(Some((took, 0))) => format!("answered ({} ms)", took.as_millis()),
         Ok(Some((took, 3))) => format!("answered, no such name ({} ms)", took.as_millis()),
         Ok(Some((_, code))) => format!("a failure (code {code})"),
         Ok(None) => "no answer".into(),
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && config.dns == Dns::Exit => {
-            "refused: the daemon's relay does not listen in the namespace (journalctl -u fips-exit-client)".into()
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused && config.dns == Dns::Exit => format!(
+            "refused: the daemon's relay does not listen {} (journalctl -u fips-exit-client)",
+            if machine { format!("on {relay}") } else { "in the namespace".into() }
+        ),
         Err(e) => format!("not asked ({e})"),
     };
     println!("  a name (example.com), from {resolver}: {name_shown}");
+    // The machine's own names: systemd-resolved, which sends them to the
+    // relay. Answered there and not here is resolved not sending them.
+    let machine_names = (machine && config.resolver == Resolver::Resolved && config.dns == Dns::Exit).then(|| {
+        let answer = probe::ask(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)), 53), "example.com");
+        let shown = match &answer {
+            Ok(Some((took, 0 | 3))) => format!("answered ({} ms)", took.as_millis()),
+            Ok(Some((_, code))) => format!("a failure (code {code})"),
+            Ok(None) => "no answer".into(),
+            Err(e) => format!("not asked ({e})"),
+        };
+        println!("  a name, from this machine's resolver (systemd-resolved): {shown}");
+        matches!(answer, Ok(Some((_, 0 | 3))))
+    });
 
     let answered = |a: &std::io::Result<Option<std::time::Duration>>| matches!(a, Ok(Some(_)));
     let name_ok = matches!(name, Ok(Some((_, 0 | 3))));
@@ -324,6 +350,7 @@ pub fn check(config: &Config) -> Result<(), String> {
         small: answered(&small),
         large: answered(&large),
         name: name_ok,
+        machine_names,
     };
     let (verdict, works) = verdict(got, &to.to_string(), &paid_hint);
     println!("{verdict}");
@@ -340,6 +367,8 @@ struct Got {
     small: bool,
     large: bool,
     name: bool,
+    /// The machine's resolver, in the whole machine's mode.
+    machine_names: Option<bool>,
 }
 
 /// What it means, in one line, and whether all of it works. What came
@@ -348,8 +377,12 @@ struct Got {
 #[cfg(target_os = "linux")]
 fn verdict(got: Got, to: &str, paid_hint: &str) -> (String, bool) {
     let through = got.small || got.large || got.name;
-    let line = if got.small && got.large && got.name {
+    let line = if got.small && got.large && got.name && got.machine_names != Some(false) {
         return ("All of it works.".into(), true);
+    } else if got.small && got.large && got.name {
+        "Names through the relay are answered, and this machine's own are not: systemd-resolved does not send \
+         them to it (resolvectl status says where it does)."
+            .to_string()
     } else if !through && !got.mesh_small {
         "The exit is not reached over the mesh: is it up, and does fips have a way to it?".to_string()
     } else if !through {
@@ -386,10 +419,11 @@ mod tests {
 
     #[test]
     fn what_answered_is_said_as_what_it_means() {
-        let all = Got { mesh_small: true, mesh_large: true, small: true, large: true, name: true };
+        let all = Got { mesh_small: true, mesh_large: true, small: true, large: true, name: true, machine_names: None };
         let said = |got: Got| verdict(got, "1.1.1.1", "fips-exit-pay terms");
         assert_eq!(said(all), ("All of it works.".to_string(), true));
-        let none = Got { mesh_small: false, mesh_large: false, small: false, large: false, name: false };
+        let none =
+            Got { mesh_small: false, mesh_large: false, small: false, large: false, name: false, machine_names: None };
         assert!(said(none).0.contains("not reached over the mesh"));
         assert!(said(Got { mesh_small: true, ..none }).0.contains("carries nothing for this node"));
         // An exit that drops pings, behind which pings are dropped too:
@@ -405,6 +439,10 @@ mod tests {
         // Through the exit small and not large, the exit whole over the mesh.
         assert!(said(Got { mesh_large: true, name: true, ..lossy }).0.contains("fragments do not make it"));
         assert!(said(Got { name: false, ..all }).0.contains("names are not answered"));
+        // The whole machine: its own resolver too.
+        assert_eq!(said(Got { machine_names: Some(true), ..all }), ("All of it works.".to_string(), true));
+        let (line, works) = said(Got { machine_names: Some(false), ..all });
+        assert!(line.contains("systemd-resolved does not send them") && !works, "{line}");
     }
 
     #[test]
@@ -434,7 +472,7 @@ mod tests {
 
     #[test]
     fn the_question() {
-        let query = query(0xbeef);
+        let query = query(0xbeef, "example.com");
         assert_eq!(&query[..4], &[0xbe, 0xef, 0x01, 0x00]);
         assert_eq!(&query[12..], b"\x07example\x03com\x00\x00\x01\x00\x01");
     }

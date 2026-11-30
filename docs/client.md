@@ -1,10 +1,10 @@
 # A client for Linux, OpenWrt, FreeBSD and macOS: design
 
-**Status: phases 1 to 3 of eight are implemented**: the daemon, the apps'
-mode, and finding and choosing an exit, on Linux (`fips-exit-client`, in
-`client/`, with what it shares with the exit's daemon in `net/`, and
-`fips-exit-pay find`; [Using an exit from Linux](using-an-exit.md) is its
-page). This document says what is to be built, in which
+**Status: phases 1 to 4 of eight are implemented**: the daemon, the apps'
+mode, finding and choosing an exit, and the whole machine, on Linux
+(`fips-exit-client`, in `client/`, with what it shares with the exit's
+daemon in `net/`, and `fips-exit-pay find`; [Using an exit from
+Linux](using-an-exit.md) is its page). This document says what is to be built, in which
 order, and what was decided against. Each phase will arrive
 as its own pull request, and move what it implements from here into the
 README, a page in `docs/` and `SECURITY-REVIEW.md`; where building a phase
@@ -372,79 +372,112 @@ by then the kernel has chosen the source address.
 
 ### Linux
 
+Built in phase 4 (`client/src/machine.rs`, `client/src/bpf.rs`;
+`MODE=machine`).
+
 - **fips's sockets carry a mark from their creation.** A BPF program of the
-  kind `cgroup/sock_create` (four instructions: it sets the socket's mark
-  and lets it be created) is attached to `fips.service`'s cgroup by a
-  drop-in on that unit, `ExecStartPre=-fips-exit-client mark-fips`, which
-  runs in the service's cgroup before fips does and attaches it there
-  (`BPF_F_ALLOW_MULTI`, beside what systemd attaches itself). Every socket
+  kind `cgroup/sock_create` (four instructions: it sets the socket's mark,
+  `0x10000000`, and lets it be created) is attached to `fips.service`'s
+  cgroup by a drop-in on that unit that `up` writes,
+  `ExecStartPre=+fips-exit-client mark-fips fips.service` (`+`: with full
+  privileges, whatever user and sandbox the unit gives fips), which runs
+  in the service's cgroup (or its `.control`, for a unit that delegates)
+  before fips does and attaches it there
+  (`BPF_F_ALLOW_MULTI`, beside what systemd attaches itself; tried in CI
+  beside `IPAccounting=` and `IPAddressAllow=`). `mark-fips` refuses to
+  mark any cgroup but that unit's own, and reads no config, so that a
+  config that does not read cannot keep fips from starting. Every socket
   fips makes is marked before it sends anything: its UDP sockets, its TCP
-  transport, its Nostr relays, STUN. While the mode is on, a failure there
-  fails fips's start (the drop-in has no `-`): an unmarked fips would send
-  its traffic into the tunnel it carries, so it is not started at all, and
-  `fips-exit-client status` says why. `up` refuses while fips runs outside
-  its unit or without the program on its cgroup, and the daemon checks it
-  every few seconds; when it is gone, the default routes into the TUN are
-  taken away and the blackhole stays, so that nothing leaks and nothing
-  loops. `down` removes the drop-in. It needs cgroup v2 and a kernel with
-  BPF for cgroups, which the distributions' kernels have. That it holds
-  beside systemd's own programs on that cgroup is *to be tried*.
-- **A routing table of its own** holds a default route for each family into
-  the TUN (IPv6 with the fips address as source), and a blackhole default
-  with a higher metric behind it.
-- **The rules**, in order: what carries the mark, to the main table (fips,
-  and replies to it, below); `fd00::/8`, to the main table (the mesh); the
-  LAN, to the main table; everything else, to the table of its own. The
-  LAN is the host's connected prefixes that are also private (RFC 1918,
-  link-local, unique-local), kept in step with the host's addresses: not
-  the main table's routes in general (`suppress_prefixlength 0`, as
-  `wg-quick` has it), which a hostile DHCP server can fill with routes that
-  pull internet traffic out of the tunnel (TunnelVision, CVE-2024-3661),
-  nor a connected prefix wider than the private ranges.
+  transport, its Nostr relays, STUN. The drop-in has no `-`: an unmarked
+  fips would send its traffic into the tunnel it carries, so it is not
+  started at all. `up` refuses while fips runs without the program on its
+  cgroup (started before the drop-in: restarting it once, with this
+  service, is enough) or a process called `fips` runs outside its unit in
+  the machine's network namespace, and the daemon checks the same every
+  five seconds: when it does not hold twice in a row, the default routes
+  into the TUN are taken away and the blackhole stays, so that nothing
+  leaks and nothing loops. `down` removes the drop-in, by its header,
+  also after a boot has cleared what `up` wrote down in `/run`. It needs cgroup v2 and a kernel with BPF for cgroups, which
+  the distributions' kernels have. `FIPS_UNIT=` (empty) is for a fips that
+  marks its sockets itself (*Without the mark from fips itself*), and for
+  the namespace tests' stand-in.
+- **A routing table of its own**, 5171 (the exit's is 5170), holds a
+  default route for each family into the TUN (IPv6 with the fips address
+  as source), and a blackhole default with a higher metric behind it.
+- **The rules**, in order, at priorities 32700 to 32702: what carries the
+  mark, to the main table (fips, and replies to it); the private networks,
+  to the main table; everything else, to the table of its own. The private
+  networks are IPv4's RFC 1918 ranges and its link-local addresses
+  (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`) and
+  IPv6's unique-local and link-local ones (`fc00::/7`, with the mesh's
+  `fd00::/8` in it, and `fe80::/10`): an exit carries only the public
+  internet, and refuses them, so that through the tunnel they would reach
+  nothing. They go by the machine's own connection, whatever its routes
+  to them are: the LAN, a network behind the router, a container's. A
+  public destination never follows the main table's routes (not
+  `suppress_prefixlength 0`, as `wg-quick` has it), which a hostile DHCP
+  server can fill with routes that pull internet traffic out of the
+  tunnel (TunnelVision, CVE-2024-3661). The rules are changed by adding
+  what is missing before removing what is no longer wanted, so that no
+  moment is without them.
 - **Replies to fips** come in unmarked, and a strict reverse-path check
   would look their source up in the table of the tunnel and drop them:
   RHEL's `rp_filter=1`, and firewalld's IPv6 check, which runs before
   connection tracking and so before any mark could be restored from the
   connection. So the check has to be loose while the mode is on: `up` sets
-  `rp_filter` to 2 on the uplinks (and back on `down`), and refuses while
-  firewalld's IPv6 check is strict (`IPv6_rpfilter=loose` in its
-  configuration). Loose, a source is valid if any route leads to it, which
-  the tunnel's default does.
-- **The firewall**, a table of the client's own: from the TUN, replies
-  only; to the TUN, TCP's MSS clamped. And the guarantee behind the routes:
-  while the mode is on, what leaves by any interface but the TUN, `lo` and
-  `fips0` is dropped unless it carries fips's mark or goes to the LAN, and
-  DNS (UDP and TCP 53, and 853) is dropped unless it goes to the relay or to
-  fips's resolver. A route that someone else adds does not open a way
-  around the exit; it makes a destination unreachable.
+  `rp_filter` to 2 on the uplinks where it is strict (the daemon too, for
+  an uplink that comes later; `down` puts back what was there), and
+  refuses while firewalld's IPv6 check is strict (`IPv6_rpfilter=loose` in
+  its configuration). Loose, a source is valid if any route leads to it,
+  which the tunnel's default does.
+- **The firewall**, the client's table: from the TUN, replies only; to and
+  from the TUN, TCP's MSS clamped. And the guarantee behind the routes,
+  with the kill switch: what leaves by any interface but the TUN, `lo`,
+  `fips0` and the relay's link is dropped unless it carries fips's mark or
+  goes to a private network (or to multicast and IPv4's limited
+  broadcast, which neighbour discovery and DHCP need), and DNS (UDP and
+  TCP 53, and 853) does not leave by those interfaces at all, not to the
+  LAN's resolver either. A
+  route that someone else adds does not open a way around the exit; it
+  makes a destination unreachable. The relay's address answers this
+  machine alone: what comes for it by any interface but `lo` is dropped,
+  since Linux would otherwise answer a LAN neighbour that routes to it.
+  The daemon loads the table again when it is gone (an nftables reload
+  flushes it), and puts back a rule or the blackhole someone took away.
 - **When the tunnel is down** (the daemon stopped, the TUN gone), the
   blackhole is what the table holds, and the firewall drops the rest:
   nothing leaves around the exit. `fips-exit-client down` takes all of it
   away. `KILL_SWITCH=off` leaves out the blackhole and the guarantee, for
   those who prefer the machine's connection to none.
-- **DNS**: the relay gets a scope of its own in systemd-resolved, which
-  does not go with the TUN: a delegate of the client's (`dns-delegate.d`,
-  systemd 258 and later) or, before 258, a dummy link of the client's that
-  carries the relay's address, with `~.` and the default route for DNS,
-  while the other links' default route for DNS is turned off. Not the
-  global scope: before 258, fips's own resolver is there
+- **DNS**: the relay listens on `169.254.53.53`, on a dummy link of the
+  client's (`fipsexitdns0`), and systemd-resolved gets a scope that sends
+  every name there: a delegate of the client's (`dns-delegate.d`, systemd
+  258 and later, `DNS=169.254.53.53`, `Domains=~.`, `DefaultRoute=yes`)
+  or, before 258, the dummy link's own DNS settings, with `~.` and the
+  default route for DNS, which the daemon sets again when a restart of
+  resolved has forgotten them; the other links' default route for DNS is
+  turned off, and again when their manager turns it on. Not the global
+  scope: before 258, fips's own resolver is there
   (`resolved.conf.d/fips.conf`, `Domains=~fips`), and resolved routes a
   name between scopes by their domains, not between the servers of one
   scope. So `.fips` goes to fips's scope and everything else to the
   relay's. A name that another link's longer domain claims (a company's
-  search domain) would go to that link's server: the firewall drops it, so
-  such names stop resolving while the mode is on, rather than leaking.
-  LLMNR and mDNS answer single labels and `.local` on the LAN, and never
-  leave it. That resolved reaches the relay on its own dummy link is *to
-  be tried*, on systemd 252, 255 and 258.
+  search domain) would go to that link's server: the firewall drops it,
+  so such names stop resolving while the mode is on, rather than leaking.
+  A server in resolved's global scope is asked too (*Known gaps*). That
+  resolved reaches the relay through the dummy link's settings is tried
+  in CI, on the runner's systemd 255; the delegate is *to be tried* on 258
+  and later, with `test/machine-root.sh`. `RESOLVER=none` leaves resolved
+  alone, for a machine whose resolver is pointed at the relay otherwise.
 - **The names fips itself needs.** fips looks up its peers' host names, its
   Nostr relays and its STUN servers through the system's resolver, which
   in this mode asks the exit, through the tunnel that fips carries: before
   the tunnel is up, none resolves. So the tunnel has to come up without a
   name, over a peer that fips reaches by address (a static peer given as
-  an address, or a LAN peer); the relays and STUN servers resolve once it
-  is up. `up` refuses while every static peer in fips's configuration is a
-  host name.
+  an address over UDP or TCP, an Ethernet or Bluetooth peer, or LAN
+  rendezvous); the relays and STUN servers resolve once it is up. `up`
+  reads fips's configuration and refuses while it has none of these
+  (`FIPS_CONFIG=`, empty, leaves that to whoever runs it).
 
 It needs systemd and systemd-resolved, and nftables. A node that is also an
 exit (`fips-exit` is up) is refused this mode: its clients' packets would be
@@ -635,7 +668,7 @@ repository's release workflow beside the exit's tarballs:
 
 | | Package | Service | Tested in CI |
 |---|---|---|---|
-| Linux | the release tarball, `./install.sh client` | systemd | network namespaces without root (`test/netns.sh`); the BPF mark in a job that runs as root under systemd, with a stand-in service in place of fips |
+| Linux | the release tarball, `./install.sh client` | systemd | network namespaces without root (`test/netns.sh`); the BPF mark and resolved's scope in a job that runs as root under systemd, with a stand-in service in place of fips (`test/machine-root.sh`) |
 | OpenWrt | ipk and apk, musl, per target | procd | the namespace tests with fw4's rules, in OpenWrt's x86-64 root filesystem |
 | FreeBSD | pkg | rc.d | a FreeBSD VM, as fips-ui's CI has one, with VNET jails standing in for the namespaces |
 | macOS | pkg | launchd | a macOS runner, as root: the proxy and the routes against a stand-in exit |
@@ -650,7 +683,8 @@ repository's release workflow beside the exit's tarballs:
 - **Other nodes of the mesh** cannot use the tunnel: the daemon takes
   packets from the exit's address only, and fips vouches for it.
 - **The LAN** is not reached through the exit (the exit refuses private
-  destinations). In the whole machine's mode it stays reachable directly;
+  destinations). In the whole machine's mode every private network stays
+  reachable directly;
   in a network's mode, the devices carried reach it only if `LAN_ACCESS`
   says so.
 - **The devices behind a router** in a network's mode are carried under the
@@ -678,8 +712,15 @@ repository's release workflow beside the exit's tarballs:
 - The kernel's own IPv6 on the TUN (its link-local address, router
   solicitations, MLD) is dropped by the daemon and counted apart
   (`tun_link_local`).
-- The whole machine's mode on Linux uses one bit of the packet mark. Other
-  software that sets or clears it breaks the split.
+- The whole machine's mode on Linux uses one bit of the packet mark
+  (`0x10000000`). Other software that sets or clears it breaks the split.
+- The whole machine's mode begins when the service starts: after a boot,
+  until then, the machine uses its own connection.
+- A server in systemd-resolved's global scope (`DNS=` in `resolved.conf`,
+  or one another program puts there) is asked beside the relay. Its
+  queries go through the exit, or are dropped by the firewall where they
+  would leave around it; with `KILL_SWITCH=off` and the tunnel down, they
+  leave.
 - fips started outside its service (by hand, or under another init) has no
   mark on its sockets: the whole machine's mode is then refused, or taken
   down to its blackhole when that is found later, and `status` says so.
@@ -706,7 +747,7 @@ Each is a small pull request with its tests and its changes to the docs and
 | 1 | **Done.** **The daemon, on Linux.** The crate, with what it shares with `fips-exitd` in a small crate both use, and the TUN behind one function per system from the start (Linux's only, at first); `cargo check` for macOS and FreeBSD in CI from here on. The two loops for one exit, the checks on inner source and destination, the counts, SIGHUP. In `test/netns.sh` a client of the daemon beside the `ip6tnl` ones, carrying what they cannot (a 1278-byte UDP packet over IPv6, both ways), and refusing a packet from the exit with a mesh or LAN source. |
 | 2 | **Done.** **Apps, on Linux.** `up`, `down`, `run` and `status`: the namespace, its table, `/etc/netns/`, the relay, the drop-in for fips's firewall, the unit, `./install.sh client`. Tested in namespaces: a program in the client's namespace reaches the internet stand-in through the exit and nothing else; its names are answered by the exit; with the daemon stopped it reaches nothing; the exit cannot open a connection to it. |
 | 3 | **Done.** **Finding and choosing.** `EXIT` by npub; `fips-exit-pay find`, and the exit left out of `fips-exit-pay` the client's; `use` and `check`. Tests: an advert signed by the exit's own publisher, every field of it changed, the newest of each exit, the relay's address; `use` and `check` in `test/netns.sh`, at the exit and at a node that carries nothing. |
-| 4 | **The whole machine, on Linux.** The BPF mark and its drop-in (failing closed), the table, the rules, the LAN set, the firewall's guarantee, the blackhole, loose reverse paths, resolved's scope of its own, the check for a peer by address. Tested in namespaces for the routing, the guarantee and the blackhole (a stand-in for fips that marks its socket itself); the BPF program in the root CI job; resolved on systemd 252, 255 and 258. |
+| 4 | **Done.** **The whole machine, on Linux.** The BPF mark and its drop-in (failing closed), the table, the rules, the private networks, the firewall's guarantee, the blackhole, loose reverse paths, resolved's scope of its own, the check for a peer by address. Tested in namespaces for the routing, the guarantee, the blackhole, private networks reached directly (one the machine has no address in among them), a route a DHCP server pushes and a rule of someone else's (a stand-in for fips that marks its socket itself); as root in CI, the BPF program on a stand-in unit beside systemd's own programs, the unit not started without it, the daemon's check of it, and resolved on systemd 255. |
 | 5 | **A network: Linux routers and OpenWrt.** The rule, the NAT, the redirect; the OpenWrt package (fw4, netifd, UCI, procd). |
 | 6 | **FreeBSD.** Its TUN; apps by VNET jail; a network by FIB; the whole machine with fips in a FIB of its own. |
 | 7 | **macOS.** Its `utun`; apps by the SOCKS5 proxy; the whole machine with `udp.interface` and the two `/1` routes. |

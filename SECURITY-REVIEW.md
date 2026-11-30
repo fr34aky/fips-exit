@@ -397,7 +397,79 @@ IPv4 address derived from the client's fips address.
     thread), a ping to `CHECK_TO` and a DNS question. A reply counts only
     from the address asked, as an echo reply with this process's ID and the
     probe's sequence number, whole; it is read into a buffer of 2 KiB and
-    nothing of it is printed.
+    nothing of it is printed. In the whole machine's mode the same from
+    the machine itself, the relay asked at its own address, and resolved's
+    stub (`127.0.0.53`) asked once more.
+24. **`mark-fips <unit>`**, root, from fips's unit's `ExecStartPre=`, in
+    the drop-in `up` writes (`/etc/systemd/system/<unit>.d/`). A socket
+    with the mark leaves around the exit, so the mark is put on the cgroup
+    the command runs in only if that cgroup's path ends in `/<unit>`: run
+    anywhere else (a shell, another unit) it marks nothing. The unit's name
+    comes from the command line, held to a service's characters; no config
+    is read, so that a config that does not read cannot keep fips from
+    starting. It runs with `+`, with full privileges whatever user,
+    capabilities and system-call filter fips's unit gives fips, and still
+    in its cgroup; for a unit that delegates its cgroup, systemd runs it
+    in `.control` below, and the program goes on the unit's own. The program is fixed, four instructions (`bpf::program`,
+    whose bytes a test holds), of the kind `cgroup/sock_create`; it writes
+    the socket's mark and allows the socket. It is attached with
+    `BPF_F_ALLOW_MULTI`, once (a program of its name already there is
+    left), and goes with the cgroup. The drop-in has no `-`: if the mark
+    cannot be set, fips does not start, rather than sending its traffic
+    into the tunnel it carries. Everything is `bpf(2)` with the kernel's
+    own structures; what the kernel's verifier says on a refusal is read
+    from a 4 KiB buffer up to its first zero.
+25. **The whole machine's routes and firewall** (`machine.rs`), set up by
+    `up` as root. The rules: the mark, to `main`; the private networks
+    (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`,
+    `fc00::/7`, `fe80::/10`, which no exit carries), to `main`; everything
+    else, to table 5171, whose default routes go into the TUN with a
+    blackhole behind them (with `KILL_SWITCH`). A public destination never
+    follows the main table's routes, which a DHCP server can fill
+    (TunnelVision); a private one does, wherever they lead. Rules
+    are made what they should be by adding first and removing after,
+    compared as `ip rule show` prints them, so that no moment is without
+    them. The firewall's guarantee, at `postrouting`: by any interface but
+    the TUN, `lo`, fips's and the relay's link, DNS (TCP and UDP 53, 853)
+    is dropped, then what carries the mark passes, then what goes to a
+    private network, to multicast or to IPv4's limited broadcast, and the
+    rest is dropped. From the TUN, `input` and
+    `forward`, replies only; to the relay's address, from `lo` only. Only
+    the client's own rules are ever removed (at its priorities, as it
+    writes them). Every five seconds the daemon loads the table again if
+    it is gone, puts back missing rules and the blackhole, and checks
+    fips's mark (`fips_marked`: the unit's cgroup from systemd, the program
+    on it by name, and no process called `fips` in this network namespace
+    outside that cgroup and those below it); after two failed checks in a
+    row it takes the routes into the TUN away until the mark is back.
+    `up` writes down that it has begun before its first change, so that
+    what a failed `up` leaves is kept and taken away like the rest. Uplinks whose
+    reverse-path check is strict (`rp_filter` 1, the larger of `all`'s
+    and the interface's) are set to 2, and what each was is written to
+    `/run/fips-exit-client.machine` for `down`. Refused: at a node that is
+    an exit (its TUN, or its table), while the apps' namespace is there,
+    while firewalld checks IPv6's reverse paths strictly, and while fips
+    could come up only by a name.
+26. **DNS in the whole machine's mode.** The relay listens on
+    `169.254.53.53:53`, on a dummy link of the client's (`fipsexitdns0`),
+    and is otherwise the relay of item 20. systemd-resolved is pointed at
+    it: a delegate (`/etc/systemd/dns-delegate.d/`, systemd 258 and later)
+    or that link's own settings (before), which the daemon sets again when
+    resolved has forgotten them; other links' DNS default route is turned
+    off, and the daemon turns it off again when their manager turns it on.
+    `up` refuses where `/etc/resolv.conf` does not lead to resolved
+    (unless `RESOLVER=none`). `down` removes the delegate and the link and
+    turns on again the default routes it turned off, as written down; the
+    delegate and fips's drop-in it removes wherever they carry the client's
+    header, since `/run` does not outlive a boot and they do. The relay
+    answers the machine alone (item 25): it reads no more than in item 20,
+    and what it relays is counted as the machine's at the exit.
+27. **fips's configuration**, read by `up` as root (`FIPS_CONFIG`, by
+    default `/etc/fips/fips.yaml`, which holds no key: fips keeps that in
+    `fips.key`), line by line, for one peer reached without a name (UDP or
+    TCP to an IP address, Ethernet, Bluetooth) or LAN rendezvous turned
+    on. What it reads decides only whether `up` goes on; nothing of it is
+    printed, written or passed on.
 
 ## Things that would be serious in this codebase
 
@@ -943,6 +1015,26 @@ IPv4 address derived from the client's fips address.
   is under the invoice's signature, which the command does not verify: it
   has no signature code. A wallet that pays the invoice does verify it,
   and shows the amount again.
+- **The whole machine's mode leaves at boot.** Its rules, routes and
+  firewall are the kernel's, made by `up` when the service starts after
+  fips: until then, after a boot, the machine uses its own connection.
+- **Names can reach a resolver of resolved's global scope.** A server
+  named in `resolved.conf` (`DNS=`, or one a program such as
+  fips-pub-domains puts there) is asked beside the relay. Its queries
+  are routed like any other traffic: through the exit, or, to a private
+  network or from a marked socket, dropped by the firewall; with `KILL_SWITCH=off`
+  and the tunnel down, around it.
+- **The mark is one bit of the packet mark** (`0x10000000`), set by fips's
+  sockets and tested by the rules and the firewall. Other software that
+  sets that bit on its own sockets sends them around the exit.
+- **fips's mark is checked every five seconds, and acted on after two
+  checks.** Between a fips started outside its unit and the daemon
+  noticing, up to ten seconds, fips's own packets go into the tunnel,
+  where the daemon drops what comes from fips's ports; they do not leave
+  around it.
+- **What someone else takes away is put back within five seconds.** Until
+  then, after an nftables reload, the guarantee is gone; the blackhole and
+  the rules, if left, still hold.
 
 ## Deliberate design choices — not findings
 

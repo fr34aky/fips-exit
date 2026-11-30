@@ -7,6 +7,21 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Fixed
+
+- The whole machine's mode kept fips from its peers while the tunnel was
+  down: the blackhole behind the tunnel's routes was where the kernel's
+  reverse-path check looked up the source of every reply, and it dropped
+  the replies to fips, the one thing that carries the tunnel back. Behind
+  the tunnel's routes is now a route into the client's dummy link, which
+  discards what it is given and which the check passes. A connection a
+  program begins while the tunnel is down now goes on once it is back
+  (it is from the inner address), and the kill switch holds without the
+  firewall, which an nftables reload with the daemon stopped could take
+  away. `up` takes away a blackhole 0.4.0 left there first, and `status`
+  says when, with the daemon stopped, the route behind the tunnel's is
+  gone.
+
 ## [0.4.0] - 2026-11-30
 
 The whole machine through an exit: with `MODE=machine`, a Linux node sends

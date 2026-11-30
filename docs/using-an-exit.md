@@ -104,7 +104,9 @@ What it needs, and `up` says so where it is missing:
 
 **What happens.** The daemon's TUN stays in the machine's own namespace,
 with a routing table of its own: a default route for each family into the
-TUN, and a blackhole behind it. Rules send fips's marked traffic and the
+TUN, and behind them one into a dummy interface of the client's
+(`fipsexitdns0`), where what would leave while the tunnel is down goes to
+nothing. Rules send fips's marked traffic and the
 private networks to the main table, wherever its routes to them lead (the
 LAN, a network behind the router, a container's), and everything else to
 that table: a public address never follows the main table's routes, which a
@@ -132,7 +134,9 @@ away. `KILL_SWITCH=off` lets the machine use its own connection meanwhile.
 The same holds while fips's sockets are not marked: the daemon looks every
 five seconds, and after two looks in a row takes the routes into the tunnel
 away until they are. What someone else takes away meanwhile, the daemon puts
-back: the firewall after an nftables reload, a rule, the blackhole.
+back: the firewall after an nftables reload, a rule, the route into the
+dummy interface. A connection a program begins while the tunnel is down
+goes on once it is back.
 
 **Status** says that the whole machine goes through the exit, whether fips's
 traffic is marked, and which networks go directly; **`check`** pings through the exit

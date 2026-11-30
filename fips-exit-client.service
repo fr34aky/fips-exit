@@ -18,7 +18,9 @@ Requires=fips.service
 # There is no ExecStopPost=down on purpose: the namespace outlives the
 # daemon, so that what runs in it keeps running while the daemon starts
 # again, and reaches nothing meanwhile; and the whole machine's routes and
-# firewall outlive it, so that nothing leaves around the exit meanwhile.
+# firewall outlive it, so that nothing leaves around the exit meanwhile:
+# the route behind the tunnel's sends it to nothing, and holds without the
+# firewall, which nothing puts back while the daemon is stopped.
 # `fips-exit-client down` takes either away, after the service is stopped.
 RuntimeDirectory=fips-exit-client
 ExecStart=/usr/local/bin/fips-exit-client daemon

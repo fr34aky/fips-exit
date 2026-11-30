@@ -37,14 +37,18 @@ pub fn show(config: &Config) -> Result<(), String> {
             println!("Its namespace {} is there, with no way out until the daemon is back.", config.netns);
         }
         if crate::machine::is_up() {
-            println!(
-                "The whole machine's routes are set up{}: sudo fips-exit-client down takes them away.",
-                if config.kill_switch {
-                    ", and nothing leaves this machine around the exit until it is back"
-                } else {
-                    ""
-                }
-            );
+            println!("The whole machine's routes are set up: sudo fips-exit-client down takes them away.");
+            if !config.kill_switch {
+                println!("With KILL_SWITCH=off, the machine uses its own connection until the daemon is back.");
+            } else if crate::machine::behind_present() {
+                println!("Nothing leaves this machine around the exit until it is back.");
+            } else {
+                println!(
+                    "THE ROUTE BEHIND THE TUNNEL'S IS GONE (table {}): with the daemon stopped, only the \
+                     firewall keeps traffic from leaving around the exit. Start the service again.",
+                    crate::machine::ROUTE_TABLE
+                );
+            }
         }
         return Err("not running".into());
     };

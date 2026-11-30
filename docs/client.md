@@ -395,22 +395,26 @@ Built in phase 4 (`client/src/machine.rs`, `client/src/bpf.rs`;
   service, is enough) or a process called `fips` runs outside its unit in
   the machine's network namespace, and the daemon checks the same every
   five seconds: when it does not hold twice in a row, the default routes
-  into the TUN are taken away, and the firewall holds what would leave
-  around the exit, so that nothing leaks and nothing loops. `down` removes the drop-in, by its header,
+  into the TUN are taken away, and what would leave around the exit goes
+  to nothing (below), so that nothing leaks and nothing loops. `down` removes the drop-in, by its header,
   also after a boot has cleared what `up` wrote down in `/run`. It needs cgroup v2 and a kernel with BPF for cgroups, which
   the distributions' kernels have. `FIPS_UNIT=` (empty) is for a fips that
   marks its sockets itself (*Without the mark from fips itself*), and for
   the namespace tests' stand-in.
 - **A routing table of its own**, 5171 (the exit's is 5170), holds a
   default route for each family into the TUN (IPv6 with the fips address
-  as source), and nothing behind them. Not a blackhole: the kernel's
+  as source), and, with the kill switch, a default route behind them
+  (a higher metric) into the client's dummy link, `fipsexitdns0`, which
+  sends nothing anywhere. While the tunnel is down, what would leave
+  around the exit goes there, from this node's inner addresses (on that
+  link too): a connection begun then goes on when the tunnel is back,
+  with the source the exit carries. Not a blackhole: the kernel's
   reverse-path check looks the source of what comes in up in this table
-  as well, and while the tunnel is down a blackhole there makes it drop
-  the replies to fips, the one thing that carries the tunnel back (0.4.0
-  had one, and fips lost its peers so until the tunnel was back). With
-  the table empty, a lookup goes on to the main table, and the check
-  passes, strict as well; what would leave around the exit then is the
-  firewall's to drop.
+  as well, and a blackhole there makes it drop the replies to fips while
+  the tunnel is down, fips which carries the tunnel back (0.4.0 had one,
+  and fips lost its peers so until the tunnel was back). A route to a
+  link it passes, loose, as it passes the TUN's; and it holds without the
+  firewall, which an nftables reload can take away.
 - **The rules**, in order, at priorities 32700 to 32702: what carries the
   mark, to the main table (fips, and replies to it); the private networks,
   to the main table; everything else, to the table of its own. The private
@@ -450,13 +454,15 @@ Built in phase 4 (`client/src/machine.rs`, `client/src/bpf.rs`;
   machine alone: what comes for it by any interface but `lo` is dropped,
   since Linux would otherwise answer a LAN neighbour that routes to it.
   The daemon loads the table again when it is gone (an nftables reload
-  flushes it), and puts back a rule someone took away.
+  flushes it), and puts back a rule, or the route into the dummy link,
+  someone took away.
 - **When the tunnel is down** (the daemon stopped, the TUN gone), the
-  table is empty, and the firewall drops what would leave around the
-  exit: nothing does but fips's own traffic, which keeps its peers, and
-  the private networks'. `fips-exit-client down` takes all of it away.
-  `KILL_SWITCH=off` leaves out the guarantee, for those who prefer the
-  machine's connection to none.
+  route into the dummy link is what the table holds, and the firewall
+  drops what would leave around the exit besides: nothing does but fips's
+  own traffic, which keeps its peers, and the private networks'.
+  `fips-exit-client down` takes all of it away. `KILL_SWITCH=off` leaves
+  out that route and the guarantee, for those who prefer the machine's
+  connection to none.
 - **DNS**: the relay listens on `169.254.53.53`, on a dummy link of the
   client's (`fipsexitdns0`), and systemd-resolved gets a scope that sends
   every name there: a delegate of the client's (`dns-delegate.d`, systemd

@@ -55,7 +55,26 @@ grep -q "fips-exit-pay" /lib/upgrade/keep.d/fips-exit-client || fail "sysupgrade
 # Not configured: the service says so, and does not start.
 r=$(/etc/init.d/fips-exit-client start 2>&1)
 echo "$r" | grep -q "set EXIT and NETWORK_IF" || fail "start, not configured: $r"
-ok "the $format installs with its dependencies; the service is enabled, and waits for EXIT and NETWORK_IF"
+# Configured, as the client reads it: spaces around the key and the value.
+(
+	. /etc/init.d/fips-exit-client
+	CONFIG=/tmp/spaced.conf
+	printf '  EXIT = npub1x\nNETWORK_IF= br-guest\n' > $CONFIG
+	configured || fail "the service does not read EXIT and NETWORK_IF as the client does"
+	printf 'EXIT=\n#NETWORK_IF=br-guest\n' > $CONFIG
+	! configured || fail "the service takes an empty EXIT for one"
+) || exit 1
+# An image build: the service enabled in the image's root, nothing run.
+if [ "$format" = ipk ]; then
+	img=/tmp/image
+	mkdir -p $img/etc/init.d $img/etc/rc.d $img/lib $img/usr/share $img/var/lock
+	cp /etc/rc.common $img/etc/ && cp /etc/init.d/fips-exit-client $img/etc/init.d/
+	cp -a /lib/functions.sh /lib/functions $img/lib/ && cp -a /usr/share/libubox $img/usr/share/
+	IPKG_INSTROOT=$img sh /usr/lib/opkg/info/fips-exit-client.postinst || fail "postinst in an image build"
+	ls $img/etc/rc.d | grep -q "^S96fips-exit-client$" || fail "an image build does not enable the service: $(ls $img/etc/rc.d)"
+	image=" (in an image build too)"
+fi
+ok "the $format installs with its dependencies; the service is enabled${image:-}, and waits for EXIT and NETWORK_IF"
 
 # --- the router -------------------------------------------------------------
 echo 1 > /proc/sys/net/ipv4/ip_forward
@@ -181,10 +200,15 @@ fw4 -q reload || fail "fw4 reload"
 nft list table inet fips_exit_client >/dev/null 2>&1 || fail "fw4's reload took the client's table"
 r=$(fips-exit-client up --config $conf 2>&1) || fail "up again: $r"
 [ "$(md5sum /etc/config/firewall)" = "$sum" ] || fail "up again changed the firewall's config"
+# fw4's table without the client's rules, its config as it should be (a
+# reload that failed after the config was written): up reloads it.
+nft flush chain inet fw4 forward_guest
+fips-exit-client up --config $conf >/dev/null 2>&1 || fail "up with fw4's table behind its config"
+nft list chain inet fw4 forward_guest | grep -q "jump accept_to_fips_exit" || fail "up did not reload fw4 behind its config"
 reset
 send
 [ "$(count tun4)" -gt 0 ] || fail "after fw4's reload the device's packets do not reach the TUN"
-ok "fw4's reload leaves the client's table, and up again leaves fw4's config as it was"
+ok "fw4's reload leaves the client's table; up again leaves fw4's config as it was, and reloads fw4 where its table is behind it"
 
 # The tunnel down (the TUN gone with the daemon): nothing by wan.
 ip link del fipsexitc0

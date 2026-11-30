@@ -244,7 +244,8 @@ and reloads fw4 when they change:
 - a rule that lets the exit's tunnel packets in from fips's zone.
 
 They show in LuCI's firewall pages; `down`, and removing the package, take
-them away. Each device in `NETWORK_IF` has to be in a zone (its network in
+them away (where `down` does not work, the removal stops and says why, so
+that the client is still there to take away what holds the devices). Each device in `NETWORK_IF` has to be in a zone (its network in
 one): `up` says which is not. The router's own forwardings (guest to wan)
 stay as they are; with the kill switch, the client's table keeps the
 devices from them while the tunnel is down. IPv6 for the devices needs

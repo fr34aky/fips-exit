@@ -85,7 +85,8 @@ ipk)
 	ipk_version=$(echo "$version" | sed 's/-/~/')
 	control="$work/control"
 	mkdir -p "$control" "$work/ipk"
-	size=$(du -sk "$stage" | cut -f1)
+	# In bytes, as opkg reads it (ipkg-build writes it so).
+	size=$(du -sb "$stage" | cut -f1)
 	cat > "$control/control" <<-EOF
 	Package: $name
 	Version: $ipk_version

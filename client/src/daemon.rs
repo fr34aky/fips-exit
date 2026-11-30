@@ -530,8 +530,13 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
                 eprintln!("fips-exit-client: --up: this program's path is not known");
                 return;
             };
+            // The default config by itself: through sudo, `--config` is refused.
+            let mut args = vec!["up".to_string()];
+            if path != crate::config::DEFAULT_CONFIG {
+                args.extend(["--config".to_string(), path]);
+            }
             loop {
-                match std::process::Command::new(&exe).args(["up", "--config", &path]).status() {
+                match std::process::Command::new(&exe).args(&args).status() {
                     Ok(status) if status.success() => break,
                     Ok(_) => eprintln!("fips-exit-client: up did not work: again in 10 s"),
                     Err(e) => eprintln!("fips-exit-client: up: {e}: again in 10 s"),

@@ -16,10 +16,14 @@ STOP=09
 PROG=/usr/bin/fips-exit-client
 CONFIG=/etc/fips-exit/client.conf
 
-# EXIT and NETWORK_IF set in the config, as the service needs them.
+# EXIT and NETWORK_IF set in the config, as the service needs them, read
+# as the client reads them: spaces around the key and the value are not
+# part of either.
+set_in_config() {
+	grep -q "^[[:space:]]*$1[[:space:]]*=[[:space:]]*[^[:space:]]" "$CONFIG" 2>/dev/null
+}
 configured() {
-	grep -q '^EXIT=[^[:space:]]' "$CONFIG" 2>/dev/null &&
-		grep -q '^NETWORK_IF=[^[:space:]]' "$CONFIG" 2>/dev/null
+	set_in_config EXIT && set_in_config NETWORK_IF
 }
 
 start_service() {

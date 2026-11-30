@@ -3,14 +3,21 @@
 # .apk's post-install, and post-upgrade with PKG_UPGRADE=1 (openwrt/build.sh).
 #
 # A fresh install enables the service, which starts once the config names
-# EXIT and NETWORK_IF. An upgrade leaves enabled or not as it was, and starts
-# the new daemon where the service is enabled (prerm stopped the old one).
+# EXIT and NETWORK_IF. An upgrade leaves enabled or not as it was, and
+# restarts it where it is enabled: opkg runs no prerm of the old package's
+# on an upgrade, and procd takes a start of a running instance whose
+# command did not change for nothing, so the old daemon would go on.
 
-# An image build runs this on the build host: nothing to do there.
-[ -n "${IPKG_INSTROOT:-}" ] && exit 0
+# An image build (Image Builder, the SDK) runs this on the build host, with
+# the image's root in IPKG_INSTROOT: the service enabled there, as OpenWrt's
+# own default_postinst enables its packages' services, and nothing else.
+if [ -n "${IPKG_INSTROOT:-}" ]; then
+	/bin/sh "$IPKG_INSTROOT/etc/rc.common" "$IPKG_INSTROOT/etc/init.d/fips-exit-client" enable
+	exit 0
+fi
 
 [ "${PKG_UPGRADE:-0}" = 1 ] || /etc/init.d/fips-exit-client enable
 if /etc/init.d/fips-exit-client enabled; then
-	/etc/init.d/fips-exit-client start || true
+	/etc/init.d/fips-exit-client restart || true
 fi
 exit 0

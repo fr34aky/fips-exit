@@ -319,9 +319,13 @@ pub fn down(config: &Config) -> Result<(), String> {
         reload_fips_firewall(config)?;
     }
     let _ = command("nft", &["delete", "table", "inet", TABLE], None);
-    crate::openwrt::firewall_down()?;
     let machine = Path::new(crate::machine::STATE).exists();
-    crate::machine::down(config)?;
+    // The rules and routes first, then fw4's sections: a failure of either
+    // leaves the other done.
+    let routing = crate::machine::down(config);
+    let firewall = crate::openwrt::firewall_down();
+    routing?;
+    firewall?;
     if machine || config.mode != Mode::Apps {
         println!(
             "down: the routes, rules, firewall and DNS of the whole machine's or a network's mode are gone, and what they changed is back."

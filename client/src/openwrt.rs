@@ -26,6 +26,7 @@
 use crate::config::Config;
 use crate::up::command;
 use std::net::Ipv6Addr;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 /// The TUN's firewall zone, and the start of every section's name that is
@@ -119,8 +120,17 @@ fn wanted(tun: &str, zones: &[String], mesh_zone: Option<&str>, exit: &Ipv6Addr)
         ],
     )];
     let port = crate::network::RELAY_PORT.to_string();
+    let mut ids: Vec<String> = Vec::new();
     for zone in zones {
-        let id = ident(zone);
+        // Each zone's own, where two differ only in what UCI's names cannot hold.
+        let base = ident(zone);
+        let mut id = base.clone();
+        let mut n = 2;
+        while ids.contains(&id) {
+            id = format!("{base}_{n}");
+            n += 1;
+        }
+        ids.push(id.clone());
         sections.push(Section::new(format!("{ZONE}_from_{id}"), "forwarding", &[("src", &[zone]), ("dest", &[ZONE])]));
         let name = format!("fips-exit-client: the DNS relay, for {zone}");
         sections.push(Section::new(
@@ -179,6 +189,32 @@ fn fw4_loaded() -> bool {
     command("nft", &["list", "table", "inet", "fw4"], None).is_ok()
 }
 
+/// Whether fw4's loaded table has what the client's sections say: they
+/// may have been written, and fw4's reload have failed, since.
+fn loaded_as_wanted(table: &str, zones: &[String], tun: &str, exit: &Ipv6Addr) -> bool {
+    let chain = |name: &str| -> Option<&str> {
+        let body = &table[table.find(&format!("chain {name} {{"))?..];
+        Some(&body[..body.find("\n\t}").unwrap_or(body.len())])
+    };
+    chain(&format!("accept_to_{ZONE}")).is_some_and(|c| c.contains(&format!("oifname \"{tun}\"")))
+        && table.contains(&format!("ip6 saddr {exit} "))
+        && zones
+            .iter()
+            .all(|z| chain(&format!("forward_{z}")).is_some_and(|c| c.contains(&format!("jump accept_to_{ZONE}"))))
+}
+
+/// Held while the client's sections are read and written: `up` may run
+/// twice at once (the daemon's `--up`, a reload on an interface's coming
+/// up, `use`), and two batches would add to each other's lists.
+fn lock() -> Result<std::fs::File, String> {
+    let path = "/var/lock/fips-exit-client.lock";
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{path}: {e}"))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(format!("{path}: {}", std::io::Error::last_os_error()));
+    }
+    Ok(file)
+}
+
 /// fw4's sections for a network's mode, as they should be (`up`). Returns
 /// what to tell the user.
 pub fn firewall_up(config: &Config, exit: &Ipv6Addr) -> Result<Vec<String>, String> {
@@ -194,6 +230,7 @@ pub fn firewall_up(config: &Config, exit: &Ipv6Addr) -> Result<Vec<String>, Stri
             service("reload")
         )]);
     }
+    let _held = lock()?;
     let mut notes = Vec::new();
     let mut zones: Vec<String> = Vec::new();
     for device in &config.network_if {
@@ -211,11 +248,15 @@ pub fn firewall_up(config: &Config, exit: &Ipv6Addr) -> Result<Vec<String>, Stri
     let mut want_lines: Vec<String> = want.iter().flat_map(Section::shown).collect();
     want_lines.sort();
     let (have_lines, have_names) = ours_shown(&command("uci", &["-q", "show", "firewall"], None).unwrap_or_default());
-    if have_lines != want_lines {
+    let changed = have_lines != want_lines;
+    if changed {
         let mut batch: String = have_names.iter().map(|n| format!("delete firewall.{n}\n")).collect();
         batch.extend(want.iter().map(Section::batch));
         batch.push_str("commit firewall\n");
         command("uci", &["batch"], Some(&batch))?;
+    }
+    let table = command("nft", &["list", "table", "inet", "fw4"], None).unwrap_or_default();
+    if changed || !loaded_as_wanted(&table, &zones, &config.tun, exit) {
         command("fw4", &["-q", "reload"], None)?;
     }
     if !zones.is_empty() {
@@ -234,6 +275,7 @@ pub fn firewall_down() -> Result<(), String> {
     if !is_openwrt() {
         return Ok(());
     }
+    let _held = lock()?;
     let (_, names) = ours_shown(&command("uci", &["-q", "show", "firewall"], None).unwrap_or_default());
     if names.is_empty() {
         return Ok(());
@@ -285,6 +327,23 @@ mod tests {
         let any = wanted("fipsexitc0", &[], None, &exit);
         assert!(any.iter().flat_map(Section::shown).any(|l| l == "firewall.fips_exit_tunnel.src='*'"));
         assert_eq!(any.len(), 2, "the zone and the tunnel, no forwarding");
+        // Two zones that UCI's names would make one: each its own sections.
+        let two = wanted("fipsexitc0", &["iot-2".into(), "iot_2".into()], None, &exit);
+        let names: Vec<&str> = two.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"fips_exit_from_iot_2") && names.contains(&"fips_exit_from_iot_2_2"), "{names:?}");
+    }
+
+    #[test]
+    fn what_fw4_has_loaded() {
+        let exit: Ipv6Addr = "fd12:3456::1".parse().unwrap();
+        let table = "table inet fw4 {\n\tchain forward_guest {\n\t\tjump accept_to_fips_exit comment \"x\"\n\t}\n\
+                     \tchain input_fips {\n\t\tmeta l4proto 4 ip6 saddr fd12:3456::1 counter accept\n\t}\n\
+                     \tchain accept_to_fips_exit {\n\t\toifname \"fipsexitc0\" counter accept\n\t}\n}\n";
+        assert!(loaded_as_wanted(table, &["guest".into()], "fipsexitc0", &exit));
+        assert!(!loaded_as_wanted(table, &["guest".into(), "iot".into()], "fipsexitc0", &exit), "no forward_iot");
+        assert!(!loaded_as_wanted(table, &["guest".into()], "fipsexitc0", &"fd12:3456::2".parse().unwrap()));
+        assert!(!loaded_as_wanted(&table.replace("fd12:3456::1 ", "fd12:3456::10 "), &[], "fipsexitc0", &exit));
+        assert!(!loaded_as_wanted("table inet fw4 {\n}\n", &[], "fipsexitc0", &exit));
     }
 
     #[test]

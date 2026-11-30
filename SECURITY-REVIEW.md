@@ -519,9 +519,13 @@ IPv4 address derived from the client's fips address.
     and the zones' names (from `fw4 -q device`, UCI's names) and the
     exit's address; no value holds a quote. Only sections named
     `fips_exit…` are the client's: `up` deletes and writes exactly those,
-    only when they differ from what they should be, and `down` deletes
-    them; the user's own sections are not read for anything but fw4's
-    zone of a device. They are: the TUN's zone (input and forward
+    only when they differ from what they should be, and reloads fw4 then,
+    or when fw4's loaded table lacks them (a reload that failed after the
+    config was written); `down` deletes them. Both hold a lock
+    (`/var/lock/fips-exit-client.lock`), since `up` can run twice at once.
+    The user's own sections are not read for anything but fw4's zone of a
+    device; two zones whose names UCI's would make one get sections of
+    their own. They are: the TUN's zone (input and forward
     rejected: replies only, as the client's table besides); a forwarding
     from each zone of `NETWORK_IF`'s devices into it; for each such zone
     UDP to port 5370 accepted, which only the relay listens on, on its
@@ -534,9 +538,14 @@ IPv4 address derived from the client's fips address.
     `--up`, which runs `fips-exit-client up --config <the same file>` as a
     process of its own until it succeeds; `reload` sends SIGHUP and runs
     `up`; a trigger runs `reload` when an interface comes up. The removal
-    runs `down` once the daemon has ended; an upgrade does not, so that
-    the kill switch holds until the new daemon runs. A sysupgrade keeps
-    the config and `fips-exit-pay`'s state.
+    runs `down` where something is set up, again while the daemon ends,
+    and stops, the package kept, when it still fails: what it set up would
+    otherwise hold the devices with nothing left to take it away. An
+    upgrade restarts the service (opkg runs no prerm of the old package's,
+    and procd ignores a start of what runs) and does not run `down`, so
+    that the kill switch holds until the new daemon runs. An image build
+    only enables the service. A sysupgrade keeps the config and
+    `fips-exit-pay`'s state.
 
 ## Things that would be serious in this codebase
 

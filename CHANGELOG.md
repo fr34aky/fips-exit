@@ -7,25 +7,53 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-30
+
+The whole machine through an exit: with `MODE=machine`, a Linux node sends
+everything it sends to the internet through the exit, not only the
+programs `run` starts. fips's own traffic keeps the machine's connection,
+which it needs to carry the tunnel, and so do the private networks, which
+no exit carries. With the kill switch (on unless `KILL_SWITCH=off`),
+nothing else leaves while the tunnel is down but multicast and broadcast
+on the LAN, which neighbour discovery and DHCP need.
+
 ### Added
 
 - **The whole machine through an exit** (`MODE=machine` in
-  `client.conf`): everything the machine sends to the internet, not only
-  the programs `run` starts. fips's own sockets carry a mark from their
-  creation, put there by a BPF program that `fips-exit-client mark-fips`
-  attaches from a drop-in on `fips.service` (fips does not start without
-  it), and keep the machine's connection; so do the private networks
-  (RFC 1918, link-local, unique-local with the mesh), which no exit
-  carries. Everything else, the public internet, is routed into the
-  tunnel, never by routes a DHCP server hands out (TunnelVision), with a
-  blackhole behind it and a firewall that drops what would leave around
-  the exit, DNS to the LAN too: nothing leaves while the tunnel is down (`KILL_SWITCH=off` for
-  the machine's own connection meanwhile). systemd-resolved sends every
-  name to the relay, through a delegate (systemd 258 and later) or the
-  relay's own dummy interface. Refused at a node that is an exit, and
-  where fips could come up only by a name. `status` and `check` say what
-  they find in this mode; `down` takes either mode away.
+  `client.conf`; [Using an exit from Linux](https://github.com/fr34aky/fips-exit/blob/v0.4.0/docs/using-an-exit.md#the-whole-machine)).
+  fips's own sockets carry a mark from their creation, put there by a BPF
+  program that `fips-exit-client mark-fips` attaches from a drop-in on
+  `fips.service` (fips does not start without it), and keep the
+  machine's connection; so do the private networks (`10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `fc00::/7` with
+  the mesh in it, `fe80::/10`). Everything else, the public internet, is
+  routed into the tunnel, never by routes a DHCP server hands out
+  (TunnelVision). With the kill switch, a blackhole is behind the
+  tunnel's routes and a firewall drops what would leave around the exit,
+  DNS to the LAN's resolver too; with `KILL_SWITCH=off`, the machine's own
+  connection is used while the tunnel is down or fips's sockets are not
+  marked. systemd-resolved sends every name to the relay, through a
+  delegate (systemd 258 and later) or the relay's own dummy interface;
+  `DNS=<address>` is for the apps' mode, unless `RESOLVER=none` leaves
+  the machine's resolver to you. Strict reverse-path checks on the
+  uplinks are loosened (replies to fips come in unmarked), and put back
+  by `down`. The daemon puts back what someone else takes away (an
+  nftables reload's flush, a rule, the blackhole), and takes the routes
+  into the tunnel away while fips's sockets are not marked. Refused at a
+  node that is an exit, where fips could come up only by a name, and
+  while firewalld checks IPv6's reverse paths strictly
+  (`IPv6_rpfilter=loose` lets it). `status` and `check` say what they
+  find in this mode.
 - New settings: `KILL_SWITCH`, `FIPS_UNIT`, `FIPS_CONFIG`, `RESOLVER`.
+
+### Changed
+
+- `fips-exit-client down` takes away what either mode set up, so that a
+  mode changed in the config does not leave the other's behind. Going
+  from one mode to the other is: stop the service, `down`, start it
+  again; `up` refuses while the other mode is set up.
+- `status` and `down` know at once that the daemon has stopped (the
+  process its status file names is gone), not ten seconds later.
 
 ## [0.3.0] - 2026-11-29
 
@@ -120,7 +148,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.4.0
 [0.3.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.3.0
 [0.2.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.1.0

@@ -14,7 +14,8 @@ Linux](docs/using-an-exit.md)).
 
 - **Serves the devices you list**, and nothing else: they reach the public
   internet, not this host or its networks.
-- **Can be found**: an advert on Nostr, with a name, a note and a country.
+- **Can be found**: an advert on Nostr, with a name, a note and a country,
+  and on its local network by mDNS.
 - **Can sell access**: data packages for Cashu tokens, Lightning or bitcoin
   on the chain, through mints you name. You run no Lightning or Bitcoin
   node.

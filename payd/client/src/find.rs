@@ -15,6 +15,20 @@
 //! A relay is `wss://` anywhere, or `ws://<npub>.fips` on the mesh, where
 //! fips has encrypted and authenticated the connection already (the same
 //! rule as the exit's own publisher, `fips-exit advert`).
+//!
+//! An exit may also announce itself on the local network (`ADVERT_MDNS=on`):
+//! a DNS-SD service of its own, [`MDNS_SERVICE`], whose TXT record carries
+//! the same signed advert, in pieces (`e0`, `e1`, ...; `payd/proto/vectors/
+//! mdns.json`). The network is listened to for a few seconds while the
+//! relays are asked, but with `--no-lan`, and what is announced there counts
+//! as what a relay gives does: only as an event that holds. Anyone on the
+//! network can announce anything; nothing but the signed event is taken
+//! from it, so a false announcement can at most name an exit that signed
+//! that advert. Such an exit is marked *announced on this network*, which
+//! is all that is known: a copy of a distant exit's current advert,
+//! announced here, is marked so too. Listening, on the interfaces that
+//! broadcast (not fips's, not a tunnel), says on the network that something
+//! here looks.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -33,6 +47,86 @@ use crate::{Around, Asked, DONE, Stop, identity, now};
 /// the relays exits publish to by default, and fips2go asks.
 pub use fips_exit_proto::DEFAULT_RELAYS;
 const MAX_RELAYS: usize = 12;
+
+/// The service exits announce themselves as on a local network (mDNS), with
+/// their signed advert in its TXT record (`fips-exit advert`, ADVERT_MDNS=on).
+pub const MDNS_SERVICE: &str = "_fips-exit._udp.local.";
+/// How long the local network is listened to.
+const LAN_WAIT: Duration = Duration::from_secs(3);
+/// The most pieces, and bytes, of one announced advert that are read (a
+/// piece is at most 255 bytes, a TXT string's); and the most announcements
+/// kept.
+const MAX_PIECES: usize = 64;
+const MAX_ANNOUNCED: usize = 8 * 1024;
+const MAX_ANNOUNCEMENTS: usize = 500;
+
+/// The advert an announcement's TXT record carries (`get` is its value of a
+/// key): its pieces `e0`, `e1`, ... joined, as JSON. `None` for a record of
+/// another version, or one too large.
+pub fn announced(get: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Value> {
+    if get("v")? != b"1" {
+        return None;
+    }
+    let mut text = Vec::new();
+    for i in 0..MAX_PIECES {
+        let Some(piece) = get(&format!("e{i}")) else { break };
+        text.extend_from_slice(&piece);
+        if text.len() > MAX_ANNOUNCED {
+            return None;
+        }
+    }
+    serde_json::from_slice(&text).ok().filter(Value::is_object)
+}
+
+/// The interfaces that are no local network, as Linux says
+/// (`/sys/class/net`): those that do not broadcast, as fips's interface,
+/// a tunnel and loopback do not. None where there is no such directory.
+fn not_networks() -> Vec<String> {
+    const IFF_BROADCAST: u32 = 0x2;
+    let Ok(dir) = std::fs::read_dir("/sys/class/net") else { return Vec::new() };
+    dir.filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let flags = std::fs::read_to_string(entry.path().join("flags")).ok()?;
+            let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).ok()?;
+            (flags & IFF_BROADCAST == 0).then_some(name)
+        })
+        .collect()
+}
+
+/// The adverts announced on this network within `wait`: what browsing for
+/// [`MDNS_SERVICE`] resolves, on the interfaces that broadcast, read by
+/// [`announced`], not yet checked.
+pub fn lan_events(wait: Duration) -> Result<Vec<Value>, String> {
+    let daemon = mdns_sd::ServiceDaemon::new().map_err(|e| format!("mDNS: {e}"))?;
+    for name in not_networks() {
+        let _ = daemon.disable_interface(mdns_sd::IfKind::Name(name));
+    }
+    let browsing = daemon.browse(MDNS_SERVICE).map_err(|e| format!("mDNS: {e}"))?;
+    let deadline = Instant::now() + wait;
+    let mut events = Vec::new();
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match browsing.recv_timeout(left) {
+            Ok(mdns_sd::ServiceEvent::ServiceResolved(service)) => {
+                let txt = service.get_properties();
+                let get = |key: &str| txt.get_property_val(key).flatten().map(<[u8]>::to_vec);
+                if let Some(event) = announced(&get)
+                    && events.len() < MAX_ANNOUNCEMENTS
+                {
+                    events.push(event);
+                }
+            }
+            Ok(_) => {}
+            // Over, or the daemon gone.
+            Err(_) => break,
+        }
+    }
+    let _ = daemon.shutdown();
+    Ok(events)
+}
+
+/// What a relay, or the local network, gave: events not yet checked, or why none.
+type Given = Result<Vec<Value>, String>;
 
 /// The relays named, in order and each once, with `default` standing for
 /// [`DEFAULT_RELAYS`] where it is written.
@@ -412,7 +506,7 @@ fn described(advert: &Advert) -> String {
     }
 }
 
-/// `find [--country CC] [--free | --paid] [--relays "<url> ..."] [--json]`.
+/// `find [--country CC] [--free | --paid] [--relays "<url> ..."] [--no-lan] [--json]`.
 pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     let mut relays: Vec<Relay> = Vec::new();
     for url in named_relays(asked.value("--relays").unwrap_or("default")) {
@@ -460,12 +554,17 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         }
     }
     let tls = tls_config().map_err(Stop::Failed)?;
-    let answers: Vec<(&Relay, Result<Vec<Value>, String>)> = std::thread::scope(|scope| {
+    // The local network listened to meanwhile.
+    let listen = !asked.has("--no-lan");
+    let lan = around.lan;
+    let (answers, heard): (Vec<(&Relay, Given)>, Option<Given>) = std::thread::scope(|scope| {
+        let heard = listen.then(|| scope.spawn(|| lan(LAN_WAIT)));
         let asked: Vec<_> = asking.iter().map(|(relay, at)| (*relay, scope.spawn(|| ask(relay, at, &tls)))).collect();
-        asked
+        let answers = asked
             .into_iter()
             .map(|(relay, thread)| (relay, thread.join().unwrap_or_else(|_| Err("failed".into()))))
-            .collect()
+            .collect();
+        (answers, heard.map(|thread| thread.join().unwrap_or_else(|_| Err("failed".into()))))
     });
     let secp = secp256k1::Secp256k1::verification_only();
     let (mut events, mut answered) = (Vec::new(), 0);
@@ -482,13 +581,32 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
             Err(why) => failed.push((relay.url.clone(), why)),
         }
     }
+    // Who announced an advert that holds on this network.
+    let mut announced_here: Vec<String> = Vec::new();
+    match heard {
+        Some(Ok(given)) => {
+            for event in given.iter().filter_map(|event| verified(&secp, event)) {
+                let npub = npub_of(&event.pubkey);
+                if !announced_here.contains(&npub) {
+                    announced_here.push(npub);
+                }
+                events.push(event);
+            }
+        }
+        Some(Err(why)) => failed.push(("this network".into(), why)),
+        None => {}
+    }
     for (url, why) in &failed {
         note!(around, "fips-exit-pay: {}: {}", plain(url, 80), plain(why, 160));
     }
-    if answered == 0 {
-        return Err(Stop::Failed("no relay answered".into()));
-    }
     let (found, all) = select(&events, now(), country.as_deref(), access);
+    // Of those listed, the ones announced here: what the count says, and
+    // what keeps an answer from no relay from being a failure.
+    let here: Vec<&String> = found.iter().map(|exit| &exit.npub).filter(|npub| announced_here.contains(npub)).collect();
+    if answered == 0 && here.is_empty() {
+        let lan = if listen { ", and no exit is announced on this network" } else { "" };
+        return Err(Stop::Failed(format!("no relay answered{lan}")));
+    }
     if all > found.len() {
         note!(
             around,
@@ -514,6 +632,7 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
             let line = json!({
                 "npub": exit.npub, "name": advert.name, "about": advert.about, "access": advert.access.word(),
                 "country": advert.country, "created_at": exit.created_at, "expires": advert.expires, "terms": terms,
+                "announced_on_this_network": here.contains(&&exit.npub),
             });
             say!(around, "{}", ascii(&line));
         }
@@ -525,7 +644,12 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         (None, Some(access)) => format!(" ({})", access.word()),
         (None, None) => String::new(),
     };
-    say!(around, "{all} exit(s){of}, from {answered} of {} relay(s)", relays.len());
+    let lan = match (listen, here.len()) {
+        (false, _) => String::new(),
+        (true, 0) => ", none announced on this network".into(),
+        (true, n) => format!(", {n} announced on this network"),
+    };
+    say!(around, "{all} exit(s){of}, from {answered} of {} relay(s){lan}", relays.len());
     for exit in &found {
         let advert = &exit.advert;
         let name = if advert.name.is_empty() { "(no name)".to_string() } else { plain(&advert.name, 40) };
@@ -534,7 +658,8 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         if !advert.about.is_empty() {
             say!(around, "  {}", plain(&advert.about, 200));
         }
-        say!(around, "  {}", exit.npub);
+        let lan = if here.contains(&&exit.npub) { " (announced on this network)" } else { "" };
+        say!(around, "  {}{lan}", exit.npub);
     }
     if !found.is_empty() {
         say!(
@@ -676,6 +801,104 @@ mod tests {
         assert_eq!(described(&paid[0].advert), "paid, 50 sat a GB; packages: 1 GB for 1 day(s) 50 sat");
     }
 
+    /// The TXT record of an announcement as a map, and its value of a key.
+    fn txt_of(strings: &[&str]) -> std::collections::HashMap<String, Vec<u8>> {
+        strings
+            .iter()
+            .map(|s| {
+                let (k, v) = s.split_once('=').unwrap();
+                (k.to_string(), v.as_bytes().to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_announcement_is_read_as_the_vector_says() {
+        let vector: Value = serde_json::from_str(include_str!("../../proto/vectors/mdns.json")).unwrap();
+        let strings: Vec<&str> = vector["txt"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+        let txt = txt_of(&strings);
+        let read = announced(&|key| txt.get(key).cloned()).unwrap();
+        assert_eq!(read, vector["event"]);
+        let secp = secp256k1::Secp256k1::verification_only();
+        let event = verified(&secp, &read).expect("the announced advert holds");
+        assert_eq!(format!("npub={}", npub_of(&event.pubkey)), strings[1], "the npub beside it is its author's");
+        // A piece missing, another version, none at all, or too much: nothing.
+        let mut gap = txt.clone();
+        gap.remove("e1");
+        assert_eq!(announced(&|key| gap.get(key).cloned()), None);
+        let mut other = txt.clone();
+        other.insert("v".into(), b"2".to_vec());
+        assert_eq!(announced(&|key| other.get(key).cloned()), None);
+        assert_eq!(announced(&|key| (key == "v").then(|| b"1".to_vec())), None);
+        // An object of JSON in pieces of 255 bytes: read up to the limit, not past it.
+        let object = |bytes: usize| {
+            let text = format!("{{\"a\":\"{}\"}}", "x".repeat(bytes - 8));
+            move |key: &str| match key {
+                "v" => Some(b"1".to_vec()),
+                _ => {
+                    let i: usize = key.strip_prefix('e')?.parse().ok()?;
+                    text.as_bytes().chunks(255).nth(i).map(<[u8]>::to_vec)
+                }
+            }
+        };
+        assert!(announced(&object(MAX_ANNOUNCED)).is_some());
+        assert_eq!(announced(&object(MAX_ANNOUNCED + 1)), None);
+        const { assert!(MAX_ANNOUNCED < MAX_PIECES * 255, "the limit is reached before the pieces run out") };
+        // A piece changed: read, but it does not hold.
+        let mut changed = txt.clone();
+        let e0 = String::from_utf8(changed["e0"].clone()).unwrap().replacen("1800000000", "1800000001", 1);
+        changed.insert("e0".into(), e0.into_bytes());
+        assert_eq!(verified(&secp, &announced(&|key| changed.get(key).cloned()).unwrap()), None);
+    }
+
+    #[test]
+    fn what_is_announced_here_is_listed_with_or_without_relays() {
+        let now = crate::now();
+        let here = signed(11, now, &advert_tags("next door", "open", "DE", now + 3600));
+        let mut forged = signed(12, now, &advert_tags("forged", "open", "DE", now + 3600));
+        forged["tags"][4][1] = json!("changed after signing");
+        let heard = vec![here.clone(), forged, json!({"not": "an event"})];
+        let find = |args: &[&str]| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut line = vec!["find".to_string(), "--relays".into(), format!("ws://{NODE}.fips")];
+            line.extend(args.iter().map(|a| a.to_string()));
+            let ended = crate::run(
+                &line,
+                &mut Around {
+                    out: &mut out,
+                    err: &mut err,
+                    input: &mut std::io::empty(),
+                    env: &|_| None,
+                    // No relay is reached.
+                    resolve: &|_, _| Err(io::Error::other("no such host")),
+                    tty: false,
+                    pace: None,
+                    client_config: "/nonexistent/client.conf",
+                    lan: &|_| Ok(heard.clone()),
+                },
+            );
+            (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+        let (ended, out, err) = find(&[]);
+        assert_eq!(ended, DONE, "{err}");
+        assert!(out.starts_with("1 exit(s), from 0 of 1 relay(s), 1 announced on this network"), "{out}");
+        let npub = npub_of(&unhex::<32>(&here["pubkey"]).unwrap());
+        assert!(out.contains("next door, said to be in DE: open to every fips node"), "{out}");
+        assert!(out.contains(&format!("  {npub} (announced on this network)")), "{out}");
+        assert!(!out.contains("forged"), "{out}");
+        let (_, json, _) = find(&["--json"]);
+        assert!(json.contains("\"announced_on_this_network\":true"), "{json}");
+        // What is announced and not listed (another country) is not counted,
+        // and is no answer: as before, nothing answered.
+        let (ended, out, err) = find(&["--country", "IE"]);
+        assert_eq!((ended, out.as_str()), (crate::FAILED, ""), "{err}");
+        assert!(err.contains("no relay answered, and no exit is announced on this network"), "{err}");
+        // Not listened to: as before, nothing answered.
+        let (ended, out, err) = find(&["--no-lan"]);
+        assert_eq!((ended, out.as_str()), (crate::FAILED, ""), "{err}");
+        assert!(err.contains("no relay answered") && !err.contains("this network"), "{err}");
+    }
+
     const NODE: &str = "npub19gvc005p4zwlf6qldnd8yvpumyqcn4xkhedjwrfqs43udk27gkmqu9p3yl";
 
     /// A relay that answers one connection as `answer` says, on 127.0.0.1.
@@ -753,6 +976,7 @@ mod tests {
                 tty: false,
                 pace: None,
                 client_config: "/nonexistent/client.conf",
+                lan: &|_| Ok(Vec::new()),
             },
         );
         let err = String::from_utf8(err).unwrap();

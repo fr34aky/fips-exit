@@ -697,7 +697,15 @@ A paid exit counts what all of them use against this node's package.
   It lists name, country, access, price, packages and npub, or a line of
   JSON for each with `--json`; 100 at most, and how many more there were.
   A relay on the mesh is asked only at the address that follows from its
-  npub, as `fips-exit-pay` asks an exit. Its WebSocket client (`tungstenite`) and
+  npub, as `fips-exit-pay` asks an exit. Meanwhile it listens for three
+  seconds to the local network, but with `--no-lan`: an exit with
+  `ADVERT_MDNS=on` announces a DNS-SD service there, `_fips-exit._udp`,
+  through Avahi, whose TXT record carries the same signed advert in pieces
+  (`payd/proto/vectors/mdns.json`); what it carries counts as a relay's
+  events do, and such an exit is marked *announced on this network*, which
+  proves nothing of where it is. Only interfaces that broadcast are
+  listened on, not fips's or a tunnel. Browsing is
+  `mdns-sd`'s, the crate fips finds its own LAN peers with. Its WebSocket client (`tungstenite`) and
   TLS (`rustls` with ring, and the Mozilla roots built in) are
   `fips-exit-pay`'s first dependencies beyond plain HTTP over the mesh,
   behind a feature (`find`, on by default) that a build for a router can

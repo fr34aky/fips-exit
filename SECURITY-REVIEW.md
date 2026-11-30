@@ -144,6 +144,12 @@ IPv4 address derived from the client's fips address.
    passed over. What a relay says in words is printed, cut and with nothing
    but printable characters. Whatever one relay does, the next is still
    tried. A `wss://` relay's certificate is checked as Python checks any.
+   With `ADVERT_MDNS=on` the same signed advert goes to the local network
+   too: the script writes Avahi's service file,
+   `/etc/avahi/services/fips-exit.service` (0644, written whole and renamed
+   into place, its text XML-escaped), which Avahi announces; nothing is
+   read back. It takes the file away when the setting is off or the exit
+   is not running, and writes nothing else there.
 8. **Requests to the payment service.** Anyone on the mesh may connect to
    `PAY_PORT` in paid mode; the firewalls are opened for that. A peer whose
    address is not a fips address is closed at once. A request must name
@@ -389,7 +395,22 @@ IPv4 address derived from the client's fips address.
     and `--json` as ASCII. A relay can leave an exit out or show an old
     advert of it, and a publisher can say anything in an advert's tags: its
     npub is the one thing it proves, and nothing is used from it until the
-    user names that npub, to `use` or to `terms`.
+    user names that npub, to `use` or to `terms`. **The local network**
+    (but with `--no-lan`) is listened to for three seconds by mDNS
+    (`mdns-sd`, as fips does for its peers), for the service
+    `_fips-exit._udp`: anyone on it can announce. From an announcement
+    only its TXT record is read, and from that only `v=1` and the pieces
+    `e0`, `e1`, ... of one JSON event, 64 pieces and 8 KiB at most, and 500
+    announcements; the event then counts as a relay's does, by the same
+    checks, and its exit, if listed, is marked *announced on this network*
+    (`announced_on_this_network` in `--json`). A false announcement can
+    name at most an exit that signed that advert, as a relay can; an
+    advert changed after signing is not listed (the namespace test
+    announces one). The mark proves nothing of where the exit is: a copy
+    of a distant exit's current advert, announced here, is marked too.
+    Only interfaces that broadcast are listened on (Linux's
+    `/sys/class/net`): not fips's, not a tunnel, not loopback, so the
+    question does not go over the mesh or into an exit.
 23. **`check`**, root, raw ICMP sockets: a ping to the exit the daemon
     goes through (the status file's, said beside the config's where they
     differ) over the mesh

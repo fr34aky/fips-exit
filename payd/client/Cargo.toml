@@ -24,7 +24,7 @@ channels = ["dep:fips-exit-channel", "dep:cashu", "dep:ureq", "dep:serde"]
 # the public relays, and the check of each advert's signature. Built without
 # it (`--no-default-features`), for a router whose target the TLS stack does
 # not build for, an exit is named by its npub, found on another device.
-find = ["dep:tungstenite", "dep:rustls", "dep:webpki-roots", "dep:secp256k1"]
+find = ["dep:tungstenite", "dep:rustls", "dep:webpki-roots", "dep:secp256k1", "dep:mdns-sd"]
 
 # Few, on purpose: this runs on a node that only wants to use an exit. No
 # wallet and no runtime. It talks plain HTTP over the mesh to an exit, where
@@ -48,6 +48,9 @@ tungstenite = { version = "0.29", default-features = false, features = ["handsha
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }
 secp256k1 = { version = "0.29", default-features = false, features = ["std"], optional = true }
+# Exits announced on the local network (mDNS, `_fips-exit._udp`), browsed
+# for with what fips browses for its peers with; no runtime.
+mdns-sd = { version = "0.20", default-features = false, optional = true }
 
 # Only with `channels`. What both ends of a channel compute, and the Cashu
 # types a mint is asked in: the version the exit's wallet library is of.

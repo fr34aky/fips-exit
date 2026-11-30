@@ -18,6 +18,7 @@ fn main() -> ExitCode {
             pace: None,
             resolve: &fips_exit_pay::resolve,
             client_config: fips_exit_pay::CLIENT_CONFIG,
+            lan: &fips_exit_pay::lan,
         },
     );
     ExitCode::from(ended)

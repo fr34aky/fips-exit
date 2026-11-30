@@ -108,7 +108,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends nftables iproute2 iputils-ping
+          # avahi-daemon: an exit announced on the local network, served by one of the test's own.
+          sudo apt-get install -y -qq --no-install-recommends nftables iproute2 iputils-ping avahi-daemon
           # Ubuntu 24.04 refuses unprivileged user namespaces to unconfined
           # programs; the test is `unshare -Urnm`, as the README documents it.
           sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0

@@ -63,6 +63,7 @@ impl Shop {
                     tty: true,
                     pace: Some(Duration::from_millis(300)),
                     client_config: "/nonexistent/client.conf",
+                    lan: &|_| Ok(Vec::new()),
                 },
             );
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())

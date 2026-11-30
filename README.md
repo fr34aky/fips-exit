@@ -6,8 +6,9 @@ and it forwards that traffic to the internet from its own addresses. Like a
 VPN server, with the mesh as the tunnel.
 
 The client is [fips2go](https://github.com/fr34aky/fips2go) on a phone
-(Overview → *Internet route*; IPv4 only for now), or a Linux fips node with
-`fips-exit-client` ([Using an exit from Linux](docs/using-an-exit.md)).
+(Overview → *Internet route*; IPv4 only for now), or a Linux fips node or
+OpenWrt router with `fips-exit-client` ([Using an exit from
+Linux](docs/using-an-exit.md)).
 
 ## What it does
 
@@ -25,7 +26,8 @@ The client is [fips2go](https://github.com/fr34aky/fips2go) on a phone
 - **Uses an exit from a Linux node**: the programs you start through it go
   out there, `fips-exit-client`, and the rest keep the machine's own
   connection; or the whole machine does, with a kill switch; or, on a
-  router, the devices behind chosen interfaces.
+  router, the devices behind chosen interfaces, on OpenWrt too, as a
+  package of its own.
 
 ## Quick start
 

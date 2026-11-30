@@ -22,6 +22,7 @@ mod config;
 mod daemon;
 mod machine;
 mod network;
+mod openwrt;
 mod relay;
 mod rules;
 mod run;
@@ -30,7 +31,8 @@ mod up;
 
 const USAGE: &str = "usage: fips-exit-client <command> [--config FILE]   (default /etc/fips-exit/client.conf)\n\
   --version               the release it came with\n\
-  daemon                  the tunnel to the exit, and its DNS relay (the service runs it)\n\
+  daemon [--up]           the tunnel to the exit, and its DNS relay (the service runs it); with\n\
+                          --up, then up, as OpenWrt's service does\n\
   up                      the namespace the carried programs run in; with MODE=machine the\n\
                           whole machine's routes, firewall and DNS; with MODE=network, on a\n\
                           router, those of the devices behind NETWORK_IF (the service runs it)\n\
@@ -81,7 +83,12 @@ fn main() {
     }
     let (command, rest) = args.split_first().map_or(("", &[][..]), |(c, r)| (c.to_str().unwrap_or(""), r));
     let result = match command {
-        "daemon" => config_path(rest).and_then(daemon::run),
+        // `--up`: `up` too, once the TUN is there, and again until it works
+        // (OpenWrt's procd has no ExecStartPost=).
+        "daemon" => {
+            let up = rest.first().is_some_and(|a| a == "--up");
+            config_path(if up { &rest[1..] } else { rest }).and_then(|path| daemon::run(path, up))
+        }
         "up" => root().and_then(|()| config_only(rest)).and_then(|c| up::up(&c)),
         "down" => root().and_then(|()| config_only(rest)).and_then(|c| up::down(&c)),
         "stopped" => root().and_then(|()| config_only(rest)).map(|c| network::stopped(&c)),

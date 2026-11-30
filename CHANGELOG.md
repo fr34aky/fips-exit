@@ -7,6 +7,26 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- **OpenWrt**: the client as a package for OpenWrt routers, an `.ipk` for
+  24.10 and an `.apk` for 25.12, for `x86_64` and `aarch64_cortex-a53`
+  routers, in each release beside the tarballs, with `fips-exit-pay`. A
+  network's mode, as on a Linux router: `up` also gives the TUN a zone of
+  fw4's, lets the zones of `NETWORK_IF`'s devices forward into it and
+  reach the relay, and lets the exit's tunnel in, in sections of its own
+  in `/etc/config/firewall` that `down` takes away. A procd service runs
+  it. [On
+  OpenWrt](https://github.com/fr34aky/fips-exit/blob/main/docs/using-an-exit.md#on-openwrt).
+- `fips-exit-client daemon --up`: `up` too, once the TUN is there, and
+  again until it works, for a service manager without `ExecStartPost=`
+  (OpenWrt's procd).
+
+### Changed
+
+- What the client says to run names the system's own commands: on
+  OpenWrt `/etc/init.d/fips-exit-client`, `logread` and no `sudo`.
+
 ## [0.5.0] - 2026-11-30
 
 A network behind a router: with `MODE=network`, a Linux router that runs

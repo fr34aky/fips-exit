@@ -449,7 +449,7 @@ fn hold_hangup() -> libc::sigset_t {
     set
 }
 
-pub fn run(config_path: String) -> Result<(), String> {
+pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
     let config = crate::config::read(&config_path)?;
     let exit = config.exit()?;
     let hangup = hold_hangup();
@@ -520,6 +520,25 @@ pub fn run(config_path: String) -> Result<(), String> {
     if config.mode == crate::config::Mode::Network {
         let (config, state) = (config.clone(), state.clone());
         std::thread::spawn(move || crate::network::keep(config, state));
+    }
+    if up_too {
+        // As the service's ExecStartPost= and Restart= would: `up`, in a
+        // process of its own, until it works.
+        let path = state.config_path.clone();
+        std::thread::spawn(move || {
+            let Ok(exe) = std::env::current_exe() else {
+                eprintln!("fips-exit-client: --up: this program's path is not known");
+                return;
+            };
+            loop {
+                match std::process::Command::new(&exe).args(["up", "--config", &path]).status() {
+                    Ok(status) if status.success() => break,
+                    Ok(_) => eprintln!("fips-exit-client: up did not work: again in 10 s"),
+                    Err(e) => eprintln!("fips-exit-client: up: {e}: again in 10 s"),
+                }
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        });
     }
     for (socket, proto) in [(socket4.as_raw_fd(), PROTO_IPV4), (socket6.as_raw_fd(), PROTO_IPV6)] {
         let state = state.clone();

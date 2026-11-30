@@ -114,6 +114,25 @@ jobs:
           sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
           unshare -Urnm test/netns.sh
 
+  # The client's packages for OpenWrt (openwrt/dist.sh), built for x86_64 as
+  # for a router, then installed in OpenWrt's own images with their
+  # dependencies from OpenWrt's feeds, and tried against their uci, fw4 and
+  # nft (test/openwrt.sh): 24.10's .ipk and 25.12's .apk.
+  openwrt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, 2026-07-17
+
+      - name: the packages for OpenWrt, x86_64 (openwrt/dist.sh)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools
+          openwrt/dist.sh x86_64 dist
+
+      - name: installed in OpenWrt 24.10 and 25.12, and tried against their fw4 (test/openwrt.sh)
+        run: test/openwrt.sh dist
+
   # What only root can try, on a machine with systemd (test/machine-root.sh):
   # fips's sockets marked by the BPF program from a unit's ExecStartPre=,
   # beside systemd's own programs, and the unit not started without it; the

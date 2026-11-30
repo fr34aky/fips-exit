@@ -1,12 +1,12 @@
 # A client for Linux, OpenWrt, FreeBSD and macOS: design
 
-**Status: phases 1 to 4 of eight are implemented, and phase 5's first
-half**: the daemon, the apps' mode, finding and choosing an exit, the
-whole machine, and a network behind a Linux router (`fips-exit-client`, in
-`client/`, with what it shares with the exit's daemon in `net/`, and
-`fips-exit-pay find`; [Using an exit from Linux](using-an-exit.md) is its
-page). OpenWrt's package is phase 5's second half. This document says what is to be built, in which
-order, and what was decided against. Each phase will arrive
+**Status: phases 1 to 5 of eight are implemented**: the daemon, the apps'
+mode, finding and choosing an exit, the whole machine, and a network
+behind a Linux router, and on OpenWrt as a package of its own
+(`fips-exit-client`, in `client/`, with what it shares with the exit's
+daemon in `net/`, `fips-exit-pay find`, and `openwrt/`; [Using an exit
+from Linux](using-an-exit.md) is its page). This document says what is to
+be built, in which order, and what was decided against. Each phase will arrive
 as its own pull request, and move what it implements from here into the
 README, a page in `docs/` and `SECURITY-REVIEW.md`; where building a phase
 changes the design, the text here changes with it. What is marked *to be
@@ -39,7 +39,7 @@ Windows: Linux first, then OpenWrt, FreeBSD and macOS. It has three modes:
 | | Apps | The whole machine | A network |
 |---|---|---|---|
 | **Linux** | a network namespace | policy routing; fips's sockets marked by a BPF program on its service's cgroup | policy routing by the incoming interface, NAT to the inner address |
-| **OpenWrt** | — | — | as Linux, through fw4, netifd's rules, UCI and procd |
+| **OpenWrt** | — | — | as Linux, with a zone and rules of fw4's, and procd |
 | **FreeBSD** | a VNET jail | fips started in a FIB of its own | the LAN interface's FIB |
 | **macOS** | a SOCKS5 proxy whose connections leave through the tunnel | routes into the tunnel; fips's UDP bound to the uplink | — |
 
@@ -194,8 +194,10 @@ Four rules hold it together.
 
 One configuration file holds the exit, the mode, what a network's mode
 carries, the DNS choice: `/etc/fips-exit/client.conf` on Linux,
-`/usr/local/etc/fips-exit/client.conf` on FreeBSD and macOS, and on OpenWrt
-a UCI section that its service writes into that form. The names of the
+`/usr/local/etc/fips-exit/client.conf` on FreeBSD and macOS. On OpenWrt
+too, the same file, as fips keeps its own there (`/etc/fips/fips.yaml`):
+not a UCI section, which `use`, `check`, `status` and `down` would have to
+be taught, for a LuCI page that does not exist yet. The names of the
 settings, of the namespace and jail, of the TUN, and the numbers of the
 routing table and the mark are fixed by the pull requests that add them.
 
@@ -641,13 +643,33 @@ second.
   (`fips-exit-client stopped`) takes the redirect and the refusal away,
   so that the devices ask their own servers by the router's connection
   while there is no relay; `up` puts them back.
-- **OpenWrt:** an fw4 zone for the TUN (forwarding from the chosen zones
-  into it; the translation in the client's include, not fw4's `masq`), the
-  rule as netifd's (`config rule` in
-  `/etc/config/network`), the redirect as an fw4 include under
-  `/usr/share/nftables.d/`, as fips's own package does it. A procd service,
-  and a UCI section for the settings. The package for each target fips has
-  one for, built with musl.
+- **OpenWrt** (built in phase 5's second half: `client/src/openwrt.rs`,
+  `openwrt/`): what Linux does, and what fw4 has to be told. fw4 owns the
+  router's firewall: its forward chain drops what goes to an interface in
+  no zone, and a guest zone rejects the router's ports, which the
+  client's table cannot overrule (a packet has to pass every table's
+  chains). So `up` writes sections of its own into `/etc/config/firewall`,
+  named `fips_exit…`, and reloads fw4 only when they changed: a zone
+  `fips_exit` for the TUN (replies only, as the client's table); for the
+  zone fw4 says holds each `NETWORK_IF` device (`fw4 -q device`), a
+  forwarding into it and a rule for the relay's port; and a rule that lets
+  the exit's tunnel packets (protocols 4 and 41, from the exit's address)
+  in from fips's zone, which on Linux is the drop-in in fips's firewall.
+  `down` takes them away. The rest is Linux's code, unchanged: the rules
+  and the client's table, which fw4's reload leaves alone (it flushes its
+  own table only) and the daemon puts back when netifd or anyone else
+  takes them; the NAT and the redirect in that table, not as fw4's
+  `masq` or an include. Not netifd's `config rule`s either: the daemon
+  keeps the rules as it does on any Linux router, and the kill switch
+  holds while it does. A procd service runs the daemon with `--up`
+  (procd has no `ExecStartPost=`), `reload` as `systemctl reload` does,
+  `stopped` after a stop, and `up` again when an interface comes up, for
+  a network whose zone fw4 knew only then. The packages, an `.ipk` and an
+  `.apk`, for `x86_64` and `aarch64_cortex-a53` as fips's, with
+  `fips-exit-pay` (and `find`: its TLS builds for both), built with musl
+  and without OpenWrt's SDK, as fips builds its own (`openwrt/build.sh`,
+  `openwrt/dist.sh`). Only a network's mode: `up` refuses the others
+  there.
 - **FreeBSD:** the chosen interface's FIB (`ifconfig <if> fib 1`) holds the
   default route into the TUN; `pf` does the NAT, the filter and the
   redirect.
@@ -722,7 +744,7 @@ repository's release workflow beside the exit's tarballs:
 | | Package | Service | Tested in CI |
 |---|---|---|---|
 | Linux | the release tarball, `./install.sh client` | systemd | network namespaces without root (`test/netns.sh`); the BPF mark and resolved's scope in a job that runs as root under systemd, with a stand-in service in place of fips (`test/machine-root.sh`) |
-| OpenWrt | ipk and apk, musl, per target | procd | the namespace tests with fw4's rules, in OpenWrt's x86-64 root filesystem |
+| OpenWrt | ipk and apk, musl, for `x86_64` and `aarch64_cortex-a53` | procd | the packages installed in OpenWrt's x86-64 root filesystems (24.10's `.ipk`, 25.12's `.apk`) with their dependencies, and a router there: what `up` tells fw4, against fw4's ruleset and a device's packets in both families, the kill switch, the daemon started as the service starts it, `down` and the removal (`test/openwrt.sh`) |
 | FreeBSD | pkg | rc.d | a FreeBSD VM, as fips-ui's CI has one, with VNET jails standing in for the namespaces |
 | macOS | pkg | launchd | a macOS runner, as root: the proxy and the routes against a stand-in exit |
 
@@ -796,6 +818,21 @@ repository's release workflow beside the exit's tarballs:
 - An exit and a client on the same node: in the apps' mode both see each
   other's tunnel packets on their raw sockets and drop them, counted as
   refused. The whole machine's mode is refused there.
+- OpenWrt's packages are tried in OpenWrt's root filesystems, without
+  procd: the service's start, `reload`, its trigger on an interface coming
+  up and `stopped` are not run there (the daemon's `--up` is), and no real
+  router has run them yet. Tried on 24.10 and 25.12; 22.03 and 23.05 have
+  fw4 too and are not tried; before 22.03 there is no fw4, and the package
+  does not install. No MIPS routers, as fips has none.
+- On OpenWrt, a device of `NETWORK_IF` whose interface was down when fw4
+  last loaded is in no zone fw4 knows: no forwarding for it until the
+  interface comes up and the service runs `up` again. Where fw4 is not
+  running at all, `up` leaves the firewall's sections as they were.
+- fw4's reload flushes its own table's rules and leaves chains that no
+  zone has any more: after `down`, the `fips_exit` zone's chains stay,
+  empty and jumped to by nothing, until fw4 restarts. `down` does not
+  restart it, which would leave the router without a firewall for a
+  moment.
 
 ## Phases
 
@@ -808,7 +845,7 @@ Each is a small pull request with its tests and its changes to the docs and
 | 2 | **Done.** **Apps, on Linux.** `up`, `down`, `run` and `status`: the namespace, its table, `/etc/netns/`, the relay, the drop-in for fips's firewall, the unit, `./install.sh client`. Tested in namespaces: a program in the client's namespace reaches the internet stand-in through the exit and nothing else; its names are answered by the exit; with the daemon stopped it reaches nothing; the exit cannot open a connection to it. |
 | 3 | **Done.** **Finding and choosing.** `EXIT` by npub; `fips-exit-pay find`, and the exit left out of `fips-exit-pay` the client's; `use` and `check`. Tests: an advert signed by the exit's own publisher, every field of it changed, the newest of each exit, the relay's address; `use` and `check` in `test/netns.sh`, at the exit and at a node that carries nothing. |
 | 4 | **Done.** **The whole machine, on Linux.** The BPF mark and its drop-in (failing closed), the table, the rules, the private networks, the firewall's guarantee, loose reverse paths, resolved's scope of its own, the check for a peer by address. Tested in namespaces for the routing, the guarantee, fips's replies with the tunnel down, private networks reached directly (one the machine has no address in among them), a route a DHCP server pushes and a rule of someone else's (a stand-in for fips that marks its socket itself); as root in CI, the BPF program on a stand-in unit beside systemd's own programs, the unit not started without it, the daemon's check of it, and resolved on systemd 255; by hand, on a fips node with systemd 262 and NetworkManager, the whole mode through a paid exit, resolved's delegate, and, with 0.4.1 and the kill switch on, fips keeping its peer while the client was stopped. |
-| 5 | **A network: Linux routers and OpenWrt.** First half **done**: a Linux router (`MODE=network`): the rules, the NAT, the redirect, the kill switch, `LAN_ACCESS`; tested in namespaces with a router, a device behind it and a second network. Second half: the OpenWrt package (fw4, netifd, UCI, procd). |
+| 5 | **Done.** **A network: Linux routers and OpenWrt.** A Linux router (`MODE=network`): the rules, the NAT, the redirect, the kill switch, `LAN_ACCESS`; tested in namespaces with a router, a device behind it and a second network. OpenWrt's packages (`.ipk` and `.apk`, `x86_64` and `aarch64`): fw4's zone and rules, procd, the daemon's `--up`; tested in OpenWrt 24.10's and 25.12's root filesystems. Not yet tried on a real router. |
 | 6 | **FreeBSD.** Its TUN; apps by VNET jail; a network by FIB; the whole machine with fips in a FIB of its own. |
 | 7 | **macOS.** Its `utun`; apps by the SOCKS5 proxy; the whole machine with `udp.interface` and the two `/1` routes. |
 | 8 | **fips-ui** (in that repository): the client on the Exit node page of a node that is not an exit, on the systems fips-ui runs on. |
@@ -833,8 +870,10 @@ Each has the answer this design assumes until someone says otherwise.
   again by itself.
 - **TLS on routers.** `fips-exit-pay find` needs TLS for public relays, and
   the usual Rust TLS stacks do not build for every OpenWrt target (MIPS
-  among them). Assumed: there, `fips-exit-pay` is built without `find`, and
-  an exit is chosen by its npub, found from another device.
+  among them). It builds for the two the packages are made for, as fips's
+  are, so `find` is in them. Assumed for others, if they come: there,
+  `fips-exit-pay` is built without `find`, and an exit is chosen by its
+  npub, found from another device.
 - **Relays that cannot be reached.** An exit is found only on a relay it
   published to, and a network may not reach a given public relay (some
   refuse a whole address that many nodes ask from). Decided: a relay on the

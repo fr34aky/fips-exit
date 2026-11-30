@@ -49,7 +49,7 @@ pub fn show(config: &Config) -> Result<(), String> {
                     "Nothing leaves this machine around the exit",
                 ),
             };
-            println!("{what} routes are set up: sudo fips-exit-client down takes them away.");
+            println!("{what} routes are set up: {}fips-exit-client down takes them away.", crate::openwrt::sudo());
             if !config.kill_switch {
                 println!("With KILL_SWITCH=off, {meanwhile} until the daemon is back.");
             } else if crate::machine::behind_present() {
@@ -80,11 +80,11 @@ pub fn show(config: &Config) -> Result<(), String> {
             config.network_if.join(", "),
             if config.network_if.len() == 1 { "s" } else { "" },
             if crate::machine::up_mode() != Some(crate::config::Mode::Network) {
-                ": NOT SET UP, sudo fips-exit-client up"
+                format!(": NOT SET UP, {}fips-exit-client up", crate::openwrt::sudo())
             } else if config.kill_switch {
-                ", and nothing else of theirs while the tunnel is down"
+                ", and nothing else of theirs while the tunnel is down".into()
             } else {
-                " (KILL_SWITCH=off)"
+                " (KILL_SWITCH=off)".into()
             }
         );
         if !config.lan_access.is_empty() {
@@ -132,7 +132,10 @@ pub fn show(config: &Config) -> Result<(), String> {
     // likely as not. `check` says more.
     let (sent, heard) = (n("last_to_exit"), n("last_from_exit"));
     if sent > heard + 10 && now.saturating_sub(sent) < 60 {
-        println!("Nothing back from the exit lately: sudo fips-exit-client check says what still answers.");
+        println!(
+            "Nothing back from the exit lately: {}fips-exit-client check says what still answers.",
+            crate::openwrt::sudo()
+        );
     }
     if n("relay_queries") > 0 {
         println!("DNS: {} asked of the exit, {} answered.", n("relay_queries"), n("relay_answers"));

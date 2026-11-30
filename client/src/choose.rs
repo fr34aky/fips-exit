@@ -118,9 +118,10 @@ pub fn main(args: &[OsString]) -> Result<(), String> {
     if !crate::up::daemon_alive(&after) {
         println!("The daemon is not running; it goes through this exit when it starts.");
     } else {
-        let pid = daemon_pid(&after).ok_or(
-            "the daemon runs, but its process is not known: sudo systemctl reload fips-exit-client, to tell it",
-        )?;
+        let pid = daemon_pid(&after).ok_or(format!(
+            "the daemon runs, but its process is not known: {}, to tell it",
+            crate::openwrt::service("reload")
+        ))?;
         if unsafe { libc::kill(pid, libc::SIGHUP) } != 0 {
             return Err(format!("telling the daemon (pid {pid}): {}", std::io::Error::last_os_error()));
         }
@@ -129,7 +130,7 @@ pub fn main(args: &[OsString]) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(10);
         while crate::status::read(&after.status).and_then(|s| s.get("exit").cloned()) != Some(wanted.clone()) {
             if Instant::now() > deadline {
-                return Err("the daemon did not take the exit: journalctl -u fips-exit-client says why".into());
+                return Err(format!("the daemon did not take the exit: {} says why", crate::openwrt::logs()));
             }
             std::thread::sleep(Duration::from_millis(300));
         }
@@ -141,7 +142,7 @@ pub fn main(args: &[OsString]) -> Result<(), String> {
 
 /// What to do next.
 fn hints(config: &Config) {
-    println!("Whether it carries this node: sudo fips-exit-client check");
+    println!("Whether it carries this node: {}fips-exit-client check", crate::openwrt::sudo());
     match &config.exit_npub {
         Some(_) => println!("At a paid exit, whether this node has a package there: fips-exit-pay terms"),
         None => println!(

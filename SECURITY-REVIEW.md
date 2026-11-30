@@ -512,6 +512,31 @@ IPv4 address derived from the client's fips address.
     not followed. Adding a rule that is there already (`up` and the daemon
     at once) counts as done. The mode is refused while firewalld checks
     IPv6's reverse paths strictly, which would drop the devices' replies.
+29. **OpenWrt** (`openwrt.rs`, `openwrt/`): the packages' maintainer
+    scripts, its procd service, and what `up` writes into
+    `/etc/config/firewall`, as root. `up` runs `uci` and `fw4` with fixed
+    arguments and a `uci batch` script built from fixed text, the TUN's
+    and the zones' names (from `fw4 -q device`, UCI's names) and the
+    exit's address; no value holds a quote. Only sections named
+    `fips_exit…` are the client's: `up` deletes and writes exactly those,
+    only when they differ from what they should be, and `down` deletes
+    them; the user's own sections are not read for anything but fw4's
+    zone of a device. They are: the TUN's zone (input and forward
+    rejected: replies only, as the client's table besides); a forwarding
+    from each zone of `NETWORK_IF`'s devices into it; for each such zone
+    UDP to port 5370 accepted, which only the relay listens on, on its
+    own addresses, and the client's table drops from any other interface;
+    and from fips's zone (any, where fips's interface is in none) IPv6
+    from the exit's address with protocol 4 or 41 accepted, which is what
+    the Linux drop-in in fips's firewall lets in, and which the daemon
+    takes as the tunnel only from the exit. `up` refuses the apps' and
+    the whole machine's modes there. The service runs the daemon with
+    `--up`, which runs `fips-exit-client up --config <the same file>` as a
+    process of its own until it succeeds; `reload` sends SIGHUP and runs
+    `up`; a trigger runs `reload` when an interface comes up. The removal
+    runs `down` once the daemon has ended; an upgrade does not, so that
+    the kill switch holds until the new daemon runs. A sysupgrade keeps
+    the config and `fips-exit-pay`'s state.
 
 ## Things that would be serious in this codebase
 

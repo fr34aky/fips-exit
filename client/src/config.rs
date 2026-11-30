@@ -18,6 +18,49 @@ pub enum Mode {
     /// The whole machine: its own traffic, routed into the TUN, with fips's
     /// own kept out by a mark (`machine.rs`).
     Machine,
+    /// A network: what a router forwards from chosen interfaces, routed into
+    /// the TUN and translated to this node's inner addresses (`network.rs`).
+    Network,
+}
+
+/// A network, as `LAN_ACCESS` names one: its address (the host part zero)
+/// and its length.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, PartialOrd, Ord)]
+pub struct Net {
+    pub addr: IpAddr,
+    pub len: u8,
+}
+
+impl std::fmt::Display for Net {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.len)
+    }
+}
+
+impl Net {
+    /// `10.0.0.0/8`, `fd12::/64`, or an address alone (the one host); the
+    /// host part of the address is cleared.
+    pub fn parse(text: &str) -> Option<Net> {
+        let (addr, len) = match text.split_once('/') {
+            Some((addr, len)) => (addr.parse::<IpAddr>().ok()?, len.parse::<u8>().ok()?),
+            None => {
+                let addr = text.parse::<IpAddr>().ok()?;
+                (addr, if addr.is_ipv4() { 32 } else { 128 })
+            }
+        };
+        let addr = match addr {
+            IpAddr::V4(a) if len <= 32 => {
+                let mask = if len == 0 { 0 } else { u32::MAX << (32 - u32::from(len)) };
+                IpAddr::V4(Ipv4Addr::from(u32::from(a) & mask))
+            }
+            IpAddr::V6(a) if len <= 128 => {
+                let mask = if len == 0 { 0 } else { u128::MAX << (128 - u32::from(len)) };
+                IpAddr::V6(std::net::Ipv6Addr::from(u128::from(a) & mask))
+            }
+            _ => return None,
+        };
+        Some(Net { addr, len })
+    }
 }
 
 /// Who points the machine's names at the relay, in the whole machine's mode
@@ -79,6 +122,12 @@ pub struct Config {
     /// reaches without a name; empty to leave that to whoever runs it.
     pub fips_config: String,
     pub resolver: Resolver,
+    /// A network's mode: the interfaces whose devices go through the exit
+    /// (`NETWORK_IF`).
+    pub network_if: Vec<String>,
+    /// A network's mode: the networks those devices may still reach
+    /// directly, not through the exit (`LAN_ACCESS`); none by default.
+    pub lan_access: Vec<Net>,
 }
 
 impl Config {
@@ -137,6 +186,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
         fips_unit: "fips.service".into(),
         fips_config: "/etc/fips/fips.yaml".into(),
         resolver: Resolver::Resolved,
+        network_if: Vec::new(),
+        lan_access: Vec::new(),
     };
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -166,11 +217,42 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "MODE" if !value.is_empty() => match value {
                 "apps" => config.mode = Mode::Apps,
                 "machine" => config.mode = Mode::Machine,
-                "network" => {
-                    return Err(format!("MODE={value}: not yet; it comes with a later phase (docs/client.md)"));
-                }
+                "network" => config.mode = Mode::Network,
                 _ => return Err(format!("MODE={value}: neither apps, machine nor network")),
             },
+            "NETWORK_IF" => {
+                let mut names: Vec<String> = Vec::new();
+                for word in value.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+                    let name = interface_name(key, word)?;
+                    // lo would take the router's own traffic, fips's too; the
+                    // dummy link is the client's own.
+                    if name == "lo" || name == crate::machine::DNS_LINK {
+                        return Err(format!("NETWORK_IF: {name} is not an interface devices are behind"));
+                    }
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                config.network_if = names;
+            }
+            "LAN_ACCESS" => {
+                let mut nets: Vec<Net> = Vec::new();
+                for word in value.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+                    let net = Net::parse(word)
+                        .ok_or_else(|| format!("LAN_ACCESS: {word} is not a network (192.168.1.0/24)"))?;
+                    if net.len == 0 {
+                        return Err(format!(
+                            "LAN_ACCESS: {word} is everything: for the devices to use the router's own \
+                             connection, do not carry them"
+                        ));
+                    }
+                    // The same network twice (192.168.1.0/24 and 192.168.1.5/24): once.
+                    if !nets.contains(&net) {
+                        nets.push(net);
+                    }
+                }
+                config.lan_access = nets;
+            }
             "KILL_SWITCH" if !value.is_empty() => {
                 config.kill_switch = match value {
                     "on" => true,
@@ -253,6 +335,17 @@ pub fn parse(text: &str) -> Result<Config, String> {
             _ => {}
         }
     }
+    if config.mode == Mode::Network {
+        if config.network_if.is_empty() {
+            return Err("MODE=network: NETWORK_IF= names the interfaces whose devices go through the exit".into());
+        }
+        if config.network_if.contains(&config.mesh_if) || config.network_if.contains(&config.tun) {
+            return Err("NETWORK_IF: fips's interface and the TUN carry the tunnel, not devices".into());
+        }
+        if config.dns != Dns::Exit {
+            return Err("DNS=<address> is for the apps' mode: a network's names are sent to the exit's resolver".into());
+        }
+    }
     if config.mode == Mode::Machine && config.dns != Dns::Exit && config.resolver == Resolver::Resolved {
         return Err("DNS=<address> is for the apps' mode: the whole machine's names go to the exit's resolver \
                     (DNS=exit), or to whatever its resolver is pointed at with RESOLVER=none"
@@ -316,7 +409,7 @@ mod tests {
 
     #[test]
     fn mode_and_dns() {
-        assert!(parse("MODE=network\n").unwrap_err().contains("later phase"));
+        assert!(parse("MODE=networks\n").unwrap_err().contains("neither"));
         assert_eq!(parse("MODE=machine\n").unwrap().mode, Mode::Machine);
         assert_eq!(parse("").unwrap().mode, Mode::Apps);
         assert!(parse("MODE=vpn\n").unwrap_err().contains("neither"));
@@ -329,6 +422,32 @@ mod tests {
         assert_eq!(parse("CHECK_TO=9.9.9.9\n").unwrap().check_to, "9.9.9.9".parse::<IpAddr>().unwrap());
         assert!(parse("CHECK_TO=10.0.0.1\n").unwrap_err().contains("not a public address"));
         assert!(parse("CHECK_TO=one\n").unwrap_err().contains("not a public address"));
+    }
+
+    #[test]
+    fn a_network() {
+        let c = parse("MODE=network\nNETWORK_IF=br-guest, wg0\nLAN_ACCESS=192.168.1.0/24 192.168.1.77 fd12::5/64\n")
+            .unwrap();
+        assert_eq!(c.mode, Mode::Network);
+        assert_eq!(c.network_if, ["br-guest", "wg0"]);
+        assert_eq!(
+            c.lan_access.iter().map(Net::to_string).collect::<Vec<_>>(),
+            ["192.168.1.0/24", "192.168.1.77/32", "fd12::/64"]
+        );
+        assert!(parse("MODE=network\n").unwrap_err().contains("NETWORK_IF"));
+        assert!(parse("MODE=network\nNETWORK_IF=fips0\n").unwrap_err().contains("carry the tunnel"));
+        assert!(parse("MODE=network\nNETWORK_IF=br;x\n").unwrap_err().contains("not an interface name"));
+        assert!(parse("LAN_ACCESS=lan\n").unwrap_err().contains("not a network"));
+        assert!(parse("LAN_ACCESS=10.0.0.0/33\n").unwrap_err().contains("not a network"));
+        assert!(parse("LAN_ACCESS=0.0.0.0/0\n").unwrap_err().contains("everything"));
+        assert!(parse("LAN_ACCESS=::/0\n").unwrap_err().contains("everything"));
+        assert!(parse("NETWORK_IF=lo\n").unwrap_err().contains("not an interface devices are behind"));
+        assert!(parse("NETWORK_IF=fipsexitdns0\n").unwrap_err().contains("not an interface devices are behind"));
+        // Each once, however often named.
+        let c = parse("NETWORK_IF=br0 br0,wg0\nLAN_ACCESS=192.168.1.0/24 192.168.1.5/24\n").unwrap();
+        assert_eq!((c.network_if.len(), c.lan_access.len()), (2, 1));
+        assert!(parse("MODE=network\nNETWORK_IF=br0\nDNS=9.9.9.9\n").unwrap_err().contains("apps' mode"));
+        assert_eq!(Net::parse("10.1.2.3/8").unwrap().to_string(), "10.0.0.0/8", "the host part cleared");
     }
 
     #[test]

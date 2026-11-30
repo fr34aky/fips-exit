@@ -476,6 +476,43 @@ IPv4 address derived from the client's fips address.
     on. What it reads decides only whether `up` goes on; nothing of it is
     printed, written or passed on.
 
+28. **A network's mode** (`network.rs`), set up by `up` as root on a
+    router. A rule per `NETWORK_IF` interface (`iif`) sends what the router
+    forwards from there into table 5171 (the TUN's routes, and with the
+    kill switch the route into the dummy link behind them); rules before
+    them send `LAN_ACCESS` to `main`; one sends what carries the probe mark
+    (`0x20000000`, which `check` sets on its probes, as root) into the
+    tunnel. Not a rule by the router's inner addresses: its fips address
+    is one, and the mesh traffic from it must stay on the mesh. The router's own
+    traffic is not touched. Each rule the client adds is written down in
+    the state file, and only those are ever taken away, whatever the
+    config says by then (`rules.rs`, which compares rules by what they
+    say, not by how `ip` prints them). The firewall: from the TUN, replies
+    only; with the kill switch, the devices reach nothing but the TUN and
+    `LAN_ACCESS`; what they send into the TUN is translated (`snat`) to
+    this node's inner addresses, the only ones the exit carries; their UDP
+    to port 53, to any address, is sent (`dnat`) to the relay at its own
+    addresses on the client's dummy link (`169.254.53.53`, `fc00::53`,
+    port 5370), one socket each, which the firewall lets only the chosen
+    interfaces and `lo` reach, and which are bound only once `up` has made
+    the link and loaded that firewall; TCP to the router's own port 53 is
+    refused. The relay is item 20's; what it relays is counted as this
+    node's at the exit, which is what carrying the devices means. With
+    `KILL_SWITCH=off`, the unit's `ExecStopPost=` (`stopped`) deletes the
+    two DNS chains, so that the devices' names go by the router's own
+    connection as the rest does; with the kill switch it changes nothing,
+    and if it fails, the redirect stays (closed). The
+    TUN's reverse-path check is set loose (the daemon's own interface,
+    made again when it starts). Interface names are held to an
+    interface's characters, and not `lo` or the client's dummy link
+    (`iif lo` would take the router's own traffic, fips's too);
+    `LAN_ACCESS` to networks, not `/0`, each once. The daemon keeps the
+    rules and the table by the config as it is now (a reload runs `up`
+    with it); a config that no longer reads, or names another mode, is
+    not followed. Adding a rule that is there already (`up` and the daemon
+    at once) counts as done. The mode is refused while firewalld checks
+    IPv6's reverse paths strictly, which would drop the devices' replies.
+
 ## Things that would be serious in this codebase
 
 - **Admission bypass.** A packet reaching the TUN from a node that is
@@ -1035,6 +1072,11 @@ IPv4 address derived from the client's fips address.
 - **The mark is one bit of the packet mark** (`0x10000000`), set by fips's
   sockets and tested by the rules and the firewall. Other software that
   sets that bit on its own sockets sends them around the exit.
+- **A network's devices depend on the router's own firewall** to forward
+  to the TUN at all: the client adds its own table, which cannot accept
+  what another table drops. On OpenWrt the package's fw4 zone does it.
+- **A network's devices lose the router's local names**: their DNS goes to
+  the exit's resolver, which does not know `printer.lan`.
 - **fips's mark is checked every five seconds, and acted on after two
   checks.** Between a fips started outside its unit and the daemon
   noticing, up to ten seconds, fips's own packets go into the tunnel,

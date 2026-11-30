@@ -10,9 +10,15 @@
 EXIT=
 
 # What goes through the exit: programs started with `fips-exit-client run
-# -- <program>` (apps), or the whole machine (machine; docs/using-an-exit.md,
-# The whole machine). A network behind a router comes with a later version.
+# -- <program>` (apps), the whole machine (machine; docs/using-an-exit.md,
+# The whole machine), or on a router the devices behind chosen interfaces
+# (network; A network behind a router).
 #MODE=apps
+
+# A network: the interfaces whose devices go through the exit, and the
+# networks they may still reach directly (none by default).
+#NETWORK_IF=br-guest
+#LAN_ACCESS=192.168.1.0/24
 
 # The whole machine: with the tunnel down, nothing leaves around the exit
 # (on), or the machine uses its own connection meanwhile (off).

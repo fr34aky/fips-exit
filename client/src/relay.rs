@@ -103,6 +103,10 @@ pub enum Listen {
     /// On this address of the node's own, which is on this link (the whole
     /// machine's mode).
     Address(SocketAddrV4, String),
+    /// The same in IPv6 (a network's mode, where the devices' questions are
+    /// redirected to one of each family, so that the answer comes from the
+    /// address the redirect named, whatever addresses their interface has).
+    Address6(SocketAddrV6, String),
 }
 
 impl std::fmt::Display for Listen {
@@ -110,6 +114,7 @@ impl std::fmt::Display for Listen {
         match self {
             Listen::Namespace(path) => write!(f, "in {path}"),
             Listen::Address(addr, link) => write!(f, "on {addr} ({link})"),
+            Listen::Address6(addr, link) => write!(f, "on {addr} ({link})"),
         }
     }
 }
@@ -119,7 +124,7 @@ impl std::fmt::Display for Listen {
 fn place(listen: &Listen) -> Option<(u64, u64)> {
     match listen {
         Listen::Namespace(path) => identity(path),
-        Listen::Address(_, link) => {
+        Listen::Address(_, link) | Listen::Address6(_, link) => {
             let name = std::ffi::CString::new(link.as_str()).ok()?;
             let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
             (index != 0).then_some((u64::from(index), 0))
@@ -134,6 +139,7 @@ fn bind(listen: &Listen) -> io::Result<UdpSocket> {
             UdpSocket::bind((Ipv4Addr::LOCALHOST, 53))?
         }
         Listen::Address(addr, _) => UdpSocket::bind(addr)?,
+        Listen::Address6(addr, _) => UdpSocket::bind(addr)?,
     };
     socket.set_read_timeout(Some(Duration::from_secs(1)))?;
     Ok(socket)

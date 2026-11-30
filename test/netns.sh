@@ -690,15 +690,15 @@ try:
     else: print("timeout")
 except OSError: print("unreachable")' "$2" "${3:-4446}" "${4:-0}"
 }
-ask_name() { # netns server -> "answered", "timeout" or "unreachable": a DNS question to port 53
+ask_name() { # netns server [port] -> "answered", "timeout" or "unreachable": a DNS question
   ip netns exec "$1" python3 -c '
 import socket, sys
 q = b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2)
+s = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(2)
 try:
-    s.sendto(q, (sys.argv[1], 53)); s.recv(4096); print("answered")
+    s.sendto(q, (sys.argv[1], int(sys.argv[2]))); s.recv(4096); print("answered")
 except socket.timeout: print("timeout")
-except OSError: print("unreachable")' "$2"
+except OSError: print("unreachable")' "$2" "${3:-53}"
 }
 FIPSMARK=$((0x10000000))
 [ "$(seen c5 8.8.8.2)" = 192.168.88.5 ] && [ "$(seen c5 2001:4860:1::2)" = 2001:db8:88::5 ] \
@@ -880,6 +880,174 @@ ip netns exec c5 nft list table inet fips_exit_client >/dev/null 2>&1 && fail "d
 ok "down takes the routes, rules, firewall and relay's link away, and puts the reverse-path check back"
 kill $whoami_pid $lan_dns_pid $dns_pid
 "$here/fips-exit" remove desk >/dev/null
+
+# --- a network behind a router (MODE=network) ------------------------------------
+# A router r7, a fips node with an uplink of its own to the "internet"
+# (172.30.7.0/24, and IPv6), which it masquerades its LAN behind, as routers
+# do; a device d7 on its LAN (lan7, 192.168.70.0/24); and a second network
+# behind it, h7 (192.168.71.0/24). What d7 sends to the internet goes
+# through the exit; what the router sends itself does not; the server says
+# from where each came.
+C7=fd77:7777:7777:7777::7
+C7V4=$(python3 -c '
+import ipaddress, sys
+a = ipaddress.IPv6Address(sys.argv[1]).packed
+print(ipaddress.IPv4Address(0x64400000 | ((a[1] << 16 | a[2] << 8 | a[3]) & 0x3fffff)))' $C7)
+ip netns add r7; ip netns add d7; ip netns add h7
+ip link add vr7 type veth peer name fips0 netns r7
+ip link set vr7 mtu 1280 master fips0 up
+ip -n r7 link set lo up
+ip -n r7 link set fips0 mtu 1280 up
+ip -n r7 -6 addr add $C7/128 dev fips0 nodad
+ip -n r7 -6 route add fd00::/8 dev fips0
+ip link add wan7 netns r7 type veth peer name wan7 netns inet
+ip -n r7 link set wan7 up; ip -n inet link set wan7 up
+ip -n r7 addr add 172.30.7.7/24 dev wan7; ip -n inet addr add 172.30.7.1/24 dev wan7
+ip -n r7 -6 addr add 2001:db8:7::7/64 dev wan7 nodad; ip -n inet -6 addr add 2001:db8:7::1/64 dev wan7 nodad
+ip -n r7 route add default via 172.30.7.1
+ip -n r7 -6 route add default via 2001:db8:7::1
+ip link add lan7 netns r7 type veth peer name eth0 netns d7
+ip -n r7 link set lan7 up; ip -n d7 link set lo up; ip -n d7 link set eth0 up
+ip -n r7 addr add 192.168.70.1/24 dev lan7; ip -n d7 addr add 192.168.70.7/24 dev eth0
+ip -n r7 -6 addr add 2001:db8:70::1/64 dev lan7 nodad; ip -n d7 -6 addr add 2001:db8:70::7/64 dev eth0 nodad
+# A second prefix on the devices' interface, listed before theirs (as a ULA
+# beside a public one): the relay's answer still has to come from the
+# address the question was sent to.
+ip -n r7 -6 addr add 2001:db8:72::1/64 dev lan7 nodad
+ip -n d7 route add default via 192.168.70.1
+ip -n d7 -6 route add default via 2001:db8:70::1
+ip link add home7 netns r7 type veth peer name eth0 netns h7
+ip -n r7 link set home7 up; ip -n h7 link set lo up; ip -n h7 link set eth0 up
+ip -n r7 addr add 192.168.71.1/24 dev home7; ip -n h7 addr add 192.168.71.7/24 dev eth0
+ip -n h7 route add default via 192.168.71.1
+no_offload r7 fips0 wan7 lan7 home7
+no_offload d7 eth0
+ip netns exec r7 sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward; echo 1 > /proc/sys/net/ipv6/conf/all/forwarding'
+# The router's own NAT, by its uplink: its LAN behind its address.
+ip netns exec r7 nft -f - <<NFT
+table inet router {
+    chain nat { type nat hook postrouting priority srcnat; policy accept; oifname "wan7" masquerade; }
+}
+NFT
+# Bound to the addresses it is asked at, as a server on the internet
+# answers: one that answers from whatever address its route picks
+# (172.30.7.1 to the router) would not be matched to the router's NAT.
+ip netns exec inet python3 "$FIPS_EXIT_DIR/whoami.py" 4446 8.8.8.2 2001:4860:1::2 &
+whoami_pid=$!
+ip netns exec h7 python3 "$FIPS_EXIT_DIR/whoami.py" 4446 0.0.0.0 &
+home_pid=$!
+ip netns exec inet python3 "$FIPS_EXIT_DIR/dns.py" &
+dns_pid=$!
+[ "$(seen d7 8.8.8.2)" = 172.30.7.7 ] && [ "$(seen r7 8.8.8.2)" = 172.30.7.7 ] && [ "$(seen d7 192.168.71.7)" = 192.168.70.7 ] \
+  || fail "the router does not carry its LAN by itself: $(seen d7 8.8.8.2) $(seen r7 8.8.8.2) $(seen d7 192.168.71.7)"
+"$here/fips-exit" add $C7 router >/dev/null
+cconf7="$FIPS_EXIT_DIR/client7.conf"
+r7conf() {
+  printf 'EXIT=%s\nMODE=network\nNETWORK_IF=lan7\nSTATUS=%s\nFIPS_FIREWALL=\nCHECK_TO=8.8.8.2\n%b' \
+    $E "$FIPS_EXIT_DIR/r7.status" "${1:-}" > "$cconf7"
+}
+r7conf
+r7() { nsenter --net=/run/netns/r7 "$client" "$@"; }
+start_r7() {
+  ip netns exec r7 "$client" daemon --config "$cconf7" 2>>"$FIPS_EXIT_DIR/client7.log" &
+  client7_pid=$!
+  r7 up --config "$cconf7" >/dev/null 2>>"$FIPS_EXIT_DIR/client7.log" || fail "up: $(cat "$FIPS_EXIT_DIR/client7.log")"
+}
+stop_r7() { kill $client7_pid; wait $client7_pid 2>/dev/null || true; }
+# Someone else's rule, at a priority the client uses: left alone.
+ip -n r7 rule add pref 32701 to 10.99.0.0/16 lookup main
+start_r7
+[ "$(seen d7 8.8.8.2)" = 8.8.8.1 ] || fail "the device's IPv4 did not go through the exit: $(seen d7 8.8.8.2)"
+[ "$(seen d7 2001:4860:1::2)" = 2001:4860:1::1 ] || fail "the device's IPv6 did not go through the exit: $(seen d7 2001:4860:1::2)"
+[ "$(fetch d7 8.8.8.2)" = 200000 ] || fail "TCP from the device (MTU 1500) through the exit"
+[ "$(seen r7 8.8.8.2)" = 172.30.7.7 ] || fail "the router's own traffic was carried: $(seen r7 8.8.8.2)"
+r=$(r7 check --config "$cconf7" 2>&1) || fail "check: $r"
+echo "$r" | grep -q "^All of it works\.$" || fail "check: $r"
+r7 status --config "$cconf7" | grep -q "^A network: what lan7 forwards goes through the exit, and nothing else of theirs" \
+  || fail "status: $(r7 status --config "$cconf7")"
+ok "a network's devices go through the exit, both families and TCP at 1500 bytes; the router's own traffic does not; check and status say so"
+
+# Names: the devices' questions go to the relay, whatever server they ask
+# (9.9.9.9 is a network the exit refuses: answered, it was the relay);
+# TCP to the router's own resolver is refused, not answered by the uplink.
+[ "$(ask_name d7 9.9.9.9)" = answered ] || fail "the device's DNS was not redirected to the relay"
+[ "$(ask_name d7 192.168.70.1)" = answered ] || fail "the device's DNS to the router was not redirected to the relay"
+ip netns exec d7 python3 -c '
+import socket
+try: socket.create_connection(("192.168.70.1", 53), timeout=3); print("open")
+except ConnectionRefusedError: print("refused")
+except OSError as e: print(e)' | grep -qx refused || fail "TCP 53 to the router was not refused"
+[ "$(ask_name h7 192.168.71.1)" = answered ] && fail "a network that is not carried had its DNS redirected"
+[ "$(ask_name d7 2001:4860:4860::8888)" = answered ] || fail "the device's IPv6 DNS was not answered by the relay"
+[ "$(ask_name h7 169.254.53.53 5370)" = answered ] && fail "THE RELAY ANSWERED A NETWORK THAT IS NOT CARRIED"
+[ "$(ask_name d7 169.254.53.53 5370)" = answered ] || fail "the relay does not answer the devices at its address"
+ok "the devices' names go to the exit's resolver, whatever they ask, in both families, and only theirs"
+
+# The router's other network: not reached by the devices (it is private,
+# into the tunnel, where the exit refuses it), and not changed itself.
+[ "$(seen d7 192.168.71.7)" = 192.168.70.7 ] && fail "THE DEVICE REACHED THE ROUTER'S OTHER NETWORK WITHOUT LAN_ACCESS"
+[ "$(seen h7 8.8.8.2)" = 172.30.7.7 ] || fail "the router's other network was changed: $(seen h7 8.8.8.2)"
+# Nothing in from the tunnel unasked.
+ip netns exec r7 python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 7777)); s.settimeout(3)
+try: s.recvfrom(4096); print("HEARD")
+except socket.timeout: print("quiet")' > "$FIPS_EXIT_DIR/r7.heard" &
+heard_pid=$!
+sleep 0.5
+python3 "$FIPS_EXIT_DIR/inject.py" 8.8.8.2 $C7V4 $C7
+wait $heard_pid
+[ "$(cat "$FIPS_EXIT_DIR/r7.heard")" = quiet ] || fail "A PACKET NOBODY ASKED FOR CAME IN THROUGH THE TUNNEL"
+ok "the devices reach no other network of the router's, which is not changed, and nothing comes in unasked"
+
+# The tunnel down: nothing of the devices' leaves, not by the router's own
+# NAT either; the router's own traffic goes on.
+stop_r7
+# What the unit's ExecStopPost= runs: nothing changes with the kill switch.
+r7 stopped --config "$cconf7" || fail "stopped"
+ip netns exec r7 nft list chain inet fips_exit_client dns >/dev/null 2>&1 \
+  || fail "stopped took the devices' DNS redirect away with the kill switch on"
+r=$(seen d7 8.8.8.2)
+[ "$r" = 172.30.7.7 ] && fail "THE DEVICE REACHED THE INTERNET AROUND THE EXIT WITH THE TUNNEL DOWN"
+[ "$(seen r7 8.8.8.2)" = 172.30.7.7 ] || fail "the router's own traffic stopped with the tunnel"
+r7 status --config "$cconf7" 2>/dev/null | grep -q "^Nothing of the devices' leaves around the exit until it is back" \
+  || fail "status with the tunnel down: $(r7 status --config "$cconf7" 2>&1)"
+start_r7
+[ "$(seen d7 8.8.8.2)" = 8.8.8.1 ] || fail "the devices are not carried again once the daemon is back"
+ok "with the daemon stopped nothing of the devices' leaves; started again, they are carried again"
+
+# LAN_ACCESS: the router's other network, directly; and KILL_SWITCH=off. Set
+# by a reload, as systemctl reload does it (SIGHUP, then up), which the
+# daemon keeps: not the rules it started with.
+r7conf "LAN_ACCESS=192.168.71.0/24\nKILL_SWITCH=off\n"
+kill -HUP $client7_pid
+r7 up --config "$cconf7" >/dev/null 2>>"$FIPS_EXIT_DIR/client7.log" || fail "up on a reload: $(cat "$FIPS_EXIT_DIR/client7.log")"
+sleep 6 # past a round of the daemon's keeping
+[ "$(seen d7 192.168.71.7)" = 192.168.70.7 ] || fail "LAN_ACCESS: not reached directly after a reload: $(seen d7 192.168.71.7) $(ip -n r7 rule)"
+[ "$(seen d7 8.8.8.2)" = 8.8.8.1 ] || fail "LAN_ACCESS: the internet not through the exit"
+stop_r7
+[ "$(seen d7 8.8.8.2)" = 172.30.7.7 ] || fail "KILL_SWITCH=off: the devices did not use the router's own connection with the tunnel down"
+# Their names: sent to a relay that is not there until the unit's
+# ExecStopPost= takes that away, then by the router's own connection.
+[ "$(ask_name d7 8.8.8.2)" = answered ] && fail "the devices' DNS was answered with the daemon stopped before stopped ran"
+r7 stopped --config "$cconf7" || fail "stopped"
+[ "$(ask_name d7 8.8.8.2)" = answered ] || fail "KILL_SWITCH=off: the devices' names did not go by the router's own connection with the daemon stopped"
+r7 status --config "$cconf7" 2>/dev/null | grep -q "^With KILL_SWITCH=off, the devices' traffic, their names too, goes by the router's own connection" \
+  || fail "status with KILL_SWITCH=off and the daemon stopped: $(r7 status --config "$cconf7" 2>&1)"
+ok "LAN_ACCESS, set by a reload, lets the devices reach the router's other network; with KILL_SWITCH=off they use its own connection, and resolvers, while the daemon is stopped"
+
+# down: the client's own, gone; someone else's rule, kept.
+r7 down --config "$cconf7" >/dev/null || fail "down"
+ip -n r7 rule | grep -E "^327(00|01|02):" | grep -v "to 10.99.0.0/16" | grep -q . && fail "down left a rule: $(ip -n r7 rule)"
+ip -n r7 rule | grep -q "to 10.99.0.0/16" || fail "down took away someone else's rule"
+ip -n r7 route show table 5171 | grep -q . && fail "down left routes in the table"
+ip netns exec r7 nft list table inet fips_exit_client >/dev/null 2>&1 && fail "down left the firewall"
+ip -n r7 link show fipsexitdns0 >/dev/null 2>&1 && fail "down left the relay's link"
+[ -e /run/fips-exit-client.machine ] && fail "down left its state"
+[ "$(seen d7 8.8.8.2)" = 172.30.7.7 ] || fail "after down the router does not carry its LAN by itself"
+ok "down takes a network's routes, rules and firewall away, and leaves someone else's rule"
+kill $whoami_pid $home_pid $dns_pid
+"$here/fips-exit" remove router >/dev/null
 
 # --- removal and teardown -----------------------------------------------------
 "$here/fips-exit" remove phone-one >/dev/null

@@ -36,12 +36,24 @@ pub fn show(config: &Config) -> Result<(), String> {
         if namespace {
             println!("Its namespace {} is there, with no way out until the daemon is back.", config.netns);
         }
-        if crate::machine::is_up() {
-            println!("The whole machine's routes are set up: sudo fips-exit-client down takes them away.");
+        if let Some(mode) = crate::machine::up_mode() {
+            let (what, meanwhile, nothing) = match mode {
+                crate::config::Mode::Network => (
+                    "A network's",
+                    "the devices' traffic, their names too, goes by the router's own connection",
+                    "Nothing of the devices' leaves around the exit",
+                ),
+                _ => (
+                    "The whole machine's",
+                    "this machine's traffic goes by its own connection",
+                    "Nothing leaves this machine around the exit",
+                ),
+            };
+            println!("{what} routes are set up: sudo fips-exit-client down takes them away.");
             if !config.kill_switch {
-                println!("With KILL_SWITCH=off, the machine uses its own connection until the daemon is back.");
+                println!("With KILL_SWITCH=off, {meanwhile} until the daemon is back.");
             } else if crate::machine::behind_present() {
-                println!("Nothing leaves this machine around the exit until it is back.");
+                println!("{nothing} until it is back.");
             } else {
                 println!(
                     "THE ROUTE BEHIND THE TUNNEL'S IS GONE (table {}): with the daemon stopped, only the \
@@ -62,7 +74,25 @@ pub fn show(config: &Config) -> Result<(), String> {
         s.get("inner_ipv4").map_or("?", |v| v),
         s.get("inner_ipv6").map_or("?", |v| v)
     );
-    if machine {
+    if config.mode == crate::config::Mode::Network {
+        println!(
+            "A network: what {} forward{} goes through the exit{}.",
+            config.network_if.join(", "),
+            if config.network_if.len() == 1 { "s" } else { "" },
+            if crate::machine::up_mode() != Some(crate::config::Mode::Network) {
+                ": NOT SET UP, sudo fips-exit-client up"
+            } else if config.kill_switch {
+                ", and nothing else of theirs while the tunnel is down"
+            } else {
+                " (KILL_SWITCH=off)"
+            }
+        );
+        if !config.lan_access.is_empty() {
+            let nets: Vec<String> = config.lan_access.iter().map(|n| n.to_string()).collect();
+            println!("They reach directly: {}.", nets.join(", "));
+        }
+        println!("Their names: the exit's resolver, through the relay on port {}.", crate::network::RELAY_PORT);
+    } else if machine {
         println!(
             "The whole machine: {}{}.",
             if crate::machine::is_up() { "through the exit" } else { "NOT SET UP: sudo fips-exit-client up" },

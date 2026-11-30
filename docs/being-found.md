@@ -98,7 +98,8 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour: an advert
 
 `fips-exit-pay find` on the same network then lists it, marked *announced
 on this network*, beside what the relays have (`--no-lan` leaves the
-network out). fips2go does not look there yet.
+network out). So does fips2go from 0.16.0 on, on the phone's Wi-Fi (or
+Ethernet), marked *Announced on this network*.
 
 - The announcement is a DNS-SD service of its own, `_fips-exit._udp`,
   which Avahi answers for: each run of `fips-exit advert` writes

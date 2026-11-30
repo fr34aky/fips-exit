@@ -47,7 +47,9 @@ resolvers the clients' lookups are forwarded to; default: the host's
 `/etc/resolv.conf`; `off` for no DNS at all) and `ACCESS=paid` (see
 [Accounts](accounts.md) and [Selling access](selling-access.md); default `allow-list`, the list alone). The daemon reads
 the last two when it starts: `sudo systemctl restart fips-exit` after
-changing them.
+changing them. The advert's settings, `ADVERT_RELAYS` for Nostr and
+`ADVERT_MDNS` for the local network among them, are in [Being
+found](being-found.md).
 
 On the client, enter this node's npub as the exit node. A direct fips link
 between client and exit (add the exit as a peer) keeps latency down; it is

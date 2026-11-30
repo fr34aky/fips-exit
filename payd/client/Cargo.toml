@@ -20,10 +20,11 @@ path = "src/main.rs"
 [features]
 default = ["find"]
 channels = ["dep:fips-exit-channel", "dep:cashu", "dep:ureq", "dep:serde"]
-# Finding exits on Nostr (`fips-exit-pay find`): a WebSocket client, TLS for
-# the public relays, and the check of each advert's signature. Built without
-# it (`--no-default-features`), for a router whose target the TLS stack does
-# not build for, an exit is named by its npub, found on another device.
+# Finding exits on Nostr and on the local network (`fips-exit-pay find`): a
+# WebSocket client, TLS for the public relays, mDNS, and the check of each
+# advert's signature. Built without it (`--no-default-features`), for a
+# router whose target the TLS stack does not build for, an exit is named by
+# its npub, found on another device.
 find = ["dep:tungstenite", "dep:rustls", "dep:webpki-roots", "dep:secp256k1", "dep:mdns-sd"]
 
 # Few, on purpose: this runs on a node that only wants to use an exit. No

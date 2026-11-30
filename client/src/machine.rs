@@ -965,7 +965,7 @@ mod tests {
         resolved_ready().unwrap();
         dns_link().unwrap();
         let relay = UdpSocket::bind((RELAY, 53)).unwrap();
-        relay.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        relay.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let up = resolved_up(&config);
         let name = format!("fips-exit-root-test-{}.example.com", std::process::id());
         let asked = name.clone();
@@ -982,10 +982,14 @@ mod tests {
             let mut buf = [0u8; 1500];
             s.recv(&mut buf).map(|n| buf[..n].to_vec())
         });
-        // Answer as the relay would, until the name comes, or nothing does.
+        // Answer as the relay would, every question for the name, until the
+        // asker has its answer: resolved asks again at a lower feature
+        // level when an answer has no EDNS0 in it, as this one has not.
         let mut reached = false;
         let mut buf = [0u8; 1500];
-        while let Ok((n, from)) = relay.recv_from(&mut buf) {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !asker.is_finished() && std::time::Instant::now() < until {
+            let Ok((n, from)) = relay.recv_from(&mut buf) else { continue };
             let mut end = 12;
             let mut labels = Vec::new();
             while end < n && buf[end] != 0 {
@@ -1002,7 +1006,6 @@ mod tests {
             answer.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
             relay.send_to(&answer, from).unwrap();
             reached = true;
-            break;
         }
         let answer = asker.join().unwrap();
         let shown = command("resolvectl", &["status"], None).unwrap_or_default();

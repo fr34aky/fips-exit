@@ -22,8 +22,8 @@ Linux](docs/using-an-exit.md)).
 - **Can be paid as it goes**, through Cashu payment channels, in a build
   that asks for it.
 - **Finds and buys from other exits** from a Linux node's command line,
-  `fips-exit-pay`: the exits that advertise on Nostr, and packages at the
-  paid ones.
+  `fips-exit-pay`: the exits that advertise on Nostr or announce
+  themselves on the local network, and packages at the paid ones.
 - **Uses an exit from a Linux node**: the programs you start through it go
   out there, `fips-exit-client`, and the rest keep the machine's own
   connection; or the whole machine does, with a kill switch; or, on a
@@ -94,7 +94,7 @@ has the rest.
 | | |
 |---|---|
 | [Running an exit](docs/running-an-exit.md) | clients, settings, counting, and what the operator and the client should know |
-| [Being found](docs/being-found.md) | the advert on Nostr |
+| [Being found](docs/being-found.md) | the advert, on Nostr and on the local network |
 | [Selling access](docs/selling-access.md) | the payment service: packages for tokens, Lightning and bitcoin, the wallet, packages given away |
 | [Paying as it goes](docs/channels.md) | payment channels, on the exit's side |
 | [Using an exit from Linux](docs/using-an-exit.md) | `fips-exit-client`: programs, the whole machine, or a network behind a router through an exit; their names, what gets in |
@@ -110,25 +110,29 @@ has the rest.
 The phone's side of paid exits is in fips2go 0.14.0: it finds paid exits
 and buys access at one, paid from a wallet of yours. An in-app wallet and
 paying by channel are there behind build features, not in its releases.
+From 0.16.0 on it also finds the exits announced on its Wi-Fi.
 
 ## Test
 
 ```sh
-cargo test                                     # the daemon's admission and routing rules
-cargo build --release && unshare -Urnm test/netns.sh
-cargo test --manifest-path payd/Cargo.toml     # the advert's tags, the price, the payment service
-python3 -I -m unittest discover -s test        # the script's advert
+cargo test --workspace                         # the daemon's admission and routing rules, and the client's
+cargo build --release --workspace && unshare -Urnm test/netns.sh
+cargo test --manifest-path payd/Cargo.toml     # the advert's tags, the price, the payment service, find
+python3 -I -m unittest discover -s test        # the script's advert, on Nostr and on the local network
 ```
 
 The namespace test needs the payment service, the tests' mint and
-`fips-exit-pay` built, and the `payd/` tests and the tests' mint need
-`protoc`: [Testing](docs/testing.md).
+`fips-exit-pay` built, `nsenter` and `avahi-daemon`; the `payd/` tests and
+the tests' mint need `protoc`. Two more run in CI: `test/machine-root.sh`
+as root under systemd, and `test/openwrt.sh` in OpenWrt's root filesystems
+in docker. [Testing](docs/testing.md) has what each needs and checks.
 
 ## Contributing
 
 Changes come as pull requests against `main`. The `checks` job has to pass:
-it runs all the tests above, the `payd/` workspace's in its builds with
-and without channels among them. Read
+it runs the four commands above, the `payd/` workspace's in its builds
+with and without channels among them. The jobs `openwrt` and `as-root`
+run the other two beside it. Read
 [`PR-REVIEW.md`](PR-REVIEW.md) first — it is the checklist a PR is reviewed
 against — and [`SECURITY-REVIEW.md`](SECURITY-REVIEW.md) for where the trust
 boundaries are, what is known to be missing, and which design choices are

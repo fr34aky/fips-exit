@@ -7,7 +7,7 @@ Linux fips node.
 
 ```sh
 ./install.sh client                              # fips-exit-pay, and the client
-fips-exit-pay find --paid                        # paid exits that advertise on Nostr, with their npubs
+fips-exit-pay find --paid                        # paid exits on Nostr and on this network, with their npubs
 fips-exit-pay terms npub1…                       # what the exit costs
 fips-exit-pay buy npub1… 1gb --invoice           # a Lightning invoice, with a QR code
 sudo fips-exit-client use npub1…                 # go through it
@@ -102,16 +102,23 @@ fips-exit-pay leave npub1…                       # take this node out of the p
 - Whatever an exit says is shown as plain words on one line: an exit's
   name cannot move the cursor or hide what is next to it.
 - **Finding exits:** `fips-exit-pay find [--country CC] [--free | --paid]
-  [--relays "<url> ..."]` lists the exits that advertise on Nostr, asked of
-  the relays exits publish to by default (a relay on the mesh, and six
-  public ones; [Being found](being-found.md)) or of the relays named
-  (`wss://`, or `ws://<npub>.fips` on the mesh; `default` among them stands
-  for that list), only when it is run. An
-  advert counts only if its author signed it, and its author is the exit;
-  everything else in it is the operator's word, and a paid exit is asked
-  for its own terms before anything is paid. It is the one command that
-  goes beyond the mesh and uses TLS; a build without it
-  (`--no-default-features`) names exits by their npubs alone.
+  [--relays "<url> ..."] [--no-lan] [--json]` lists the exits that
+  advertise on Nostr, asked of the relays exits publish to by default (a
+  relay on the mesh, and six public ones; [Being found](being-found.md)) or
+  of the relays named (`wss://`, or `ws://<npub>.fips` on the mesh;
+  `default` among them stands for that list), only when it is run.
+  Meanwhile it listens for three seconds on the local network, but with
+  `--no-lan`, for exits that announce themselves there
+  ([On the local network](being-found.md#on-the-local-network)); those are
+  marked *announced on this network*, and are listed even when no relay
+  answers. An advert counts only if its author signed it, and its author
+  is the exit, wherever it was heard; everything else in it is the
+  operator's word. The mark says where it was heard, not where the exit is:
+  anyone on the network can announce a copy of an exit's advert. A paid
+  exit is asked for its own terms before anything is paid. It is the one
+  command that goes beyond the mesh, to relays over TLS and to the local
+  network; a build without it (`--no-default-features`) names exits by
+  their npubs alone.
 - Not in it: the tunnel itself, which is `fips-exit-client`'s.
 
 ### Paying by channel

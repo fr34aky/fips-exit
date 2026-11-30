@@ -6,18 +6,34 @@ What the tests are, what they need, and what each checks. The
 ```sh
 cargo test --workspace          # the daemon's admission and routing rules, and the client's
 cargo build --release --workspace && unshare -Urnm test/netns.sh
-cargo test --manifest-path payd/Cargo.toml   # the advert's tags, the price, the payment service
-python3 -I -m unittest discover -s test      # the script's advert
+cargo test --manifest-path payd/Cargo.toml   # the advert's tags, the price, the payment service, find
+python3 -I -m unittest discover -s test      # the script's advert, on Nostr and on the local network
 ```
 
 The namespace test runs the payment service too, a mint for it and a
 client's command line, so it needs the three built:
 `cargo build --release --manifest-path payd/Cargo.toml -p fips-exit-payd` and
 `cargo build --manifest-path payd/Cargo.toml -p fips-exit-test-mint -p fips-exit-pay`.
+It also needs `nsenter` (util-linux) and `avahi-daemon` installed (the
+package of that name): the test starts an `avahi-daemon` of its own, and
+one that runs on the machine is neither needed nor touched.
 
 The tests in `payd/` and that mint need `protoc` to be built (the package
 `protobuf-compiler`, or `protobuf`): the wallet library's mint side wants
 it. The payment service itself does not, and neither does `install.sh`.
+
+Two more tests need what the four above do without: `test/machine-root.sh`
+runs as root on a machine with systemd, and `test/openwrt.sh` runs
+OpenWrt's root filesystems in docker. CI runs both; they are the fifth and
+the sixth below.
+
+The first is the Rust tests of the exit's daemon, of the client and of
+what both share (`cargo test --workspace`). Of the daemon: which client
+may send as which address and where a reply goes, accounts and their
+bytes, the control socket's lines, and its DNS forwarding. Of the client,
+what needs no kernel: which packets it lets through to and from the exit,
+its config, the rules, rulesets and fw4 sections it would set up, its BPF
+program, its DNS relay, and choosing and checking an exit.
 
 The second runs the daemon and the script against the real kernel, without
 root and without fips: network namespaces stand in for two clients, the
@@ -33,7 +49,28 @@ started with `run`, that packets made by the exit to pass for a LAN host or
 a mesh node are refused and that nothing unasked reaches a program, SIGHUP,
 `status`, `use` (by address and by npub, and refusing this node itself),
 `check` at the exit and at a node that carries nothing, that the namespace
-reaches nothing while the daemon is stopped, and `down`. It needs `nsenter` (util-linux). Then
+reaches nothing while the daemon is stopped, and `down`. The same client in
+the whole machine's mode (`MODE=machine`), at a node whose own uplink
+leads straight to the internet stand-in: refused at an exit and where fips
+needs a name to come up; both families and TCP through the exit, while
+fips's marked socket and the LAN go directly; routes a DHCP server pushes
+change nothing; the firewall drops what would leave around the exit, DNS to
+the LAN too; nothing unasked comes in; private networks are reached
+directly, one the machine has no address in too; a flushed firewall and a
+deleted rule are put back; `use` moves the machine to another exit and
+back; with the daemon stopped nothing leaves but fips and the LAN, and
+fips still hears its peers; with `KILL_SWITCH=off` the machine's own
+connection is used meanwhile; and `down`. A stand-in for fips marks its own
+socket here: the BPF program that marks fips's is `test/machine-root.sh`'s.
+Then in a network's mode (`MODE=network`), at a router with an uplink of
+its own, a device on its LAN and a second network behind it: the device
+goes through the exit in both families and TCP at 1500 bytes, and the
+router's own traffic does not; the device's names go to the exit's
+resolver, whatever it asks; it reaches no other network of the router's,
+and nothing unasked comes in; with the daemon stopped nothing of its
+leaves; `LAN_ACCESS`, set by a reload, lets it reach the second network;
+with `KILL_SWITCH=off` it uses the router's own connection meanwhile; and
+`down` leaves a rule of someone else's. Then
 the same exit with `ACCESS=paid`, behind a stand-in for fips's firewall: no
 node without an account is carried, two members share an account counted to
 the byte and are cut off at the grant, a member reaches the internet and
@@ -47,7 +84,12 @@ buy half of it and then the whole, a node buys from its command line by
 token and by invoice and another puts itself into that package with the
 key, and
 leaving the mode removes what it made, the opening for the payment service
-with it.
+with it. Last, an exit announced on the local network (`ADVERT_MDNS=on`):
+the script's Avahi service file for a fresh advert, served by the test's
+own `avahi-daemon` in a namespace of its own, and `fips-exit-pay find` in
+another, with no relay it can reach. The exit is listed and marked
+*announced on this network*; beside it, an announcement whose advert was
+changed after it was signed is not listed; and `--no-lan` finds nothing.
 
 The third is `payd/`, a workspace with a lockfile of its own, so that the
 daemon keeps its one dependency. `payd/proto` is a crate with no
@@ -74,7 +116,14 @@ payment service itself and that mint, in the service's own tests. Its
 `find` is tested against an advert that the exit's own publisher signed
 (every field of it changed, and it is not its author's any more), the
 newest advert of each exit, and the relay's address; the exit left out is
-tested against a client's config.
+tested against a client's config. What is announced on the local network
+is read back as `payd/proto/vectors/mdns.json` says (a signed advert and
+the TXT strings that carry it), and not with a piece missing or changed, of
+another version, or beyond the size limit; and `find` lists and marks what
+a stand-in for the network announces while no relay answers, in its text
+and with `--json`, but not an announcement changed after it was signed;
+what is announced and not listed (another country than asked for, or
+anything with `--no-lan`) is no answer.
 `payd/channel` is what the two ends of a payment channel compute alike, by
 one revision of the draft ([`docs/paid-exit.md`](paid-exit.md), *Channels*): it is tested
 by the draft's own vectors, to the hash of what a closing swap's signatures
@@ -102,4 +151,51 @@ itself.
 The fourth is the script's side of the advert: the signature against the
 vectors of BIP-340, the tags against the same file of cases, and the
 publishing against a relay that runs inside the test. Nothing in the tests
-talks to a relay on the internet.
+talks to a relay on the internet. On the local network (`ADVERT_MDNS=on`):
+the TXT record is exactly `mdns.json`'s strings, the npub is what is read
+back, Avahi's service file is XML that carries them, and a name is cut to
+fit a DNS label; the advert is announced with no relay named, and taken
+back when the exit stops or the setting is turned off; and no Avahi, no
+`systemctl` to ask, a daemon that does not run or a directory that cannot
+be written to are said, without stopping the advert on Nostr.
+
+The fifth, `test/machine-root.sh`, is what the namespace test cannot try
+without root, run as root in CI on a machine with systemd, cgroup v2 and
+systemd-resolved, and with no fips of its own: the BPF program that
+`fips-exit-client mark-fips` attaches to fips's unit marks every socket of
+a stand-in unit from its creation, beside systemd's own programs and again
+after a restart, and no other unit's; the whole machine's check finds the
+mark there, and finds a fips outside its unit; without the mark the unit
+does not start; and systemd-resolved sends the machine's names to the
+relay as `up` sets it up, its settings put back afterwards.
+
+```sh
+cargo build --release -p fips-exit-client
+sudo test/machine-root.sh "$(cargo test -p fips-exit-client --no-run --message-format=json | \
+  python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")][-1])')"
+```
+
+The sixth, `test/openwrt.sh`, takes the client's packages for OpenWrt
+(`openwrt/dist.sh x86_64 <dir>`, which builds them on an x86_64 machine
+with rustup, musl-gcc, GNU tar and docker) into OpenWrt's own x86-64 root
+filesystems, pinned: the `.ipk` into 24.10, the `.apk` into 25.12, each in
+a privileged container (fw4's table, a network namespace and sysctls are
+the container's own). It needs docker and the network: ip-full and the
+kernel modules' packages come from OpenWrt's feeds, and fips, which is not
+in them, is an empty stand-in package. There, a router with a guest
+network that fw4 forwards to wan by itself: the package installs with what
+it depends on and its service waits for `EXIT` and `NETWORK_IF`; `up`
+refuses another mode, gives the TUN a zone of fw4's, the guest zone a way
+into it and to the relay, and the exit's tunnel a way in; through fw4 the
+device's packets go into the TUN as this node's and none by wan, and its
+DNS reaches the relay, in both families; fw4's reload leaves the client's
+table, and `up` again leaves fw4's config as it was; with the TUN gone
+nothing of the device's leaves by wan; another exit's tunnel is let in, the
+last one's no longer; the daemon, started as the service starts it, sets
+up by itself and carries the device's packets; `down` takes fw4's sections,
+the table and the rules away and leaves the router's own; and removing the
+package takes away what `up` set up.
+
+```sh
+openwrt/dist.sh x86_64 dist && test/openwrt.sh dist
+```

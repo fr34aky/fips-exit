@@ -206,6 +206,7 @@ pub fn up(config: &Config) -> Result<(), String> {
     match config.mode {
         Mode::Apps => apps_up(config),
         Mode::Machine => crate::machine::up(config),
+        Mode::Network => crate::network::up(config),
     }
 }
 
@@ -213,10 +214,12 @@ fn apps_up(config: &Config) -> Result<(), String> {
     if !cfg!(target_os = "linux") {
         return Err("up: not on this system yet (docs/client.md, Phases)".into());
     }
-    if crate::machine::is_up() {
-        return Err("the whole machine's mode is still set up: sudo systemctl stop fips-exit-client, \
-                    sudo fips-exit-client down, then start the service again"
-            .into());
+    if let Some(mode) = crate::machine::up_mode() {
+        return Err(format!(
+            "{} is still set up: sudo systemctl stop fips-exit-client, sudo fips-exit-client down, \
+             then start the service again",
+            if mode == Mode::Network { "a network's mode" } else { "the whole machine's mode" }
+        ));
     }
     let exit = Ipv6Addr::from(config.exit()?);
     let ns = config.netns.as_str();
@@ -313,8 +316,10 @@ pub fn down(config: &Config) -> Result<(), String> {
     let _ = command("nft", &["delete", "table", "inet", TABLE], None);
     let machine = Path::new(crate::machine::STATE).exists();
     crate::machine::down(config)?;
-    if machine || config.mode == Mode::Machine {
-        println!("down: the whole machine's routes, rules, firewall and DNS are gone, and what they changed is back.");
+    if machine || config.mode != Mode::Apps {
+        println!(
+            "down: the routes, rules, firewall and DNS of the whole machine's or a network's mode are gone, and what they changed is back."
+        );
     }
     if namespace || config.mode == Mode::Apps {
         println!("down: {ns} and its firewall, DNS and drop-in are gone.");

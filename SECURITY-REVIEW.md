@@ -476,6 +476,30 @@ IPv4 address derived from the client's fips address.
     on. What it reads decides only whether `up` goes on; nothing of it is
     printed, written or passed on.
 
+28. **A network's mode** (`network.rs`), set up by `up` as root on a
+    router. A rule per `NETWORK_IF` interface (`iif`) sends what the router
+    forwards from there into table 5171 (the TUN's routes, and with the
+    kill switch the route into the dummy link behind them); rules before
+    them send `LAN_ACCESS` to `main`; one sends what carries the probe mark
+    (`0x20000000`, which `check` sets on its probes, as root) into the
+    tunnel. Not a rule by the router's inner addresses: its fips address
+    is one, and the mesh traffic from it must stay on the mesh. The router's own
+    traffic is not touched. Each rule the client adds is written down in
+    the state file, and only those are ever taken away, whatever the
+    config says by then (`rules.rs`, which compares rules by what they
+    say, not by how `ip` prints them). The firewall: from the TUN, replies
+    only; with the kill switch, the devices reach nothing but the TUN and
+    `LAN_ACCESS`; what they send into the TUN is translated (`snat`) to
+    this node's inner addresses, the only ones the exit carries; their UDP
+    to port 53, to any address, is redirected to the relay's port (5370),
+    which the firewall lets only the chosen interfaces and `lo` reach; TCP
+    to the router's own port 53 is refused. The relay is item 20's, on
+    both families of every address; what it relays is counted as this
+    node's at the exit, which is what carrying the devices means. The
+    TUN's reverse-path check is set loose (the daemon's own interface,
+    made again when it starts). Interface names are held to an
+    interface's characters, `LAN_ACCESS` to networks.
+
 ## Things that would be serious in this codebase
 
 - **Admission bypass.** A packet reaching the TUN from a node that is
@@ -1035,6 +1059,11 @@ IPv4 address derived from the client's fips address.
 - **The mark is one bit of the packet mark** (`0x10000000`), set by fips's
   sockets and tested by the rules and the firewall. Other software that
   sets that bit on its own sockets sends them around the exit.
+- **A network's devices depend on the router's own firewall** to forward
+  to the TUN at all: the client adds its own table, which cannot accept
+  what another table drops. On OpenWrt the package's fw4 zone does it.
+- **A network's devices lose the router's local names**: their DNS goes to
+  the exit's resolver, which does not know `printer.lan`.
 - **fips's mark is checked every five seconds, and acted on after two
   checks.** Between a fips started outside its unit and the daemon
   noticing, up to ten seconds, fips's own packets go into the tunnel,

@@ -7,6 +7,25 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- **A network behind a router** (`MODE=network`, `NETWORK_IF=`): a Linux
+  router that runs fips sends what it forwards from chosen interfaces (a
+  guest Wi-Fi, a VLAN, the whole LAN) through the exit; its own traffic,
+  fips's included, keeps its connection. The devices' traffic is routed
+  into the tunnel by their interface and translated to this node's inner
+  addresses; their DNS, to whatever server, is redirected to the relay and
+  on to the exit's resolver. They reach the router's other networks only
+  where `LAN_ACCESS` says so, and, with the kill switch, nothing while the
+  tunnel is down. [Using an exit from
+  Linux](docs/using-an-exit.md#a-network-behind-a-router). OpenWrt's
+  package comes next.
+
+### Changed
+
+- The client's rules are written down as they are added, and only those
+  are taken away: a rule of someone else's at the same priority stays.
+
 ## [0.4.1] - 2026-11-30
 
 The whole machine's kill switch no longer keeps fips from its peers while

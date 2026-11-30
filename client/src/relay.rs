@@ -103,6 +103,9 @@ pub enum Listen {
     /// On this address of the node's own, which is on this link (the whole
     /// machine's mode).
     Address(SocketAddrV4, String),
+    /// On this port of every address of the node's, both families (a
+    /// network's mode, where the devices' questions are redirected to it).
+    Port(u16),
 }
 
 impl std::fmt::Display for Listen {
@@ -110,6 +113,7 @@ impl std::fmt::Display for Listen {
         match self {
             Listen::Namespace(path) => write!(f, "in {path}"),
             Listen::Address(addr, link) => write!(f, "on {addr} ({link})"),
+            Listen::Port(port) => write!(f, "on port {port}"),
         }
     }
 }
@@ -124,6 +128,8 @@ fn place(listen: &Listen) -> Option<(u64, u64)> {
             let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
             (index != 0).then_some((u64::from(index), 0))
         }
+        // Always there; bound once.
+        Listen::Port(port) => Some((u64::from(*port), 1)),
     }
 }
 
@@ -134,6 +140,8 @@ fn bind(listen: &Listen) -> io::Result<UdpSocket> {
             UdpSocket::bind((Ipv4Addr::LOCALHOST, 53))?
         }
         Listen::Address(addr, _) => UdpSocket::bind(addr)?,
+        // Both families on one socket, as Linux binds `::` by default.
+        Listen::Port(port) => UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, *port, 0, 0))?,
     };
     socket.set_read_timeout(Some(Duration::from_secs(1)))?;
     Ok(socket)

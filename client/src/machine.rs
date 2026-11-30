@@ -45,6 +45,7 @@
 
 use crate::bpf;
 use crate::config::{Config, Dns, Resolver};
+use crate::rules::Rule;
 use crate::up::{MSS_V4, MSS_V6, TABLE, command, ip, write_file};
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -58,7 +59,6 @@ pub const ROUTE_TABLE: &str = "5171";
 const PRIORITY_MARK: u32 = 32700;
 const PRIORITY_PRIVATE: u32 = 32701;
 const PRIORITY_REST: u32 = 32702;
-const PRIORITIES: [u32; 3] = [PRIORITY_MARK, PRIORITY_PRIVATE, PRIORITY_REST];
 const METRIC_TUN: &str = "1";
 /// The route behind them, into the dummy link; and 0.4.0's blackhole,
 /// there, which `up` takes away.
@@ -90,83 +90,48 @@ const ALSO6: [&str; 1] = ["ff00::/8"];
 
 // ---- Rules, routes and the firewall ------------------------------------------------
 
-/// The rules at one priority, as `ip rule show` prints them after `from
-/// all`: `to 192.168.1.0/24 lookup main`. A host's prefix, which it prints
-/// without its length, with it.
-fn rules_at(shown: &str, priority: u32, v6: bool) -> Vec<String> {
-    let head = format!("{priority}:");
-    shown
-        .lines()
-        .filter_map(|line| {
-            let rest = line.strip_prefix(&head)?.trim().strip_prefix("from all")?.trim();
-            let mut words: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
-            if words.first().is_some_and(|w| w == "to") && words.get(1).is_some_and(|w| !w.contains('/')) {
-                words[1] = format!("{}/{}", words[1], if v6 { 128 } else { 32 });
-            }
-            Some(words.join(" "))
-        })
-        .collect()
-}
-
-/// The rules one priority should hold, written as `rules_at` reads them.
-fn rules_wanted(v6: bool, priority: u32) -> Vec<String> {
-    match priority {
-        PRIORITY_MARK => vec![format!("fwmark {:#x}/{:#x} lookup main", bpf::MARK, bpf::MARK)],
-        PRIORITY_PRIVATE => {
-            (if v6 { &PRIVATE6[..] } else { &PRIVATE4[..] }).iter().map(|net| format!("to {net} lookup main")).collect()
+/// The whole machine's rules: the mark, to the main table; the private
+/// networks, to the main table; everything else, to the table of its own.
+fn machine_rules() -> Vec<Rule> {
+    let mark = format!("{:#x}/{:#x}", bpf::MARK, bpf::MARK);
+    let mut rules = Vec::new();
+    for v6 in [false, true] {
+        rules.push(Rule::new(v6, PRIORITY_MARK, &[("fwmark", &mark)], "main"));
+        for net in if v6 { &PRIVATE6[..] } else { &PRIVATE4[..] } {
+            rules.push(Rule::new(v6, PRIORITY_PRIVATE, &[("to", net)], "main"));
         }
-        PRIORITY_REST => vec![format!("lookup {ROUTE_TABLE}")],
-        _ => Vec::new(),
+        rules.push(Rule::new(v6, PRIORITY_REST, &[], ROUTE_TABLE));
     }
+    rules
 }
 
-/// Is a rule at one of these priorities one of the client's, as it makes
-/// them? Others' rules there are left alone.
-fn ours(priority: u32, rule: &str) -> bool {
-    [true, false].iter().any(|&v6| rules_wanted(v6, priority).iter().any(|r| r == rule))
-}
-
-fn rule_args<'a>(family: &'a str, verb: &'a str, pref: &'a str, rule: &'a str) -> Vec<&'a str> {
-    let mut args = vec![family, "rule", verb, "pref", pref];
-    args.extend(rule.split_whitespace());
-    args
-}
-
-/// The rules made what they should be: what is missing added first, in the
-/// order of their priorities, then what of the client's is no longer wanted
-/// taken away, so that no moment is without them.
+/// The whole machine's rules made what they should be (`rules::sync`): its
+/// own, also as 0.4 made them, without writing them down.
 fn sync_rules() -> Result<(), String> {
-    for (family, v6) in [("-4", false), ("-6", true)] {
-        let shown = ip(&[family, "rule", "show"])?;
-        for priority in PRIORITIES {
-            let (have, want) = (rules_at(&shown, priority, v6), rules_wanted(v6, priority));
-            let pref = priority.to_string();
-            for rule in want.iter().filter(|r| !have.contains(r)) {
-                ip(&rule_args(family, "add", &pref, rule))?;
-            }
-            for rule in have.iter().filter(|r| !want.contains(r) && ours(priority, r)) {
-                let _ = ip(&rule_args(family, "del", &pref, rule));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The client's rules taken away, and only those.
-fn remove_rules() {
-    for (family, v6) in [("-4", false), ("-6", true)] {
-        let shown = ip(&[family, "rule", "show"]).unwrap_or_default();
-        for priority in PRIORITIES {
-            let pref = priority.to_string();
-            for rule in rules_at(&shown, priority, v6).iter().filter(|r| ours(priority, r)) {
-                let _ = ip(&rule_args(family, "del", &pref, rule));
-            }
-        }
-    }
+    crate::rules::sync(&machine_rules(), &machine_rules())
 }
 
 /// The default routes into the TUN, in the table of the client's own.
-fn tun_routes(add: bool, tun: &str, own4: Ipv4Addr, own6: Ipv6Addr) -> Result<(), String> {
+/// The TUN, in the host's namespace, as the daemon made it: this node's
+/// inner addresses on it, and the default routes into it.
+pub(crate) fn tun_up(tun: &str, own4: Ipv4Addr, own6: Ipv6Addr) -> Result<(), String> {
+    let found = (0..120).any(|i| {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        ip(&["link", "show", "dev", tun]).is_ok()
+    });
+    if !found {
+        return Err(format!("no {tun}: is the daemon running? (fips-exit-client daemon)"));
+    }
+    ip(&["link", "set", "dev", tun, "addrgenmode", "none"])?;
+    ip(&["link", "set", "dev", tun, "mtu", "1280", "up"])?;
+    ip(&["addr", "replace", &format!("{own4}/32"), "dev", tun])?;
+    ip(&["-6", "addr", "replace", &format!("{own6}/128"), "dev", tun, "nodad"])?;
+    tun_routes(true, tun, own4, own6)
+}
+
+pub(crate) fn tun_routes(add: bool, tun: &str, own4: Ipv4Addr, own6: Ipv6Addr) -> Result<(), String> {
     let (own4, own6) = (own4.to_string(), own6.to_string());
     let verb = if add { "replace" } else { "del" };
     for (family, own) in [("-4", &own4), ("-6", &own6)] {
@@ -197,7 +162,7 @@ fn remove_blackholes() {
 
 /// The routes behind the tunnel's, with the kill switch: into the dummy
 /// link, which discards what it is given, from this node's inner addresses.
-fn behind_routes(add: bool, own4: Ipv4Addr, own6: Ipv6Addr) -> Result<(), String> {
+pub(crate) fn behind_routes(add: bool, own4: Ipv4Addr, own6: Ipv6Addr) -> Result<(), String> {
     let (own4, own6) = (own4.to_string(), own6.to_string());
     for (family, own) in [("-4", &own4), ("-6", &own6)] {
         if add {
@@ -294,11 +259,11 @@ pub fn ruleset(config: &Config, exit: &Ipv6Addr) -> String {
 
 // ---- What down puts back -------------------------------------------------------------
 
-fn state_lines() -> Vec<String> {
+pub(crate) fn state_lines() -> Vec<String> {
     std::fs::read_to_string(STATE).unwrap_or_default().lines().map(str::to_string).collect()
 }
 
-fn remember(line: &str) -> Result<(), String> {
+pub(crate) fn remember(line: &str) -> Result<(), String> {
     if state_lines().iter().any(|l| l == line) {
         return Ok(());
     }
@@ -307,11 +272,24 @@ fn remember(line: &str) -> Result<(), String> {
     file.write_all(format!("{line}\n").as_bytes()).map_err(|e| format!("{STATE}: {e}"))
 }
 
-/// Has `up` begun to change the machine's routing (written down before the
-/// first change), so that the daemon keeps it, even what a failed `up`
-/// left half done, and the apps' mode waits for `down`?
+/// Has `up` begun to change the routing (written down before the first
+/// change), so that the daemon keeps it, even what a failed `up` left half
+/// done, and another mode waits for `down`?
 pub fn is_up() -> bool {
     state_lines().iter().any(|line| line == "up")
+}
+
+/// Which mode set the routing up: a network's, or the whole machine's
+/// (also where 0.4 wrote no mode down).
+pub fn up_mode() -> Option<crate::config::Mode> {
+    let lines = state_lines();
+    if !lines.iter().any(|line| line == "up") {
+        None
+    } else if lines.iter().any(|line| line == "mode network") {
+        Some(crate::config::Mode::Network)
+    } else {
+        Some(crate::config::Mode::Machine)
+    }
 }
 
 // ---- Reverse paths ----------------------------------------------------------------------
@@ -638,7 +616,7 @@ fn dns_link() -> Result<(), String> {
 
 /// The dummy link as the routes behind the tunnel's need it: this node's
 /// inner addresses on it, for their source.
-fn dummy_for_routes(own4: Ipv4Addr, own6: Ipv6Addr) -> Result<(), String> {
+pub(crate) fn dummy_for_routes(own4: Ipv4Addr, own6: Ipv6Addr) -> Result<(), String> {
     dns_link()?;
     ip(&["addr", "replace", &format!("{own4}/32"), "dev", DNS_LINK])?;
     ip(&["-6", "addr", "replace", &format!("{own6}/128"), "dev", DNS_LINK, "nodad"])?;
@@ -664,6 +642,11 @@ pub fn up(config: &Config) -> Result<(), String> {
              sudo fips-exit-client down, then start the service again",
             config.netns
         ));
+    }
+    if up_mode() == Some(crate::config::Mode::Network) {
+        return Err("a network's mode is still set up: sudo systemctl stop fips-exit-client, \
+                    sudo fips-exit-client down, then start the service again"
+            .into());
     }
     if !config.fips_config.is_empty() {
         let yaml = std::fs::read_to_string(&config.fips_config).map_err(|e| format!("{}: {e}", config.fips_config))?;
@@ -698,24 +681,11 @@ pub fn up(config: &Config) -> Result<(), String> {
     // From here the machine's routing changes: written down first, so that
     // what a failure leaves half done is kept by the daemon (fails closed)
     // and taken away by `down`.
+    remember("mode machine")?;
     remember("up")?;
 
-    // The TUN, in the host's namespace, as the daemon made it.
     let tun = config.tun.as_str();
-    let found = (0..120).any(|i| {
-        if i > 0 {
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        ip(&["link", "show", "dev", tun]).is_ok()
-    });
-    if !found {
-        return Err(format!("no {tun}: is the daemon running? (fips-exit-client daemon)"));
-    }
-    ip(&["link", "set", "dev", tun, "addrgenmode", "none"])?;
-    ip(&["link", "set", "dev", tun, "mtu", "1280", "up"])?;
-    ip(&["addr", "replace", &format!("{own4}/32"), "dev", tun])?;
-    ip(&["-6", "addr", "replace", &format!("{own6}/128"), "dev", tun, "nodad"])?;
-    tun_routes(true, tun, own4, own6)?;
+    tun_up(tun, own4, own6)?;
     if config.kill_switch {
         dummy_for_routes(own4, own6)?;
         behind_routes(true, own4, own6)?;
@@ -752,10 +722,10 @@ pub fn up(config: &Config) -> Result<(), String> {
 /// /run, where the rest is written down, does not outlive a boot.
 pub fn down(config: &Config) -> Result<(), String> {
     let lines = state_lines();
-    let rest = rules_wanted(false, PRIORITY_REST);
+    let rest = Rule::new(false, PRIORITY_REST, &[], ROUTE_TABLE);
     let ours_there = Path::new(STATE).exists()
-        || rules_at(&ip(&["-4", "rule", "show"]).unwrap_or_default(), PRIORITY_REST, false) == rest;
-    remove_rules();
+        || crate::rules::shown(&ip(&["-4", "rule", "show"]).unwrap_or_default(), false).contains(&rest);
+    crate::rules::remove_all(&machine_rules());
     if ours_there {
         for family in ["-4", "-6"] {
             let _ = ip(&[family, "route", "flush", "table", ROUTE_TABLE]);
@@ -815,7 +785,7 @@ pub fn keep(config: Config, state: Arc<crate::daemon::State>) {
     let mut failed = 0u32;
     loop {
         std::thread::sleep(Duration::from_secs(if routes_on.is_none() { 1 } else { 5 }));
-        if !is_up() {
+        if up_mode() != Some(crate::config::Mode::Machine) {
             (routes_on, failed) = (None, 0);
             continue;
         }
@@ -898,40 +868,20 @@ mod tests {
     }
 
     #[test]
-    fn the_rules_as_ip_shows_them() {
-        let shown = "0:\tfrom all lookup local\n32700:\tfrom all fwmark 0x10000000/0x10000000 lookup main\n\
-                     32701:\tfrom all to 10.0.0.0/8 lookup main\n32701:\tfrom all to 10.0.0.7 lookup main\n\
-                     32702:\tfrom all lookup 5171\n32766:\tfrom all lookup main\n";
-        assert_eq!(rules_at(shown, PRIORITY_MARK, false), rules_wanted(false, PRIORITY_MARK));
-        assert_eq!(rules_at(shown, PRIORITY_REST, false), rules_wanted(false, PRIORITY_REST));
-        assert_eq!(
-            rules_at(shown, PRIORITY_PRIVATE, false),
-            vec!["to 10.0.0.0/8 lookup main", "to 10.0.0.7/32 lookup main"]
+    fn the_whole_machines_rules() {
+        let rules = machine_rules();
+        let mark = Rule::new(false, PRIORITY_MARK, &[("fwmark", "0x10000000/0x10000000")], "main");
+        assert!(rules.contains(&mark) && rules.contains(&Rule { v6: true, ..mark }));
+        assert!(rules.contains(&Rule::new(false, PRIORITY_PRIVATE, &[("to", "192.168.0.0/16")], "main")));
+        assert!(rules.contains(&Rule::new(true, PRIORITY_PRIVATE, &[("to", "fc00::/7")], "main")));
+        assert!(rules.contains(&Rule::new(true, PRIORITY_REST, &[], "5171")));
+        assert_eq!(rules.len(), 2 + 4 + 2 + 2, "mark, the private networks, the rest; both families");
+        // As 0.4 left them, and as `ip rule show` prints them.
+        let shown = crate::rules::shown(
+            "32700:\tfrom all fwmark 0x10000000/0x10000000 lookup main\n32701:\tfrom all to 10.0.0.0/8 lookup main\n32702:\tfrom all lookup 5171\n",
+            false,
         );
-        assert_eq!(
-            rules_wanted(false, PRIORITY_PRIVATE),
-            vec![
-                "to 10.0.0.0/8 lookup main",
-                "to 172.16.0.0/12 lookup main",
-                "to 192.168.0.0/16 lookup main",
-                "to 169.254.0.0/16 lookup main"
-            ]
-        );
-        assert_eq!(rules_wanted(true, PRIORITY_PRIVATE), vec!["to fc00::/7 lookup main", "to fe80::/10 lookup main"]);
-        assert_eq!(
-            rules_at("32701:\tfrom all to fc00::/7 lookup main\n", PRIORITY_PRIVATE, true),
-            vec!["to fc00::/7 lookup main"]
-        );
-        assert_eq!(
-            rules_at("32701:\tfrom all to fd12::5 lookup main\n", PRIORITY_PRIVATE, true),
-            vec!["to fd12::5/128 lookup main"]
-        );
-        // Only the client's own are its to take away.
-        assert!(
-            ours(PRIORITY_PRIVATE, "to 10.0.0.0/8 lookup main") && ours(PRIORITY_PRIVATE, "to fc00::/7 lookup main")
-        );
-        assert!(!ours(PRIORITY_PRIVATE, "to 10.0.0.7/32 lookup main"), "someone else's, at the same priority");
-        assert!(!ours(PRIORITY_REST, "lookup 52"));
+        assert!(shown.iter().all(|r| rules.contains(r)), "{shown:?}");
     }
 
     #[test]

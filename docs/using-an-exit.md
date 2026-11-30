@@ -3,9 +3,11 @@
 `fips-exit-client` sends the internet traffic of the programs you choose
 through an exit on the mesh, as fips2go does on a phone; the other programs
 keep the machine's own connection. Or that of the whole machine ([The whole
-machine](#the-whole-machine)). It is the other side of `fips-exitd`, for a
-Linux fips node; a network behind a router, and the other systems fips runs
-on, come later ([the client's design](client.md)).
+machine](#the-whole-machine)), or, on a router, that of the devices behind
+chosen interfaces ([A network behind a router](#a-network-behind-a-router)).
+It is the other side of `fips-exitd`, for a Linux fips node; OpenWrt's
+package and the other systems fips runs on come later ([the client's
+design](client.md)).
 
 ## Set up
 
@@ -154,6 +156,53 @@ resolved's settings and fips's drop-in, and puts back what they changed.
 fips keeps the mark on its sockets until it restarts, which changes
 nothing.
 
+## A network behind a router
+
+On a Linux router that runs fips, `MODE=network` sends what the router
+forwards from chosen interfaces (a guest Wi-Fi, a VLAN, the whole LAN)
+through the exit. The router's own traffic, fips's included, keeps its
+connection; nothing on the devices changes.
+
+```sh
+# /etc/fips-exit/client.conf
+EXIT=npub1…
+MODE=network
+NETWORK_IF=br-guest          # one or more interfaces, by name
+#LAN_ACCESS=192.168.1.0/24   # networks the devices may still reach directly
+
+sudo systemctl restart fips-exit-client
+sudo fips-exit-client check
+```
+
+**What happens.** A rule per chosen interface routes what comes in there
+into the tunnel's table: the TUN, and, with the kill switch, a route into
+a dummy interface behind it, where it goes to nothing while the tunnel is
+down. On its way into the TUN it is translated to this node's inner
+addresses (the inner IPv4 address, the fips address for IPv6), the only
+ones an exit carries. From the TUN only replies come back, and TCP's MSS
+is clamped, since the devices send 1500-byte packets. Everything the
+devices send goes in, private destinations too, which the exit refuses: a
+guest network is cut off from the LAN, unless `LAN_ACCESS` names what it
+may reach directly. What they send to the router itself (DHCP, its web
+page) stays on the router.
+
+**Names.** The devices' DNS questions (UDP port 53, to whatever address)
+are redirected to the client's relay on port 5370, and on to the exit's
+resolver. TCP to the router's own port 53 is refused, since the router's
+resolver would answer by its uplink; so local names the router's resolver
+knows (`printer.lan`) do not resolve for the carried devices.
+
+**What it needs.** The router forwards (`net.ipv4.ip_forward=1`; IPv6
+only where `net.ipv6.conf.all.forwarding=1`), and its own firewall lets
+the chosen interfaces forward to `fipsexitc0`, as it lets them forward to
+its uplink. Nothing of fips's is changed: no drop-in, no mark.
+
+**When the tunnel is down**, the devices reach nothing but the router
+itself and `LAN_ACCESS`; `KILL_SWITCH=off` lets them use the router's own
+connection meanwhile. `status` says which interfaces are carried; `check`
+pings through the exit from the router's inner addresses and asks the
+relay a name. `down` takes it all away, as for the other modes.
+
 ## In detail
 
 **Where the programs run.** The service runs the daemon, which carries
@@ -249,8 +298,10 @@ anything but `EXIT`.
 | Setting | Default | |
 |---|---|---|
 | `EXIT` | — | The exit's npub (`fips-exit-client use` writes it), or its fips address. |
-| `MODE` | `apps` | `apps`: programs started with `run`. `machine`: the whole machine ([The whole machine](#the-whole-machine)). A network behind a router comes later. |
-| `KILL_SWITCH` | `on` | The whole machine: `on`, nothing leaves around the exit while the tunnel is down; `off`, the machine's own connection meanwhile. |
+| `MODE` | `apps` | `apps`: programs started with `run`. `machine`: the whole machine ([The whole machine](#the-whole-machine)). `network`: the devices behind chosen interfaces of a router ([A network behind a router](#a-network-behind-a-router)). |
+| `NETWORK_IF` | — | A network: the interfaces whose devices go through the exit. |
+| `LAN_ACCESS` | none | A network: the networks those devices may still reach directly, not through the exit. |
+| `KILL_SWITCH` | `on` | The whole machine and a network: `on`, nothing leaves around the exit while the tunnel is down; `off`, the machine's (the router's) own connection meanwhile. |
 | `FIPS_UNIT` | `fips.service` | The whole machine: fips's systemd unit, whose sockets are marked. Empty for a fips that marks its sockets itself. |
 | `FIPS_CONFIG` | `/etc/fips/fips.yaml` | The whole machine: read for a peer fips reaches without a name. Empty to leave that to you. |
 | `RESOLVER` | `resolved` | The whole machine: `resolved` sends its names to the relay; `none` leaves the machine's resolver to you. |

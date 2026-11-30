@@ -406,6 +406,7 @@ fn status_text(state: &State) -> String {
         match state.mode {
             crate::config::Mode::Apps => "apps",
             crate::config::Mode::Machine => "machine",
+            crate::config::Mode::Network => "network",
         },
         match state.kept.fips_marked.load(Ordering::Relaxed) {
             1 => "yes",
@@ -484,13 +485,18 @@ pub fn run(config_path: String) -> Result<(), String> {
                 std::net::SocketAddrV4::new(crate::machine::RELAY, 53),
                 crate::machine::DNS_LINK.into(),
             ),
+            crate::config::Mode::Network => crate::relay::Listen::Port(crate::network::RELAY_PORT),
         };
         crate::relay::spawn(state.clone(), listen).map_err(|e| format!("the DNS relay: {e}"))?;
     }
     if config.mode == crate::config::Mode::Machine {
-        // What `up` set up, kept: fips's mark, the LAN, reverse paths, DNS.
+        // What `up` set up, kept: fips's mark, the rules, reverse paths, DNS.
         let (config, state) = (config.clone(), state.clone());
         std::thread::spawn(move || crate::machine::keep(config, state));
+    }
+    if config.mode == crate::config::Mode::Network {
+        let (config, state) = (config.clone(), state.clone());
+        std::thread::spawn(move || crate::network::keep(config, state));
     }
     for (socket, proto) in [(socket4.as_raw_fd(), PROTO_IPV4), (socket6.as_raw_fd(), PROTO_IPV6)] {
         let state = state.clone();

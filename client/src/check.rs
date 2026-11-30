@@ -120,7 +120,13 @@ mod probe {
 
     /// Ping `to` with a packet of `total` bytes, from `from` if named. How
     /// long the answer took, or `None` if none came.
-    pub fn ping(to: IpAddr, from: Option<[u8; 16]>, total: usize, seq: u16) -> io::Result<Option<Duration>> {
+    pub fn ping(
+        to: IpAddr,
+        from: Option<IpAddr>,
+        mark: Option<u32>,
+        total: usize,
+        seq: u16,
+    ) -> io::Result<Option<Duration>> {
         let v6 = to.is_ipv6();
         let (family, protocol) =
             if v6 { (libc::AF_INET6, libc::IPPROTO_ICMPV6) } else { (libc::AF_INET, libc::IPPROTO_ICMP) };
@@ -129,10 +135,17 @@ mod probe {
             return Err(io::Error::last_os_error());
         }
         let socket = unsafe { OwnedFd::from_raw_fd(fd) };
-        if let (true, Some(from)) = (v6, from) {
-            let sin6 = fips_exit_net::sockaddr(&from);
-            let size = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
-            if unsafe { libc::bind(fd, &sin6 as *const _ as *const libc::sockaddr, size) } != 0 {
+        if let Some(mark) = mark {
+            let size = std::mem::size_of::<u32>() as libc::socklen_t;
+            if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_MARK, &mark as *const u32 as *const _, size) }
+                != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        if let Some(from) = from {
+            let (address, size) = sockaddr(from);
+            if unsafe { libc::bind(fd, &address as *const _ as *const libc::sockaddr, size) } != 0 {
                 return Err(io::Error::last_os_error());
             }
         }
@@ -267,8 +280,9 @@ pub fn check(config: &Config) -> Result<(), String> {
         );
     }
     let machine = config.mode == Mode::Machine;
+    let network = config.mode == Mode::Network;
     let netns = crate::up::netns_path(config);
-    let namespace = if machine {
+    let namespace = if machine || network {
         None
     } else {
         Some(std::fs::File::open(&netns).map_err(|e| format!("{netns}: {e}: sudo fips-exit-client up"))?)
@@ -279,9 +293,9 @@ pub fn check(config: &Config) -> Result<(), String> {
 
     // Over the mesh, from here.
     let exit_ip = IpAddr::V6(exit);
-    let mesh_small = probe::ping(exit_ip, Some(own6), 64, 1);
+    let mesh_small = probe::ping(exit_ip, Some(IpAddr::from(own6)), None, 64, 1);
     let mesh_large = match mesh_small {
-        Ok(Some(_)) => probe::ping(exit_ip, Some(own6), 1280, 2),
+        Ok(Some(_)) => probe::ping(exit_ip, Some(IpAddr::from(own6)), None, 1280, 2),
         _ => Ok(None),
     };
     print!("  the exit, over the mesh: {}", shown(&mesh_small));
@@ -297,9 +311,16 @@ pub fn check(config: &Config) -> Result<(), String> {
         return Err(format!("entering {netns}: {}", std::io::Error::last_os_error()));
     }
     let to = config.check_to;
-    let from = if to.is_ipv6() { Some(own6) } else { None };
-    let small = probe::ping(to, from, 64, 3);
-    let large = probe::ping(to, from, 1278, 4);
+    // From this node's inner addresses; in a network's mode with the probe
+    // mark, which alone takes what the router sends itself into the tunnel.
+    let from = match (to.is_ipv6(), network) {
+        (true, _) => Some(IpAddr::from(own6)),
+        (false, true) => Some(IpAddr::V4(Ipv4Addr::from(fips_exit_net::inner_ipv4(&own6)))),
+        (false, false) => None,
+    };
+    let mark = network.then_some(crate::network::PROBE_MARK);
+    let small = probe::ping(to, from, mark, 64, 3);
+    let large = probe::ping(to, from, mark, 1278, 4);
     println!(
         "  {to} through the exit: {}; a large packet (1278 bytes, two fragments on the mesh): {}",
         shown(&small),
@@ -307,6 +328,7 @@ pub fn check(config: &Config) -> Result<(), String> {
     );
     let relay = if machine { crate::machine::RELAY } else { Ipv4Addr::LOCALHOST };
     let (resolver, server) = match config.dns {
+        Dns::Exit if network => ("the exit's resolver".to_string(), crate::network::relay_address()),
         Dns::Exit => ("the exit's resolver".to_string(), SocketAddr::new(IpAddr::V4(relay), 53)),
         Dns::Server(addr) => (format!("{addr} through the exit"), SocketAddr::new(addr, 53)),
     };

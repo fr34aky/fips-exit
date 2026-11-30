@@ -1,10 +1,11 @@
 # A client for Linux, OpenWrt, FreeBSD and macOS: design
 
-**Status: phases 1 to 4 of eight are implemented**: the daemon, the apps'
-mode, finding and choosing an exit, and the whole machine, on Linux
-(`fips-exit-client`, in `client/`, with what it shares with the exit's
-daemon in `net/`, and `fips-exit-pay find`; [Using an exit from
-Linux](using-an-exit.md) is its page). This document says what is to be built, in which
+**Status: phases 1 to 4 of eight are implemented, and phase 5's first
+half**: the daemon, the apps' mode, finding and choosing an exit, the
+whole machine, and a network behind a Linux router (`fips-exit-client`, in
+`client/`, with what it shares with the exit's daemon in `net/`, and
+`fips-exit-pay find`; [Using an exit from Linux](using-an-exit.md) is its
+page). OpenWrt's package is phase 5's second half. This document says what is to be built, in which
 order, and what was decided against. Each phase will arrive
 as its own pull request, and move what it implements from here into the
 README, a page in `docs/` and `SECURITY-REVIEW.md`; where building a phase
@@ -588,32 +589,47 @@ A router (OpenWrt, or Linux or FreeBSD acting as one) sends what it forwards
 from chosen interfaces into the tunnel. Its own traffic stays as it is, so
 nothing of fips's needs marking.
 
-- **Routing:** a rule takes what comes in on the chosen interfaces (or from
-  chosen source addresses) to the table of the tunnel, with its blackhole;
+Built for Linux in phase 5's first half (`client/src/network.rs`,
+`MODE=network`, `NETWORK_IF=`, `LAN_ACCESS=`); OpenWrt's package is its
+second.
+
+- **Routing:** a rule per chosen interface (`iif`) takes what comes in
+  there to the table of the tunnel, with the route into the client's dummy
+  link behind its routes (with the kill switch), as for the whole machine;
   what goes to the router itself is delivered locally before any rule.
   The reverse-path check's lookups do not match a rule on an incoming
-  interface, so they do not reach that blackhole, which on the whole
-  machine kept fips from its peers until 0.4.1 (*to be tried* in this
-  phase).
-  Traffic from those devices to the router's other networks goes into the
-  tunnel too, and the exit refuses it, unless `LAN_ACCESS` lets it through
-  first: a guest network is cut off from the LAN by default.
+  interface, so they never reach that table. One more rule routes what
+  carries a probe mark into the tunnel, for `check`'s probes: not a rule
+  by the router's inner addresses, since its fips address is one, and
+  what fips and the daemon send from it over the mesh must stay there. Traffic from those devices to the router's other
+  networks goes into the tunnel too, and the exit refuses it, unless
+  `LAN_ACCESS` lets it through first: a guest network is cut off from the
+  LAN by default. Every rule the client adds is written down, so that a
+  changed `NETWORK_IF` or `LAN_ACCESS`, and `down`, take away exactly the
+  client's own.
 - **NAT:** the exit carries only this node's inner addresses, so what the
   devices send is translated to them on its way into the TUN, by naming
   the address (`snat`, `pf`'s `nat ... -> <address>`): IPv4 to the inner
   IPv4 address, IPv6 to the fips address. Not by masquerading, which picks
   an address of the TUN's, and fw4's `masq` is for IPv4 alone.
 - **The firewall:** replies only, from the TUN; MSS clamped on what is
-  forwarded into it, since the devices think in 1500 bytes.
+  forwarded into it, since the devices think in 1500 bytes. With the kill
+  switch the devices reach nothing but the TUN and `LAN_ACCESS`. The
+  router's own firewall has to let them forward to the TUN, as it lets
+  them forward to its uplink (OpenWrt: the TUN's fw4 zone).
 - **Reverse path:** a reply that comes in on the TUN has a source the main
   table routes by the WAN, so a strict check drops it. `rp_filter` is set
   loose (2) for the TUN, which is enough on Linux, where the larger of the
   interface's value and `all`'s is used; and the mode is refused while
   firewalld's IPv6 check is strict, as for the whole machine.
-- **DNS:** the devices' queries (UDP and TCP 53, to whatever address) are
-  redirected to the relay, which listens on a port of its own beside the
-  router's own resolver. Their DNS over TLS or HTTPS goes through the
-  tunnel like the rest.
+- **DNS:** the devices' queries on UDP port 53, to whatever address, are
+  redirected to the relay, which listens on a port of its own (5370) beside
+  the router's own resolver; the firewall lets the chosen interfaces and
+  `lo` reach that port, nothing else. TCP to the router's own port 53 is
+  refused, since the router's resolver would answer by its uplink; TCP to
+  any other resolver, and DNS over TLS or HTTPS, goes through the tunnel
+  like the rest. Local names the router's resolver knows do not resolve
+  for the carried devices.
 - **OpenWrt:** an fw4 zone for the TUN (forwarding from the chosen zones
   into it; the translation in the client's include, not fw4's `masq`), the
   rule as netifd's (`config rule` in
@@ -777,7 +793,7 @@ Each is a small pull request with its tests and its changes to the docs and
 | 2 | **Done.** **Apps, on Linux.** `up`, `down`, `run` and `status`: the namespace, its table, `/etc/netns/`, the relay, the drop-in for fips's firewall, the unit, `./install.sh client`. Tested in namespaces: a program in the client's namespace reaches the internet stand-in through the exit and nothing else; its names are answered by the exit; with the daemon stopped it reaches nothing; the exit cannot open a connection to it. |
 | 3 | **Done.** **Finding and choosing.** `EXIT` by npub; `fips-exit-pay find`, and the exit left out of `fips-exit-pay` the client's; `use` and `check`. Tests: an advert signed by the exit's own publisher, every field of it changed, the newest of each exit, the relay's address; `use` and `check` in `test/netns.sh`, at the exit and at a node that carries nothing. |
 | 4 | **Done.** **The whole machine, on Linux.** The BPF mark and its drop-in (failing closed), the table, the rules, the private networks, the firewall's guarantee, loose reverse paths, resolved's scope of its own, the check for a peer by address. Tested in namespaces for the routing, the guarantee, fips's replies with the tunnel down, private networks reached directly (one the machine has no address in among them), a route a DHCP server pushes and a rule of someone else's (a stand-in for fips that marks its socket itself); as root in CI, the BPF program on a stand-in unit beside systemd's own programs, the unit not started without it, the daemon's check of it, and resolved on systemd 255; by hand, on a fips node with systemd 262 and NetworkManager, the whole mode through a paid exit, resolved's delegate, and, with 0.4.1 and the kill switch on, fips keeping its peer while the client was stopped. |
-| 5 | **A network: Linux routers and OpenWrt.** The rule, the NAT, the redirect; the OpenWrt package (fw4, netifd, UCI, procd). |
+| 5 | **A network: Linux routers and OpenWrt.** First half **done**: a Linux router (`MODE=network`): the rules, the NAT, the redirect, the kill switch, `LAN_ACCESS`; tested in namespaces with a router, a device behind it and a second network. Second half: the OpenWrt package (fw4, netifd, UCI, procd). |
 | 6 | **FreeBSD.** Its TUN; apps by VNET jail; a network by FIB; the whole machine with fips in a FIB of its own. |
 | 7 | **macOS.** Its `utun`; apps by the SOCKS5 proxy; the whole machine with `udp.interface` and the two `/1` routes. |
 | 8 | **fips-ui** (in that repository): the client on the Exit node page of a node that is not an exit, on the systems fips-ui runs on. |

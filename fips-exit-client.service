@@ -1,5 +1,5 @@
 [Unit]
-Description=fips exit client (programs started with fips-exit-client run, or the whole machine, go through an exit)
+Description=fips exit client (programs started with fips-exit-client run, the whole machine, or a network behind it, go through an exit)
 After=fips.service network-online.target
 Wants=network-online.target
 Requires=fips.service
@@ -13,7 +13,9 @@ Requires=fips.service
 #
 # With MODE=machine, `up` routes the whole machine into the TUN instead,
 # with fips's own sockets marked and kept out (it writes a drop-in for
-# fips.service), and the relay on its own dummy link.
+# fips.service), and the relay on its own dummy link. With MODE=network, on
+# a router, it routes what the router forwards from NETWORK_IF into the TUN,
+# and redirects those devices' DNS to the relay.
 #
 # There is no ExecStopPost=down on purpose: the namespace outlives the
 # daemon, so that what runs in it keeps running while the daemon starts

@@ -19,7 +19,8 @@ do that part.
    ```
 
    A mint's address is the whole of it, as a wallet shows it: some have a
-   path (Minibits' is `https://mint.minibits.cash/Bitcoin`).
+   path (Minibits' is `https://mint.minibits.cash/Bitcoin`). Name up to
+   four, separated by spaces; *Which mints*, below, says what to weigh.
 
 3. Restart the exit (it opens its socket for the payment service only when
    it starts in paid mode) and start the payment service:
@@ -68,7 +69,7 @@ give away:
 ACCESS=paid
 PRICE_MSAT_PER_GB=2000000                   # millisatoshi a GB of 10^9 bytes: 2000 sat
 PACKAGES="1gb:1GB:1500:30 5gb:5GB:6000:90"  # optional: id:size:sat:days, sizes in bytes, MB, GB or TB
-MINTS="https://mint.example.org"            # optional: the Cashu mints whose tokens are taken; none, nothing is sold
+MINTS="https://mint.example.org"            # optional: the Cashu mints whose tokens are taken, up to four, separated by spaces; none, nothing is sold
 PAY_PORT=5170                               # optional, the default
 WALLET_CAP=500000                           # optional, the default: the most the wallet may hold at a mint, in sat (0: any amount)
 SWEEP_TO="you@example.org"                  # optional: where the wallet is sent on: a Lightning address of yours,
@@ -101,6 +102,47 @@ sudo systemctl enable --now fips-exit-payd
 - Only so much at a time: 64 connections, 8 from one address, a header of
   16 KiB within 5 seconds, a body of 32 KiB within 15, a minute for a
   connection.
+
+### Which mints
+
+No mint is named unless you name one, on purpose: what is paid is kept at
+the mints in `MINTS`, up to `WALLET_CAP` at each (0: no limit), so name
+mints you trust with that (*The wallet is money on this machine*, below).
+Up to four, separated by spaces. An invoice or an address on the chain is
+asked of the first that is reached, has room under `WALLET_CAP` and gives
+one for that price, unless the buyer names another. A fifth, or the same
+address twice, and the service does not start.
+
+- **A token has to be of one of them.** One of any other mint is refused,
+  untouched. An invoice or an address on the chain is one of your mints'
+  own: where one of them gives invoices or takes payments on the chain
+  (`fips-exit wallet` says which), a buyer pays from any wallet, at any
+  mint, and needs no mint in common with the exit.
+- **Routers running TollGate.** A TollGate router that resells access
+  through this exit and pays with its customers' tokens as they are
+  (proposed for TollGate, not in it yet) can pay only with tokens of the
+  mints it takes. TollGate's defaults are seven mints, priced in sat
+  ([`config_manager_config.go`](https://github.com/OpenTollGate/tollgate-module-basic-go/blob/959280dbc00f13237540a45e265a1a71e8c791dd/src/config_manager/config_manager_config.go#L337-L410),
+  as of `959280d`, 2026-11-18):
+
+  ```text
+  https://mint.coinos.io
+  https://mint.minibits.cash/Bitcoin
+  https://mint.lnserver.com
+  https://mint.macadamia.cash
+  https://mint.westernbtc.com
+  https://kashu.me
+  https://mint.cubabitcoin.org
+  ```
+
+  To sell to such routers, name one of them that you trust, beside your
+  own choice. A router's operator can change its list, so a router may
+  take others. A token handed on also has to be worth one of your
+  packages' prices, after its mint's fee and up to a tenth more (*A
+  package for a token*, below), and TollGate prices its customers by its
+  own steps. A router that pays by invoice (where one of your mints gives
+  them), or from a wallet of its own at one of your mints, needs none of
+  its customers' mints to be yours.
 
 ### A package for a token
 

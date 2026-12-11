@@ -441,7 +441,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.10.0
 [0.9.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.9.0
 [0.8.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.8.0
 [0.7.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.7.0

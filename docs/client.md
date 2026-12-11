@@ -214,7 +214,8 @@ The same on every system, except where said.
   node's inner address for that family, and from an address that the exit
   itself refuses to send to: the exit's two lists (`BLOCKED_V4`,
   `BLOCKED_V6` in `fips-exit`: private, carrier-grade NAT, link-local,
-  loopback, multicast and reserved ranges, unique-local `fc00::/7` with the
+  loopback, multicast and reserved ranges, Azure's WireServer
+  (`168.63.129.16`), unique-local `fc00::/7` with the
   mesh in it, and the IPv6 ranges that carry an IPv4 address, NAT64's
   `64:ff9b::/96` and 6to4's `2002::/16` among them). No reply of the
   internet's has such a source; one that does is the exit, or someone who

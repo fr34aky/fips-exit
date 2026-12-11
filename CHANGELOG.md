@@ -7,6 +7,30 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Fixed
+
+- A client reached the hosts on the exit's own networks whose addresses
+  are public, which no list holds: at home the LAN's IPv6, a global prefix
+  of the ISP's (the router, a NAS, a printer, which take the exit for one
+  of theirs), and on a server the provider's other customers on its
+  network. The exit's daemon (`fips-exitd`) now refuses every network its
+  host is directly on, and the host's own addresses, as the kernel has
+  them: the interfaces' addresses and the routes the kernel or a router
+  made without a gateway, read again whenever the kernel says something
+  changed, so that a new prefix or a new lease is refused at once, with
+  nothing to set. Of a global IPv6 network it refuses the /56 around it,
+  a home's other networks (guest Wi-Fi, cameras) with it. It does not
+  start, and stops, when it cannot read them. A website on the exit's own
+  network is out of reach through it now. The public address of a NAT
+  router in front of the exit, and a router's own IPv6 address on the
+  ISP's side, are still not blocked, nor a site's beyond its /56
+  (`BLOCK_CIDRS`, docs/running-an-exit.md). After installing, `sudo
+  systemctl restart fips-exit`.
+- Azure's WireServer, `168.63.129.16`, is refused as a destination: Azure
+  keeps it from a host's own users by rules on what the host sends itself,
+  which what the exit forwards never passes. `fips-exit-client` refuses
+  what comes from it, as from everything in the lists.
+
 ## [0.12.0] - 2026-12-11
 
 For fips-ui: what an exit does, said for a program to read. Each run of the

@@ -7,6 +7,9 @@
 #              ├─ bridge "fips0" (exit, fd00::/8, MTU 1280) ── exit ── "wan" ── inet
 #   client c2 ─┘
 #
+# "inet" is the exit's gateway, the internet beyond it, and the LAN on the
+# uplink's own link.
+#
 # The clients use the kernel's own ip6tnl, i.e. the same wire format the
 # phone speaks. Needs the daemon built (cargo build --release).
 # First the exit as it is by default, for the clients on its list; then the
@@ -60,13 +63,24 @@ ip -6 addr add $E/128 dev fips0 nodad
 ip -6 route add fd00::/8 dev fips0
 ip link add wan type veth peer name eth0
 ip link set wan up
-ip addr add 8.8.8.1/24 dev wan
-ip -6 addr add 2001:4860:1::1/64 dev wan nodad
-# The uplink is also the operator's LAN, as on most home networks, and has
-# a second public network the operator chose to block (BLOCK_CIDRS).
+# The exit's own addresses on its uplink, and the internet beyond a gateway,
+# as a real exit has it: what is on a network of the uplink's own is not
+# reached through the exit, however public its addresses.
+ip addr add 8.8.8.1/32 dev wan
+ip -6 addr add 2001:4860:1::1/128 dev wan nodad
+ip route add default via 8.8.8.2 dev wan onlink
+ip -6 route add default via 2001:4860:1::2 dev wan onlink
+# The uplink is also the operator's LAN, as on most home networks: private
+# addresses, and in IPv6 a global prefix of the ISP's, which no list holds.
+# A public network beside it, as a server has its provider's other
+# customers there. And a prefix that is on the link by its route alone, as
+# where DHCPv6 gives the exit a /128 and the router announces the /64.
 ip addr add 192.168.77.1/24 dev wan
 ip -6 addr add fc00:77::1/64 dev wan nodad
-ip addr add 9.9.9.1/24 dev wan
+ip -6 addr add 2a02:8100:1::1/64 dev wan nodad
+ip addr add 5.6.7.1/24 dev wan
+ip -6 addr add 2a02:8100:3::1/128 dev wan nodad
+ip -6 route add 2a02:8100:3::/64 dev wan proto ra
 
 ip netns add inet
 ip link set eth0 netns inet
@@ -76,7 +90,13 @@ ip -n inet addr add 8.8.8.2/24 dev eth0
 ip -n inet -6 addr add 2001:4860:1::2/64 dev eth0 nodad
 ip -n inet addr add 192.168.77.2/24 dev eth0
 ip -n inet -6 addr add fc00:77::2/64 dev eth0 nodad
+ip -n inet -6 addr add 2a02:8100:1::50/64 dev eth0 nodad
+ip -n inet addr add 5.6.7.50/24 dev eth0
+ip -n inet -6 addr add 2a02:8100:3::50/64 dev eth0 nodad
+# A public network the operator chose to block (BLOCK_CIDRS), and one that
+# becomes the uplink's while the exit runs: both beyond the gateway.
 ip -n inet addr add 9.9.9.2/24 dev eth0
+ip -n inet -6 addr add 2a02:8100:2::50/64 dev eth0 nodad
 # No route back to anything but the exit's own uplink addresses: a reply
 # only arrives if the exit masqueraded.
 
@@ -383,6 +403,67 @@ ip netns exec inet ping -c 1 -W 1 -q 192.168.77.1 >/dev/null 2>&1 || fail "test 
 [ "$(ask c1 4 9.9.9.2 100)" = timeout ] || fail "CLIENT REACHED A NETWORK IN BLOCK_CIDRS"
 [ "$(ask c1 4 8.8.8.2 100)" = 100 ] || fail "the blocks broke the internet"
 ok "private, unique-local and BLOCK_CIDRS destinations are not reachable through the tunnel"
+
+# Nor the uplink's networks whose addresses are public, which no list
+# holds: the LAN's global prefix, a server's neighbours, and a prefix the
+# link has by its route alone. The daemon refuses what the kernel says is
+# on a network of this host's, and follows it as it changes.
+ping -6 -c 1 -W 1 -q 2a02:8100:1::50 >/dev/null 2>&1 || fail "test setup: the exit does not reach the LAN's global prefix"
+ping -c 1 -W 1 -q 5.6.7.50 >/dev/null 2>&1 || fail "test setup: the exit does not reach its public network"
+[ "$(ask c1 6 2a02:8100:1::50 100)" = timeout ] || fail "CLIENT REACHED A HOST ON THE UPLINK'S GLOBAL IPV6 PREFIX"
+[ "$(ask c1 4 5.6.7.50 100)" = timeout ] || fail "CLIENT REACHED A NEIGHBOUR ON THE UPLINK'S PUBLIC NETWORK"
+[ "$(ask c1 6 2a02:8100:3::50 100)" = timeout ] || fail "CLIENT REACHED A PREFIX THE UPLINK HAS BY ITS ROUTE"
+ok "the uplink's own networks are not reachable through the tunnel, public addresses or not"
+# A prefix the uplink gets while the exit runs (a new delegated prefix, a
+# lease) is refused from then on, and one it gives up is the internet again.
+# Over TCP, which answers from the address it was asked at, whichever of
+# the exit's the connection comes from.
+[ "$(fetch c1 2a02:8100:2::50)" = 200000 ] || fail "a network beyond the gateway, before it is the uplink's"
+ip -6 addr add 2a02:8100:2::1/64 dev wan nodad
+sleep 0.5
+[ -z "$(fetch c1 2a02:8100:2::50)" ] \
+  || fail "CLIENT REACHED A PREFIX THE UPLINK GOT WHILE THE EXIT RAN: $(grep "host's networks" "$FIPS_EXIT_DIR/daemon.log" | tail -1)"
+ip -6 addr del 2a02:8100:2::1/64 dev wan
+sleep 0.5
+[ "$(fetch c1 2a02:8100:2::50)" = 200000 ] || fail "a prefix the uplink gave up is still refused"
+ok "a prefix the uplink gets while the exit runs is refused at once, and one it gives up is not"
+
+# The networks that are refused are those on a link, not every route
+# without a gateway: an exit whose uplink is a VPN has the whole internet
+# out of the VPN's interface without one, as wg-quick puts it (0.0.0.0/1,
+# 128.0.0.0/1, ::/1, 8000::/1) and OpenVPN (::/3, 2000::/4, 3000::/4), and
+# carries its clients as before. And a global prefix's site: a NAS on the
+# router's guest network, beside the LAN's /64 in the same /56.
+ip -n inet -6 addr add 2a02:8100:1:1::50/64 dev eth0 nodad
+[ -z "$(fetch c1 2a02:8100:1:1::50)" ] || fail "CLIENT REACHED A HOST ON ANOTHER NETWORK OF THE LAN'S SITE"
+ip link add vpn type ip6tnl mode any local 2001:4860:1::1 remote 2001:4860:1::2 encaplimit none
+ip -n inet link add vpn type ip6tnl mode any local 2001:4860:1::2 remote 2001:4860:1::1 encaplimit none
+ip link set vpn up
+ip -n inet link set vpn up
+ip addr add 10.99.0.2/32 dev vpn
+ip -6 addr add fd99::2/128 dev vpn nodad
+ip -n inet route add 10.99.0.2/32 dev vpn
+ip -n inet -6 route add fd99::2/128 dev vpn
+ip -6 route add 2001:4860:1::2/128 dev wan  # the VPN's server, out of the uplink as before
+for net in 0.0.0.0/1 128.0.0.0/1; do ip route add $net dev vpn; done
+for net in ::/1 8000::/1 ::/3 2000::/4 3000::/4; do ip -6 route add $net dev vpn; done
+printf "WAN=vpn\nFIPS_FIREWALL=\nBLOCK_CIDRS=9.9.9.0/24\n" > "$FIPS_EXIT_DIR/config"
+"$here/fips-exit" up >/dev/null
+sleep 0.5
+[ "$(fetch c1 8.8.8.2)" = 200000 ] \
+  || fail "A VPN UPLINK CARRIED NOTHING OVER IPV4: $(grep "host's networks" "$FIPS_EXIT_DIR/daemon.log" | tail -1)"
+[ "$(fetch c1 2a02:8100:2::50)" = 200000 ] \
+  || fail "A VPN UPLINK CARRIED NOTHING OVER IPV6: $(grep "host's networks" "$FIPS_EXIT_DIR/daemon.log" | tail -1)"
+for net in 0.0.0.0/1 128.0.0.0/1; do ip route del $net dev vpn; done
+for net in ::/1 8000::/1 ::/3 2000::/4 3000::/4; do ip -6 route del $net dev vpn; done
+ip -6 route del 2001:4860:1::2/128 dev wan
+ip link del vpn
+ip -n inet link del vpn
+ip -n inet -6 addr del 2a02:8100:1:1::50/64 dev eth0
+printf "WAN=wan\nFIPS_FIREWALL=\nBLOCK_CIDRS=9.9.9.0/24\n" > "$FIPS_EXIT_DIR/config"
+"$here/fips-exit" up >/dev/null
+[ "$(ask c1 4 8.8.8.2 100)" = 100 ] || fail "the uplink again, after the VPN"
+ok "the networks of the uplink's site are refused, and a VPN's routes to the internet are not taken for any"
 
 # A BLOCK_CIDRS entry that is not a network stops the script.
 printf "WAN=wan\nFIPS_FIREWALL=\nBLOCK_CIDRS=not-a-network\n" > "$FIPS_EXIT_DIR/config"
@@ -1729,6 +1810,7 @@ ok "members share their account's bytes, counted exactly, and are carried no fur
 # The internet only, as for any client; and no mail between servers, which
 # the clients on the list may send.
 [ "$(ask c3 4 192.168.77.2 100)" = timeout ] || fail "A MEMBER REACHED A PRIVATE ADDRESS ON THE UPLINK'S LAN"
+[ "$(ask c3 6 2a02:8100:1::50 100)" = timeout ] || fail "A MEMBER REACHED A HOST ON THE UPLINK'S GLOBAL IPV6 PREFIX"
 ip netns exec c3 ping -c 1 -W 1 -q $C2V4 >/dev/null 2>&1 && fail "a member reached another client"
 [ -z "$(fetch c3 8.8.8.2 25)" ] || fail "A MEMBER REACHED PORT 25"
 [ "$(fetch c2 8.8.8.2 25)" = 200000 ] || fail "a client on the list and port 25"

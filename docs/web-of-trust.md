@@ -1,8 +1,9 @@
 # Web of Trust for exits: design
 
 **Status: proposed (2026-12-05); the link between an exit and its operator,
-and how many follows are counted, decided on 2026-12-11. Nothing is
-built.** This document says what Nostr
+and how many follows are counted, decided on 2026-12-11. Phase 1, the
+link, is built in this repository (the script, `fips-exit-proto` and
+`find`); fips2go and fips-ui are to follow.** This document says what Nostr
 already has for trust, what of it fits an exit, and in which order it could
 be built. What is marked *to be tried* is what the design rests on and
 nobody has run yet.
@@ -231,8 +232,9 @@ A client, reading an advert with the tag:
 - rebuilds the operator's event from it and checks its signature as it
   checks the advert's: `fips-exit-proto` gives the text to hash and the
   rules, and the client hashes and checks with what it already uses;
-- takes the operator as the exit's when the signature holds and the
-  dates are within their bounds (*What the operator signs*): "run by
+- takes the operator as the exit's when the signature holds, the dates
+  are within their bounds (*What the operator signs*), and the key is not
+  the exit's own: "run by
   <npub>, confirmed until <date>". Otherwise, or when the tag's fields are
   not a key, two numbers and a signature, it lists the exit as one that
   names no operator, with "operator not confirmed" beside it and without
@@ -289,8 +291,8 @@ most five lists per operator, some 200 KB.
 - Nothing past that.
 
 `find` shows it on the operator's line, and in `--json` as `operator`
-(only when confirmed), `operator_confirmed`, `operator_until`,
-`followed_by_you` and
+(only when confirmed), `operator_name`, `operator_confirmed`,
+`operator_until`, `followed_by_you` and
 `followed_by_your_follows` (5 meaning five or more). Exits whose operator
 is at distance 1 or 2 come first; `--known` lists only those. fips2go
 shows the same under each exit.

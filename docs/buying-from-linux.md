@@ -113,7 +113,15 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   marked *announced on this network*, and are listed even when no relay
   answers. An advert counts only if its author signed it, and its author
   is the exit, wherever it was heard; everything else in it is the
-  operator's word. The mark says where it was heard, not where the exit is:
+  operator's word, but for who runs it. An exit whose operator signed, with
+  their own Nostr key, that they run it is shown *run by* them, *confirmed
+  until* a date, with the name from their profile (asked of the relays that
+  answered, and their own word); one whose advert names an operator
+  otherwise is shown as *operator not confirmed*, without the key it names
+  ([Who runs it](being-found.md#who-runs-it)). With `--json`: `operator`
+  (an npub, or null), `operator_name`, `operator_until`, and
+  `operator_confirmed` (true, false for a tag that does not hold, null for
+  none). The mark says where it was heard, not where the exit is:
   anyone on the network can announce a copy of an exit's advert. A paid
   exit is asked for its own terms before anything is paid. It is the one
   command that goes beyond the mesh, to relays over TLS and to the local

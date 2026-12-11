@@ -3,7 +3,8 @@
 An exit can say on Nostr that it is one, so that a fips2go phone's *Find
 exit nodes* lists it; and on its local network, so that `fips-exit-pay
 find` there lists it with no relay and no internet ([On the local
-network](#on-the-local-network)).
+network](#on-the-local-network)). Its operator can sign that they run it,
+with their own Nostr key ([Who runs it](#who-runs-it)).
 
 ## Set up
 
@@ -50,7 +51,8 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   list. An exit that sells (`ACCESS=paid`, its payment service running, a
   mint named) says `paid` instead, with what the service says it costs: the
   price, the packages, the mints, the port. Anyone can read it. The country
-  is your claim; nobody checks it.
+  is your claim; nobody checks it. Who runs the exit is the one thing a
+  client can check, where you signed it ([Who runs it](#who-runs-it)).
 - fips2go lists exits that say `open`, `allow-list` or `paid` (`paid`
   since 0.14.0, with their price and country), and can search for exits
   in one country.
@@ -83,6 +85,48 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   start.
 - What the tags are is specified in `payd/proto`; the script and that crate
   are held to the same file of cases.
+
+## Who runs it
+
+An advert can say who runs the exit: you, as your own Nostr identity, not
+the exit's key. You sign that you run this exit, with whatever you sign
+Nostr events with; the exit carries your signature in each advert; and
+`fips-exit-pay find` shows it under the exit, as `run by Alice (npub1…),
+confirmed until 2027-06-10 12:00 UTC`. Your secret key never goes on the
+exit.
+
+```sh
+sudo fips-exit operator             # the event to sign: this exit's key, for six months (--days 1 to 366)
+# sign it with nak, a NIP-46 bunker, Amber on a phone or a browser extension, and bring the signed event here
+sudo fips-exit operator signed.json # or: sudo fips-exit operator -   and paste it
+sudo fips-exit advert show          # the advert with your tag, and until when
+```
+
+- What you sign is an ordinary Nostr event: kind 30078, `d` =
+  `fips-exit-operator`, this exit's key in a `p` tag, and an `expiration`
+  (NIP-40) six months ahead. Nobody needs to publish it; the advert
+  carries its fields, `["p", <you>, "", "operator", <signed at>, <until>,
+  <signature>]`, from which a client rebuilds the event and checks the
+  signature.
+- `fips-exit operator` takes back only the event it printed, signed for
+  this exit, not with the exit's own key, and in date; it keeps it in
+  `/etc/fips-exit/operator.json`. Each advert run checks it again.
+- It runs out, on purpose. From 30 days before, each advert run says so
+  (`advert show`, and the journal of `fips-exit-advert`): sign again
+  before then. Once it has run out, or when what is left is shorter than
+  an advert's three hours, the adverts name nobody until you sign again.
+- To end the link, delete `/etc/fips-exit/operator.json`: the last advert
+  that names you runs out within three hours. Someone who has the exit's
+  key (a machine sold without wiping it, a leaked backup) can go on
+  publishing your signature until it runs out, and you cannot stop it
+  sooner. That is why it runs out, and why a year is the longest.
+- Your npub stands beside the exit's, for anyone who reads the advert, on
+  Nostr and on the local network.
+- A client shows an advert whose tag does not hold as *operator not
+  confirmed*, without the key it names: any exit can write any key there.
+  Clients from before the tag pass over it. fips2go does not show it yet.
+- [Web of Trust](web-of-trust.md) has the design, and what comes next:
+  whether the people a user follows follow you.
 
 ## On the local network
 
@@ -123,4 +167,7 @@ Ethernet), marked *Announced on this network*.
 - Avahi runs already on Raspberry Pi OS and most desktops. Where it is not
   installed, or not running, `fips-exit advert` says so. A very long
   advert (four mints and a long note) makes an mDNS packet over 1500
-  bytes, which some Wi-Fi drops.
+  bytes, which some Wi-Fi drops. The operator's tag ([Who runs
+  it](#who-runs-it)) adds some 250 bytes: a paid exit with three mints,
+  three packages and a short note comes to some 1150 bytes of TXT record
+  with it, before the rest of the packet.

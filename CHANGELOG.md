@@ -7,6 +7,17 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Changed
+
+- The payment service gives a request 15 seconds in all, its header and
+  body together, where the body alone had 15 after the header's 5. When its
+  64 connections are all taken, the one that has waited longest, and sent
+  nothing for a second since it was made or last answered, is closed to let
+  the newcomer in, where the newcomer was turned away: peers that open
+  connections and say nothing no longer keep everyone else out. A request
+  being answered, or one sent while the answer before it is, is never cut
+  short for it.
+
 ### Fixed
 
 - A client reached the hosts on the exit's own networks whose addresses
@@ -69,6 +80,26 @@ its version, and that section becomes the release's notes
   The service is now the process systemd runs for `fips-exit-payd.service`
   (its `MainPID`), and the port is opened only while that process holds
   the listening socket; without systemd it stays closed.
+- `fips-exit-pay find` and `operator` give a relay ten seconds in all, as
+  they say: one that sent its answer, or its WebSocket handshake, a byte
+  every few seconds held them up for as long as it liked, since each read
+  had ten seconds of its own and a frame is read on until it is whole.
+- `fips-exit add` refuses a name with a `#`, a control character or a space
+  other than the plain one in it: a newline in a name made the rest of it
+  a line of its own in the list, and so a client nobody added. A line of
+  the list that is not a client (written by hand) is skipped and said, as
+  the daemon skips it, where the script stopped with a Python traceback;
+  `add` and `remove` say which line it is and leave the list as it is.
+  The script ended a line of the list at a lone carriage return, where the
+  daemon does not: an address after one in a line written by hand was a
+  client to the script's routes, and became a line of its own, a client to
+  the daemon too, at the next `add` or `remove`. It reads the list as the
+  daemon does now.
+- The payment service writes a new wallet's seed whole before it is the
+  seed: a first start that stopped (a crash, power lost) just after making
+  the file could leave it empty, and every start after it then stopped at
+  a seed that is "not a seed of words". Such an empty seed, beside no
+  wallet's file, is made again now.
 
 ## [0.12.0] - 2026-12-11
 

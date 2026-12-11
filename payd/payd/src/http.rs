@@ -2,30 +2,37 @@
 //!
 //! Every peer is a stranger, so everything a peer can make this service do
 //! has a bound: how many connections at once in all and from one address,
-//! how long its header may take and how large it may be, how long a
-//! connection may last, how large its body may be. A request names this
-//! exit in its `Host` header or is refused: a page on some other site must
-//! not be able to read what this one says to a browser on the mesh. A
-//! request that changes something comes from this exit's own page (its
-//! `Origin`), or is JSON, which a page elsewhere cannot send here without
-//! asking first, and is not let.
+//! how long its header may take and how large it may be, how long the
+//! whole request may take, how long a connection may last, how large its
+//! body may be. When every place is taken, a connection that is only
+//! waiting, and has sent nothing for a while, makes room for a newcomer.
+//! A request names this exit in its `Host` header or is refused: a page on
+//! some other site must not be able to read what this one says to a
+//! browser on the mesh. A request that changes something comes from this
+//! exit's own page (its `Origin`), or is JSON, which a page elsewhere
+//! cannot send here without asking first, and is not let.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::header::{self, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
+use tokio::time::Instant;
 
 use crate::config::Config;
 use crate::invoices;
@@ -40,11 +47,18 @@ pub struct Limits {
     /// Connections at once, in all and from one address.
     pub connections: usize,
     pub per_peer: usize,
-    /// The time a request's header has to arrive, then its body, and a
-    /// connection's whole life.
+    /// The time a request's header has to arrive, and the whole request,
+    /// body and all: both counted from when it is waited for, as the
+    /// connection is made or the answer before it given. The first is how
+    /// long a connection that says nothing is kept, after an answer too.
+    /// Then a connection's whole life.
     pub header_time: Duration,
-    pub body_time: Duration,
+    pub request_time: Duration,
     pub lifetime: Duration,
+    /// How long a connection is let be, from when it was made or its last
+    /// answer written, before one that has sent nothing in that time
+    /// counts as only waiting: its request may be on its way.
+    pub settle_time: Duration,
     /// The most a request's header may be, in bytes, and its body.
     pub header_bytes: usize,
     pub body_bytes: usize,
@@ -56,8 +70,9 @@ impl Default for Limits {
             connections: 64,
             per_peer: 8,
             header_time: Duration::from_secs(5),
-            body_time: Duration::from_secs(15),
+            request_time: Duration::from_secs(15),
             lifetime: Duration::from_secs(60),
+            settle_time: Duration::from_secs(1),
             header_bytes: 16 * 1024,
             // A token of many proofs, as a form sends it.
             body_bytes: 32 * 1024,
@@ -333,6 +348,182 @@ async fn body_of(body: Incoming, most: usize, time: Duration) -> Option<Bytes> {
     Some(collected.to_bytes())
 }
 
+/// How long a newcomer waits for the room a connection that was asked to
+/// go leaves: it goes at once, and only has to be run.
+const ROOM_TIME: Duration = Duration::from_millis(500);
+
+/// The connections open now: when every place is taken, the one that has
+/// waited longest for a request, and has sent nothing for its settle time
+/// since it was made or its last answer was written, is asked to go. hyper
+/// closes such a connection at once when asked to (its
+/// `graceful_shutdown`), and one in the middle of a request, or of its
+/// answer, only when that is over. A request that hyper has read, or that
+/// came while the answer before it was given, makes its connection heard;
+/// and one that is just made, or just answered, is let be for its settle
+/// time, in which hyper reads what is on its way. What is in the middle of
+/// a request is held to its time instead.
+#[derive(Default)]
+struct Open {
+    next: u64,
+    all: HashMap<u64, Held>,
+}
+
+/// An open connection, as [`Open`] knows it.
+struct Held {
+    /// Since when it waits for a request: since it was made, or its last
+    /// answer was written.
+    since: Instant,
+    /// One of its requests is being answered, until its answer is written.
+    answering: bool,
+    /// Something has come of a request that is not answered yet: since it
+    /// was made, or since the last request's body was read whole.
+    heard: Arc<AtomicBool>,
+    /// Told when it is to go.
+    leave: Arc<Notify>,
+    leaving: bool,
+}
+
+impl Open {
+    /// Ask the connection that has waited longest, and heard nothing for
+    /// at least `settle` of that, to go. Whether there was one.
+    fn make_room(open: &Mutex<Open>, settle: Duration) -> bool {
+        let mut open = open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let quiet = open
+            .all
+            .values_mut()
+            .filter(|held| !held.answering && !held.leaving && !held.heard.load(Ordering::Relaxed))
+            .filter(|held| held.since.elapsed() >= settle)
+            .min_by_key(|held| held.since);
+        let Some(held) = quiet else { return false };
+        held.leaving = true;
+        held.leave.notify_one();
+        true
+    }
+}
+
+/// A connection's place in [`Open`], taken out when it is dropped.
+struct Entry {
+    open: Arc<Mutex<Open>>,
+    id: u64,
+}
+
+impl Entry {
+    fn new(open: &Arc<Mutex<Open>>, heard: Arc<AtomicBool>, leave: Arc<Notify>) -> Entry {
+        let mut all = open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let id = all.next;
+        all.next += 1;
+        all.all.insert(id, Held { since: Instant::now(), answering: false, heard, leave, leaving: false });
+        Entry { open: open.clone(), id }
+    }
+
+    /// A request is answered now. Since when it was waited for.
+    fn answering(&self) -> Instant {
+        let mut open = self.open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(held) = open.all.get_mut(&self.id) else { return Instant::now() };
+        held.answering = true;
+        held.since
+    }
+
+    /// The request's body is read whole: what came so far was this
+    /// request. What comes from now on is another's.
+    fn read_whole(&self) {
+        let open = self.open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(held) = open.all.get(&self.id) {
+            held.heard.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Its answer is written (hyper is done with its body): the next
+    /// request is waited for.
+    fn answered(&self) {
+        let mut open = self.open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(held) = open.all.get_mut(&self.id) {
+            held.answering = false;
+            held.since = Instant::now();
+        }
+    }
+}
+
+/// An answer's body, which tells its connection's [`Entry`] when hyper is
+/// done with it: the answer is written then.
+struct Answering<B> {
+    body: B,
+    entry: Arc<Entry>,
+}
+
+impl<B: Body + Unpin> Body for Answering<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<B::Data>, B::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl<B> Drop for Answering<B> {
+    fn drop(&mut self) {
+        self.entry.answered();
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.open.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).all.remove(&self.id);
+    }
+}
+
+/// A connection's stream, which notes when something comes from the peer.
+struct Heard {
+    stream: TcpStream,
+    heard: Arc<AtomicBool>,
+}
+
+impl AsyncRead for Heard {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut this.stream).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            this.heard.store(true, Ordering::Relaxed);
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for Heard {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
 /// A place among the connections of one peer, given back when it is dropped.
 struct PeerPlace {
     peers: Arc<Mutex<HashMap<IpAddr, usize>>>,
@@ -365,10 +556,13 @@ impl Drop for PeerPlace {
 
 /// Serve `listener` for as long as it accepts. `admit` says which peers are
 /// talked to at all ([`on_the_mesh`], except in tests); one that is not is
-/// closed without a word, and so is one more than the limits allow.
+/// closed without a word, and so is one more than the limits allow: more
+/// than one address may have, or more than there are places for when no
+/// connection can make room ([`Open`]).
 pub async fn serve(listener: TcpListener, site: Arc<Site>, limits: Limits, admit: fn(IpAddr) -> bool) {
     let all = Arc::new(Semaphore::new(limits.connections));
     let peers: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::default();
+    let open: Arc<Mutex<Open>> = Arc::default();
     loop {
         let (stream, from): (_, SocketAddr) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -383,40 +577,65 @@ pub async fn serve(listener: TcpListener, site: Arc<Site>, limits: Limits, admit
         if !admit(peer) {
             continue;
         }
-        let Ok(place) = all.clone().try_acquire_owned() else { continue };
         let Some(peer_place) = PeerPlace::take(&peers, peer, limits.per_peer) else { continue };
+        let place = match all.clone().try_acquire_owned() {
+            Ok(place) => place,
+            Err(_) if Open::make_room(&open, limits.settle_time) => {
+                match tokio::time::timeout(ROOM_TIME, all.clone().acquire_owned()).await {
+                    Ok(Ok(place)) => place,
+                    _ => continue,
+                }
+            }
+            Err(_) => continue,
+        };
         let mesh_peer = match peer {
             IpAddr::V6(addr) => addr,
             IpAddr::V4(addr) => addr.to_ipv6_mapped(),
         };
         let site = site.clone();
+        let (heard, leave) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+        let entry = Arc::new(Entry::new(&open, heard.clone(), leave.clone()));
         tokio::spawn(async move {
             let _places = (place, peer_place);
+            let ends = Instant::now() + limits.lifetime;
             // What takes long is answered before the connection's life is
             // over, with a little left to send the answer in.
-            let until = tokio::time::Instant::now() + limits.lifetime.saturating_sub(Duration::from_secs(3));
+            let until = Instant::now() + limits.lifetime.saturating_sub(Duration::from_secs(3));
             let service = service_fn(move |request: Request<Incoming>| {
-                let site = site.clone();
+                let (site, entry) = (site.clone(), entry.clone());
                 async move {
+                    let waited_since = entry.answering();
+                    let left = (waited_since + limits.request_time).saturating_duration_since(Instant::now());
                     let (parts, body) = request.into_parts();
-                    let response = match body_of(body, limits.body_bytes, limits.body_time).await {
-                        Some(body) => match route(&site, mesh_peer, &Request::from_parts(parts, ()), &body) {
-                            Answer::Now(response) => response,
-                            Answer::Buy(asked, kind) => orders::respond(&site, mesh_peer, &asked, kind, until).await,
-                            #[cfg(feature = "channels")]
-                            Answer::Channel(asked) => crate::channels::respond(&site, mesh_peer, &asked).await,
-                        },
+                    let response = match body_of(body, limits.body_bytes, left).await {
+                        Some(body) => {
+                            entry.read_whole();
+                            match route(&site, mesh_peer, &Request::from_parts(parts, ()), &body) {
+                                Answer::Now(response) => response,
+                                Answer::Buy(asked, kind) => {
+                                    orders::respond(&site, mesh_peer, &asked, kind, until).await
+                                }
+                                #[cfg(feature = "channels")]
+                                Answer::Channel(asked) => crate::channels::respond(&site, mesh_peer, &asked).await,
+                            }
+                        }
                         None => plain(StatusCode::PAYLOAD_TOO_LARGE, "a body too large, or too slow"),
                     };
-                    Ok::<_, Infallible>(response)
+                    Ok::<_, Infallible>(response.map(|body| Answering { body, entry }))
                 }
             });
             let connection = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(limits.header_time)
                 .max_buf_size(limits.header_bytes.max(8192))
-                .serve_connection(TokioIo::new(stream), service);
-            let _ = tokio::time::timeout(limits.lifetime, connection).await;
+                .serve_connection(TokioIo::new(Heard { stream, heard }), service);
+            let mut connection = std::pin::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => return,
+                () = tokio::time::sleep_until(ends) => return,
+                () = leave.notified() => connection.as_mut().graceful_shutdown(),
+            }
+            let _ = tokio::time::timeout_at(ends, connection).await;
         });
     }
 }
@@ -742,6 +961,119 @@ mod tests {
         let mut rest = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut rest)).await;
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    /// A connection is kept only so long for a request: after an answer,
+    /// for its header's time, and for the whole of it, the request's.
+    #[tokio::test]
+    async fn a_request_and_the_wait_for_it_have_only_so_long() {
+        let limits = Limits {
+            header_time: Duration::from_millis(500),
+            request_time: Duration::from_millis(1500),
+            ..Limits::default()
+        };
+        let at = server(limits, |_| true).await;
+        // Kept alive after its answer, and then quiet.
+        let started = std::time::Instant::now();
+        let mut stream = TcpStream::connect(at).await.unwrap();
+        stream.write_all(b"GET /v1/terms HTTP/1.1\r\nHost: npub1example.fips:5170\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await;
+        assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"), "{answer:.40?}");
+        assert!(started.elapsed() < Duration::from_secs(2), "closed: {:?}", started.elapsed());
+        // A header in time, and then its body a byte at a time: answered
+        // when the request's time is up, which the body does not have to
+        // itself.
+        let started = std::time::Instant::now();
+        let (mut from, mut to) = TcpStream::connect(at).await.unwrap().into_split();
+        to.write_all(
+            b"POST /v1/package HTTP/1.1\r\nHost: npub1example.fips:5170\r\nContent-Type: application/json\r\n\
+            Content-Length: 100\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let trickle = async move {
+            while to.write_all(b" ").await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let mut answer = Vec::new();
+        tokio::select! {
+            () = trickle => {}
+            _ = tokio::time::timeout(Duration::from_secs(10), from.read_to_end(&mut answer)) => {}
+        }
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 413"), "{answer:.40}");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(1400) && took < Duration::from_secs(3), "{took:?}");
+    }
+
+    /// When every place is taken, a newcomer is let in where a connection
+    /// only waits and has sent nothing; one in the middle of a request is
+    /// left to finish it.
+    #[tokio::test]
+    async fn a_newcomer_has_room_made_by_one_that_only_waits() {
+        let limits = Limits {
+            connections: 2,
+            header_time: Duration::from_secs(30),
+            settle_time: Duration::from_millis(100),
+            ..Limits::default()
+        };
+        let at = server(limits, |_| true).await;
+        let request = b"GET /v1/terms HTTP/1.1\r\nHost: npub1example.fips:5170\r\nConnection: close\r\n\r\n";
+        let mut busy = TcpStream::connect(at).await.unwrap();
+        busy.write_all(b"GET /v1/terms HTTP/1.1\r\nHost: npub1").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut quiet = TcpStream::connect(at).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let answer = exchange(at, request).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "room was made: {answer:.40}");
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(1), quiet.read_to_end(&mut rest)).await;
+        assert!(matches!(closed, Ok(Ok(0))), "the quiet one went: {closed:?}");
+        busy.write_all(b"example.fips:5170\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), busy.read_to_end(&mut answer)).await;
+        assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"), "{answer:.40?}");
+        // Where every connection is in the middle of a request, a newcomer
+        // is closed, as it was.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let mut stream = TcpStream::connect(at).await.unwrap();
+            stream.write_all(b"GET /").await.unwrap();
+            held.push(stream);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(exchange(at, request).await, "", "no room");
+    }
+
+    /// A connection just made is let be for its settle time, though it has
+    /// sent nothing yet: its request may be on its way. Then it makes room.
+    #[tokio::test]
+    async fn a_connection_just_made_is_let_be() {
+        let limits = Limits {
+            connections: 1,
+            header_time: Duration::from_secs(30),
+            settle_time: Duration::from_millis(500),
+            ..Limits::default()
+        };
+        let at = server(limits, |_| true).await;
+        let request = b"GET /v1/terms HTTP/1.1\r\nHost: npub1example.fips:5170\r\nConnection: close\r\n\r\n";
+        let mut first = TcpStream::connect(at).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exchange(at, request).await, "", "no room: the first is let be");
+        first.write_all(request).await.unwrap();
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), first.read_to_end(&mut answer)).await;
+        assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"), "{answer:.40?}");
+        // One that has sent nothing for longer makes room.
+        let mut second = TcpStream::connect(at).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let answer = exchange(at, request).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "room was made: {answer:.40}");
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(1), second.read_to_end(&mut rest)).await;
+        assert!(matches!(closed, Ok(Ok(0))), "the second went: {closed:?}");
     }
 
     #[tokio::test]

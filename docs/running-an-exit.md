@@ -38,7 +38,10 @@ sudo fips-exit status
 ```
 
 Changes apply at once; the daemon re-reads the list on SIGHUP, which the
-script sends. The list is `/etc/fips-exit/clients`. `/etc/fips-exit/config`
+script sends. The list is `/etc/fips-exit/clients`, a client to a line
+(its `fd…` address and a name; `#` begins a comment): a line that is not
+a client is skipped, and said, and `add` refuses a name with a `#` or a
+control character in it. `/etc/fips-exit/config`
 takes `WAN=<interface>` (default: the interface of the default route),
 `MESH_IF=<interface>` (default `fips0`) and `TUN=<name>` (default
 `fipsexit0`), for the script: `fips-exitd` takes them as `--mesh-if` and

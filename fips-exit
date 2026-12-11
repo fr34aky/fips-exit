@@ -219,17 +219,37 @@ def inner_ipv4(address):
 # --- state -------------------------------------------------------------------
 
 
-def load_clients():
-    """[(address, name)] from the client list."""
+def load_clients(to_rewrite=False):
+    """[(address, name)] from the client list. Read as the daemon reads it
+    (parse_list in src/main.rs): a line ends at a newline only (not at a
+    lone carriage return, which Python's universal newlines would make one
+    of: a line `<address> name\\r<address>` is one client to the daemon),
+    words are split where Rust splits them (Python would split at \\x1c to
+    \\x1f too), and a line whose first word is not a fips address is skipped and
+    said, not fatal: the list is written by hand too. Read `to_rewrite`
+    (add, remove), such a line stops the script instead, since what is
+    written back would no longer have it."""
     clients = []
     try:
-        lines = open(CLIENTS).read().splitlines()
+        with open(CLIENTS, newline="") as file:
+            lines = file.read().split("\n")
     except FileNotFoundError:
         return clients
     for line in lines:
-        fields = line.split("#")[0].split()
-        if fields:
-            clients.append((ipaddress.IPv6Address(fields[0]), " ".join(fields[1:])))
+        fields = [field for field in re.split(r"[^\S\x1c-\x1f]+", line.split("#")[0]) if field]
+        if not fields:
+            continue
+        try:
+            address = ipaddress.IPv6Address(fields[0])
+        except ValueError:
+            address = None
+        if address is None or address not in MESH:
+            if to_rewrite:
+                die(f"{CLIENTS} has a line that is not a client ({shown(fields[0], 60)} is not a fips address): "
+                    "correct it or take it away first, as the list is written anew")
+            print(f"fips-exit: {CLIENTS}: not a fips address, skipped: {shown(fields[0], 60)}", file=sys.stderr)
+            continue
+        clients.append((address, " ".join(fields[1:])))
     return clients
 
 
@@ -319,10 +339,25 @@ def served(clients, warn=True):
     return out
 
 
+def name_refused(name):
+    """Why `name` cannot be a client's name in the list, or None. A line of
+    the list is `<fips address> [name]`: a name that ends the line or
+    begins a comment would make the rest of it another line, a second
+    client that nobody added, or a line the list's readers skip. So no `#`,
+    nothing that is not shown (the control characters among them), and no
+    space but the plain one: what splits a line, for the daemon or for
+    Python, is among those."""
+    if "#" in name:
+        return "it has a #, which begins a comment in the list"
+    if any(_among(c, HIDDEN) or (c != " " and _among(c, SPACES)) for c in name):
+        return "it has a control character, one that is not shown, or a space other than the plain one"
+    return None
+
+
 def save_clients(clients):
     os.makedirs(DIR, exist_ok=True)
     temp = CLIENTS + ".tmp"
-    with open(temp, "w") as out:
+    with open(temp, "w", newline="") as out:
         out.write("# fips-exit clients: <fips address> [name]. Edit with fips-exit add/remove.\n")
         for address, name in clients:
             out.write(f"{address} {name}".rstrip() + "\n")
@@ -1627,6 +1662,7 @@ def operators_list(operator, urls, exit_key, carry, say, started, budget=RUN_BUD
 #     TXT  v=1  npub=<the exit's npub>  e0=<piece>  e1=<piece>  ...
 
 AVAHI_SERVICE = "/etc/avahi/services/fips-exit.service"
+MACHINES_AVAHI_SERVICE = AVAHI_SERVICE
 MDNS_TYPE = "_fips-exit._udp"
 MDNS_PIECE = 240
 MDNS_NAME_BYTES = 63
@@ -1662,28 +1698,39 @@ def avahi_service(name, txt):
     return "\n".join(lines)
 
 
+def avahi_service_file():
+    """AVAHI_SERVICE, where the script runs as itself. Loaded as a module,
+    which only the tests do, it refuses the machine's own: a test that did
+    not give one of its own would take the machine's announcement away, or
+    write it, as root in CI's job as root."""
+    if __name__ != "__main__" and AVAHI_SERVICE == MACHINES_AVAHI_SERVICE:
+        raise RuntimeError(f"{AVAHI_SERVICE} is the machine's: a test gives AVAHI_SERVICE a path of its own")
+    return AVAHI_SERVICE
+
+
 def mdns_announce(config, event):
     """Avahi's service file written for `event`, whole or not at all: whether
     it was, and what to tell the operator where it is not announced now."""
-    directory = os.path.dirname(AVAHI_SERVICE)
+    service = avahi_service_file()
+    directory = os.path.dirname(service)
     if not os.path.isdir(directory):
         return False, f"not on the local network: no Avahi here ({directory}; apt install avahi-daemon)"
     name = mdns_name(" ".join(config.get("ADVERT_NAME", "").split()), npub_of(bytes.fromhex(event["pubkey"])))
     text = avahi_service(name, mdns_txt(event))
-    temp = AVAHI_SERVICE + ".new"
+    temp = service + ".new"
     try:
         with open(temp, "w") as file:
             file.write(text)
         os.chmod(temp, 0o644)
-        os.replace(temp, AVAHI_SERVICE)
+        os.replace(temp, service)
     except OSError as error:
         with contextlib.suppress(OSError):
             os.remove(temp)
-        return False, f"not on the local network: {AVAHI_SERVICE}: {error.strerror or error}"
+        return False, f"not on the local network: {service}: {error.strerror or error}"
     try:
         running = subprocess.run(["systemctl", "is-active", "--quiet", "avahi-daemon"], check=False).returncode == 0
     except OSError:
-        return True, f"written for Avahi ({AVAHI_SERVICE}); whether avahi-daemon runs, systemctl could not say"
+        return True, f"written for Avahi ({service}); whether avahi-daemon runs, systemctl could not say"
     if not running:
         return True, ("on the local network once Avahi runs: avahi-daemon is not running "
                       "(sudo systemctl enable --now avahi-daemon)")
@@ -1693,7 +1740,7 @@ def mdns_announce(config, event):
 def mdns_withdraw():
     """The announcement taken away, if this script made one."""
     try:
-        os.remove(AVAHI_SERVICE)
+        os.remove(avahi_service_file())
         return True
     except FileNotFoundError:
         return False
@@ -1874,7 +1921,10 @@ def advert(what, state):
 
 def cmd_add(who, name=""):
     address = parse_client(who)
-    clients = load_clients()
+    why = name_refused(name)
+    if why:
+        die(f"not a name for a client: {why}")
+    clients = load_clients(to_rewrite=True)
     for other, other_name in clients:
         if other == address:
             die(f"{address} is already a client")
@@ -1888,7 +1938,7 @@ def cmd_add(who, name=""):
 
 
 def cmd_remove(who):
-    clients = load_clients()
+    clients = load_clients(to_rewrite=True)
     keep = [(a, n) for a, n in clients if n != who] if any(n == who for _, n in clients) else None
     if keep is None:
         address = parse_client(who)

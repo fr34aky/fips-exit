@@ -137,6 +137,11 @@ IPv4 address derived from the client's fips address.
 4. **The client list**, `/etc/fips-exit/clients`. Root-owned, but written by
    hand as well as by `add`: the daemon skips a line it cannot use rather
    than stopping, and must not be led by one into admitting someone else.
+   The script reads it as the daemon does (a line ends at a newline only)
+   and skips such a line too, but will not write the list back over one
+   (`add`, `remove`); `add` takes no name that could end a line or begin a
+   comment in it (`#`, a control character, a space other than the plain
+   one), which would make a client of an address nobody added.
 5. **Lines on the control socket**, when there is one. It is a Unix socket
    with mode 0600, so its peer is root today; it is meant for a payment
    service that is not. `parse_command` reads each line as bytes: one of
@@ -188,8 +193,18 @@ IPv4 address derived from the client's fips address.
    says to a browser on the mesh. Three paths are `GET`/`HEAD` (the terms,
    the page, its stylesheet) and eight are `POST` (a package by its key, its
    members, leave, a purchase; each as JSON and as a form). A header has 5
-   seconds and 16 KiB, a body 15 seconds and 32 KiB, a connection a minute;
-   there are 64 connections at once and 8 from one address.
+   seconds and 16 KiB, and a connection that sends nothing is closed then,
+   after an answer too; the whole request, its body of 32 KiB at most
+   with it, has 15 seconds from when it is waited for; a connection has a
+   minute. There are 64 connections at once and 8 from one address. When
+   all 64 are taken, the one that has waited longest, and has sent nothing
+   for a second since it was made or its last answer was written, is
+   closed to let a newcomer in (hyper's graceful shutdown, which closes
+   only such a connection at once; one in the middle of a request, or of
+   its answer, would be closed after it). What comes while an answer is
+   given counts as sent; in the second, hyper reads what is on its way.
+   A request that starts after it can meet a connection that is closing,
+   as at any idle timeout. Where there is none, the newcomer is closed.
    What changes something is JSON (`application/json`, from a program or
    this page, never with another site's `Origin` or `Sec-Fetch-Site`), or a
    form from this exit's own page: its `Origin`, or the browser's own
@@ -419,7 +434,10 @@ IPv4 address derived from the client's fips address.
     this side, and at most 12 are asked. One on the mesh, which has no TLS,
     is asked only at the address that follows from its npub, as `reach`
     asks an exit: a resolver that says it is elsewhere (fips not running,
-    a search domain) gets it left out, not asked in clear. Each answers within ten seconds, in
+    a search domain) gets it left out, not asked in clear. Each has ten
+    seconds from its connection for all of it, the WebSocket and every
+    answer, however it spaces them out (each read waits only for what is
+    left; a frame, or a TLS record, is read on until it is whole), in
     messages of 128 KiB at most, of which 500 events are read. An event
     counts only if its id is the SHA-256 of NIP-01's serialization of what
     it says and its signature is its author's (BIP-340, `secp256k1`), then
@@ -838,8 +856,12 @@ IPv4 address derived from the client's fips address.
   must never be logged, printed, put in an answer or an error, or sent; a
   seed file that holds something else is not replaced, and its contents not
   repeated; and none is made beside a wallet's file that has lost its own,
-  where it would be taken for the one that is gone. The same for the
-  tokens: one is not written to the log.
+  where it would be taken for the one that is gone. A new one is written
+  whole, 0600 from the start, to `seed.new` and the disk, and only then
+  linked as `seed` (a link fails where a seed is there), so a start that
+  stops leaves the whole seed or none; an empty `seed`, which a start
+  before this could leave, is made again only where no wallet's file is.
+  The same for the tokens: one is not written to the log.
 - **The service asking anyone but its mints.** It has the internet now, to
   reach the mints in `MINTS`, and the host of the Lightning address in
   `SWEEP_TO` when the wallet is sent on; both come from root's config.

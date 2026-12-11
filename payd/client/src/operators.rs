@@ -164,8 +164,7 @@ fn newest_on<'r>(
                 let (tls, filter) = (&tls, filter.clone());
                 let thread = scope.spawn(move || {
                     let mut socket = find::connect(relay, at, tls)?;
-                    let deadline = std::time::Instant::now() + find::WAIT;
-                    let (events, stopped) = find::question(&mut socket, SUBSCRIPTION, filter, ASKED_LISTS, deadline);
+                    let (events, stopped) = find::question(&mut socket, SUBSCRIPTION, filter, ASKED_LISTS);
                     find::leave(socket);
                     match stopped {
                         Some(why) if events.is_empty() => Err(why),

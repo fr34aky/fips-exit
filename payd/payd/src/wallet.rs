@@ -1109,34 +1109,78 @@ pub struct Wallets {
 /// that is there (`wallet_there`): what that holds was made with a seed
 /// that is gone, and a new one would only be mistaken for it.
 fn seed(path: &Path, wallet_there: bool) -> Result<([u8; 64], bool), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::MetadataExt;
     let wrong = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let missing = || {
+        Err(wrong(
+            &"the wallet's seed is missing, and its file (wallet.db) is there: what that holds was made with the \
+              seed. Put the seed back; or, for a new wallet, move wallet.db away",
+        ))
+    };
+    // Where a new seed is written whole before it is the seed (`made`).
+    let first = path.with_extension("new");
     match std::fs::read_to_string(path) {
+        // Nothing in it: what an older start left that stopped between
+        // making the file and writing the words to the disk. Nothing was
+        // made with words that were never there.
+        Ok(words) if words.trim().is_empty() => {
+            if wallet_there {
+                return missing();
+            }
+            std::fs::remove_file(path).map_err(|e| wrong(&e))?;
+            Ok((made(path, &first)?, false))
+        }
         Ok(words) => {
             let mnemonic = bip39::Mnemonic::parse_normalized(words.trim()).map_err(|e| {
                 wrong(&format!("not a seed of words ({e}); it is not replaced: what it holds would be lost"))
             })?;
+            // The seed's first name, if a start stopped just after it became
+            // the seed: the same file, so nothing goes with it.
+            if let (Ok(seed), Ok(left)) = (std::fs::metadata(path), std::fs::symlink_metadata(&first))
+                && (seed.dev(), seed.ino()) == (left.dev(), left.ino())
+            {
+                let _ = std::fs::remove_file(&first);
+            }
             Ok((mnemonic.to_seed_normalized(""), true))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && wallet_there => Err(wrong(
-            &"the wallet's seed is missing, and its file (wallet.db) is there: what that holds was made with the \
-              seed. Put the seed back; or, for a new wallet, move wallet.db away",
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let entropy = random(32).map_err(|e| wrong(&e))?;
-            let mnemonic = bip39::Mnemonic::from_entropy(&entropy).map_err(|e| wrong(&e))?;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .map_err(|e| wrong(&e))?;
-            file.write_all(format!("{mnemonic}\n").as_bytes()).and_then(|()| file.sync_all()).map_err(|e| wrong(&e))?;
-            Ok((mnemonic.to_seed_normalized(""), false))
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && wallet_there => missing(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((made(path, &first)?, false)),
         Err(e) => Err(wrong(&e)),
     }
+}
+
+/// A new seed, in `path`, where there is none. Written whole to `first`
+/// (for this user alone from the start) and to the disk, and only then
+/// given its name: a start that stops at any point leaves either no seed
+/// or the whole of one, never an empty or half-written file that would
+/// stop every start after it. A link and not a rename, as a link fails
+/// where a seed is there, which is never replaced.
+fn made(path: &Path, first: &Path) -> Result<[u8; 64], String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let wrong = |at: &Path, e: &dyn std::fmt::Display| format!("{}: {e}", at.display());
+    let entropy = random(32).map_err(|e| wrong(path, &e))?;
+    let mnemonic = bip39::Mnemonic::from_entropy(&entropy).map_err(|e| wrong(path, &e))?;
+    // Left by a start that stopped before it was the seed: nothing was
+    // made with it.
+    if let Err(e) = std::fs::remove_file(first)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(wrong(first, &e));
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(first)
+        .map_err(|e| wrong(first, &e))?;
+    file.write_all(format!("{mnemonic}\n").as_bytes()).and_then(|()| file.sync_all()).map_err(|e| wrong(first, &e))?;
+    drop(file);
+    std::fs::hard_link(first, path).map_err(|e| wrong(path, &e))?;
+    let _ = std::fs::remove_file(first);
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::File::open(dir).and_then(|dir| dir.sync_all()).map_err(|e| wrong(dir, &e))?;
+    Ok(mnemonic.to_seed_normalized(""))
 }
 
 impl Wallets {
@@ -1248,5 +1292,83 @@ impl Wallets {
                 () = self.again.notified() => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::seed;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fips-exit-payd-seed-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_new_seed_is_whole_and_for_this_user_alone() {
+        let dir = dir("new");
+        let path = dir.join("seed");
+        let (made, there) = seed(&path, false).unwrap();
+        assert!(!there);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().split_whitespace().count(), 24);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(names(&dir), ["seed"], "nothing else is left");
+        assert_eq!(seed(&path, true).unwrap(), (made, true), "and it is read again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_start_that_stopped_while_making_one_does_not_stop_the_next() {
+        let dir = dir("stopped");
+        let path = dir.join("seed");
+        // Stopped before the words were the seed: a file of its own, of
+        // words nothing was made with.
+        std::fs::write(dir.join("seed.new"), "abandon abandon").unwrap();
+        let (made, there) = seed(&path, false).unwrap();
+        assert!(!there);
+        assert_eq!(names(&dir), ["seed"]);
+        // Stopped just after: the seed has a second name, which goes.
+        std::fs::hard_link(&path, dir.join("seed.new")).unwrap();
+        assert_eq!(seed(&path, false).unwrap(), (made, true));
+        assert_eq!(names(&dir), ["seed"]);
+        // A file of the same name that is not the seed's is left alone.
+        std::fs::write(dir.join("seed.new"), "someone's").unwrap();
+        assert_eq!(seed(&path, false).unwrap(), (made, true));
+        assert_eq!(std::fs::read_to_string(dir.join("seed.new")).unwrap(), "someone's");
+        // An empty seed, as an older start left it, is made again, where
+        // no wallet's file was made with it; beside one, it is missing.
+        std::fs::remove_file(dir.join("seed.new")).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let refused = seed(&path, true).unwrap_err();
+        assert!(refused.contains("seed is missing"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        let (again, there) = seed(&path, false).unwrap();
+        assert!(!there && again != made);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().split_whitespace().count(), 24);
+        assert_eq!(names(&dir), ["seed"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_is_not_a_seed_is_neither_replaced_nor_repeated() {
+        let dir = dir("other");
+        let path = dir.join("seed");
+        std::fs::write(&path, "my secret notes").unwrap();
+        let refused = seed(&path, false).unwrap_err();
+        assert!(refused.contains("it is not replaced") && !refused.contains("secret"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "my secret notes");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

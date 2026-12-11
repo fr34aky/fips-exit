@@ -102,7 +102,8 @@ fips-exit-pay leave npub1…                       # take this node out of the p
 - Whatever an exit says is shown as plain words on one line: an exit's
   name cannot move the cursor or hide what is next to it.
 - **Finding exits:** `fips-exit-pay find [--country CC] [--free | --paid]
-  [--relays "<url> ..."] [--no-lan] [--json]` lists the exits that
+  [--relays "<url> ..."] [--no-lan] [--from <npub> | none] [--known]
+  [--json]` lists the exits that
   advertise on Nostr, asked of the relays exits publish to by default (a
   relay on the mesh, and six public ones; [Being found](being-found.md)) or
   of the relays named (`wss://`, or `ws://<npub>.fips` on the mesh;
@@ -121,7 +122,16 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   ([Who runs it](being-found.md#who-runs-it)). With `--json`: `operator`
   (an npub, or null), `operator_name`, `operator_until`, and
   `operator_confirmed` (true, false for a tag that does not hold, null for
-  none). The mark says where it was heard, not where the exit is:
+  none). With your own npub, `--from npub1…` (remembered in
+  `find.json` beside the rest; `--from none` forgets it), it says under a
+  confirmed operator whether you follow them, and how many of the people
+  you follow do, up to "5 or more", from your contact list and theirs on
+  the public relays that answered and on your own (NIP-65): those exits
+  come first, and `--known` lists only them. In `--json`:
+  `followed_by_you` and `followed_by_your_follows`. A follow says
+  interest, not trust; asking tells those relays that this address looks
+  for your npub, and whom you follow ([Follow
+  distance](web-of-trust.md#follow-distance)). The mark says where it was heard, not where the exit is:
   anyone on the network can announce a copy of an exit's advert. A paid
   exit is asked for its own terms before anything is paid. It is the one
   command that goes beyond the mesh, to relays over TLS and to the local

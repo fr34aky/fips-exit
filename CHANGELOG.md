@@ -7,6 +7,23 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- **Whether you know who runs an exit.** `fips-exit-pay find --from
+  npub1…`, given your own npub (remembered; `--from none` forgets it),
+  says under each confirmed operator whether you follow them, and how
+  many of the people you follow do, up to "5 or more": `you follow them,
+  and so do 3 you follow`. It asks for your contact list and relay list
+  (NIP-65) on the public relays that answered and on your own, then for
+  the contact lists of the people you follow that name an operator, of one
+  relay after another, five at most for each operator. Those exits come
+  first; `--known` lists only them; `--json` gives `followed_by_you` and
+  `followed_by_your_follows`. A follow says interest, not trust; asking
+  tells those relays that this address looks for your npub. The
+  reckoning is in `fips-exit-proto` (`follows`), held to
+  `payd/proto/vectors/follows.json`, for fips2go to share. Phase 2 of the
+  [Web of Trust](docs/web-of-trust.md#follow-distance).
+
 ## [0.8.0] - 2026-12-11
 
 Who runs an exit: the operator signs, with their own Nostr key, that they

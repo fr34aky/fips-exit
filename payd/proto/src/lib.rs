@@ -50,10 +50,15 @@
 //! its signature as it checks the advert's, and only then shows who runs
 //! the exit (`docs/web-of-trust.md`). A tag that does not hold names
 //! nobody: any exit can write any key there.
+//!
+//! Whether a client's user knows a confirmed operator, by their follows on
+//! Nostr, is [`follows`].
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
+
+pub mod follows;
 
 /// NIP-78 application data: addressable, one per author and `d` tag.
 pub const KIND: u16 = 30078;

@@ -3,7 +3,9 @@
 **Status: proposed (2026-12-05); the link between an exit and its operator,
 and how many follows are counted, decided on 2026-12-11. Phase 1, the
 link, is built in this repository (the script, `fips-exit-proto` and
-`find`); fips2go and fips-ui are to follow.** This document says what Nostr
+`find`), in fips2go and in fips-ui. Phase 2, follow distance, is built in
+this repository (`fips-exit-proto` and `find --from`); fips2go is to
+follow.** This document says what Nostr
 already has for trust, what of it fits an exit, and in which order it could
 be built. What is marked *to be tried* is what the design rests on and
 nobody has run yet.
@@ -256,8 +258,8 @@ missing; the npub and the date are not.
 
 Their npub, and only that: nothing is signed. `fips-exit-pay find --from
 npub1…`, remembered per user beside what `fips-exit-pay` keeps
-(`~/.local/state/fips-exit-pay`); in fips2go, a setting under *Find exit
-nodes*.
+(`~/.local/state/fips-exit-pay/find.json`; `--from none` forgets it); in
+fips2go, a setting under *Find exit nodes*.
 
 ### What the client asks
 
@@ -265,24 +267,30 @@ After the adverts, and only for confirmed operators (an exit can name
 anyone, so the follows of an operator it merely names say nothing):
 
 1. The user's contact list (kind 3) and relay list (kind 10002, NIP-65):
-   `authors [me]`. Asked of the public relays of the default list, and of
-   the user's own relays once known; not of the relay on the mesh, which
-   holds neither.
+   `authors [me]`. Asked at once of the public relays that answered for
+   the adverts, then of the user's own relays (those of their newest
+   relay list, for reading or writing, six at most); not of the relay on
+   the mesh, which holds neither.
 2. The contact lists of the people the user follows that name a
-   confirmed operator, one relay at a time: one question, with a filter
-   for each operator not yet at five, `kinds [3]`, `authors` the people
-   followed less those already found for that operator (in pieces of up
-   to 1000), `#p` the operator, `limit 5`. A relay is asked again while it
-   gives someone new for an operator still short of five, since five
-   lists can be fewer authors (snort keeps several of one); then the next
-   relay, until every operator has five or no relay is left. Each relay
-   has the ten seconds `find` gives it for the adverts; one that runs out
-   of them, or refuses, counts as not asked.
+   confirmed operator, one relay at a time, the user's own first (they
+   hold whom the user follows already): a filter for each operator not
+   yet at five, `kinds [3]`, `authors` the people followed less those
+   already counted for that operator (in pieces of up to 1000), `#p` the
+   operator, `limit` as many as are still to be counted. As many filters
+   go into one question as hold 1000 authors in all, and ten at most; the
+   questions of one relay go over one connection. A relay is asked again
+   while it gives someone new for an operator still short of five, since
+   five lists can be fewer authors (snort keeps several of one); then the
+   next relay, until every operator has five or no relay is left. Each
+   relay has the ten seconds `find` gives it for the adverts; one that
+   runs out of them, or refuses, counts as not asked. A user who is the
+   operator is that, and nothing more is asked about them.
 
 Of each author, only the newest contact list counts. Every match is that
 author's whole contact list, so the cap is what keeps a search for a
 well-known operator from costing megabytes (*What the relays did*): at
-most five lists per operator, some 200 KB.
+most five lists per operator for each thousand people the user follows,
+some 200 KB, and fewer where a relay gives one author's lists twice.
 
 ### What it shows
 
@@ -291,12 +299,13 @@ most five lists per operator, some 200 KB.
   or **5 or more**.
 - Nothing past that.
 
-`find` shows it on the operator's line, and in `--json` as `operator`
-(only when confirmed), `operator_name`, `operator_confirmed`,
-`operator_until`, `followed_by_you` and
-`followed_by_your_follows` (5 meaning five or more). Exits whose operator
-is at distance 1 or 2 come first; `--known` lists only those. fips2go
-shows the same under each exit.
+`find` shows it under the operator's line (`you follow them, and so do 3
+you follow`; `5 or more you follow follow them`; `that is you`), and in
+`--json` as `operator` (only when confirmed), `operator_name`,
+`operator_confirmed`, `operator_until`, `followed_by_you` and
+`followed_by_your_follows` (5 meaning five or more; both null where it is
+not known). Exits whose operator is at distance 1 or 2 come first;
+`--known` lists only those. fips2go shows the same under each exit.
 
 ### What it means, and what not
 
@@ -426,7 +435,7 @@ second way in; not planned.
 | # | What |
 |---|---|
 | 1 | **The link.** `fips-exit-proto`: the operator's tag in the advert, the text whose hash the operator signs, the rules, and their cases in `vectors/advert.json`, which the script is held to as well. The script: `fips-exit operator` (print, take back, check), `operator.json`, the tag in each advert, the warning before it runs out. `find`: the operator, confirmed or not, until when, and their name. Then fips2go (its pin, its list of exits, its exit container) and fips-ui. Nothing for the relays. |
-| 2 | **Follow distance.** `fips-exit-proto`: the reckoning, from contact lists already checked, and its cases. `find --from`, the second round, `--known`, the JSON fields. fips2go: the setting, the round in `exitfind.rs`, the lines under each exit. |
+| 2 | **Follow distance.** `fips-exit-proto`: the reckoning, from contact lists already checked, and its cases (`follows`, `vectors/follows.json`). `find --from`, the second round, `--known`, the JSON fields. fips2go: the setting, the round in `exitfind.rs`, the lines under each exit. |
 | 3 | **Vouches and warnings.** Reading them (from phase 2's people only); writing them as unsigned events for any signer; fips2go through a NIP-55 signer. |
 | 4 | **Scores from providers**, if wanted: NIP-85 `rank` from the providers in the user's kind 10040. |
 | 5 | **Monitors**, if wanted. |

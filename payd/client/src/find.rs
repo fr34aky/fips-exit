@@ -38,17 +38,28 @@
 //! *operator not confirmed*, without the key it names, which any exit could
 //! write. The confirmed operators' names are then asked of the relays that
 //! answered, in one question: a profile's name is its author's word.
+//!
+//! Whether the user knows a confirmed operator, by their follows on Nostr
+//! (`fips_exit_proto::follows`), is asked only when they gave their npub
+//! (`--from`, remembered): first their contact list and their relay list
+//! (NIP-65), of the public relays that answered, at once, and of their own
+//! relays; then, of one relay after another, the contact lists of the
+//! people they follow that name an operator, at most five for each. Those
+//! relays learn that this address looks for that npub, and whom it follows.
+//! The relay on the mesh is not asked: it keeps adverts and nothing else.
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fips_exit_proto::follows::{self, ContactList, Distance};
 use fips_exit_proto::{Access, Advert, D_TAG, KIND, MAX_NAME, OperatorTag, bytes_shown, date, is_country, tidy};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tungstenite::Message;
 
+use crate::kept::Kept;
 use crate::show::{ascii, plain};
 use crate::{Around, Asked, DONE, Stop, identity, now};
 
@@ -160,6 +171,13 @@ const NAMES_WAIT: Duration = Duration::from_secs(4);
 /// Events asked of a relay, and the largest message read from one.
 const MAX_EVENTS: usize = 500;
 const MAX_MESSAGE: usize = 128 * 1024;
+/// The largest contact list read: one that follows some 10000.
+const MAX_LIST_MESSAGE: usize = 1024 * 1024;
+/// A user's relays (NIP-65): where their contact list is, and their
+/// follows' are likely to be.
+const RELAY_LIST_KIND: u64 = 10002;
+/// Of the user's relays, so many are asked at most.
+const MAX_OWN_RELAYS: usize = 6;
 /// Exits listed at most: anyone can publish an advert.
 const MAX_LISTED: usize = 100;
 /// A profile (NIP-01): its content is JSON, with a `name` and perhaps a
@@ -376,16 +394,15 @@ pub struct Found {
 }
 
 /// The newest advert of each exit, as it reads at `now`, of those that say
-/// they are in `country` and serve as `access` says, where asked: by name,
-/// [`MAX_LISTED`] at most, and how many there were. Who runs each is
-/// checked with `secp`.
+/// they are in `country` and serve as `access` says, where asked: by name.
+/// Who runs each is checked with `secp`.
 pub fn select(
     secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>,
     events: &[Event],
     now: u64,
     country: Option<&str>,
     access: Option<Access>,
-) -> (Vec<Found>, usize) {
+) -> Vec<Found> {
     let mut newest: std::collections::HashMap<[u8; 32], &Event> = std::collections::HashMap::new();
     let marked = |event: &&Event| {
         event.kind == u64::from(KIND)
@@ -412,6 +429,17 @@ pub fn select(
         .filter(|found| access.is_none_or(|access| found.advert.access == access))
         .collect();
     found.sort_by(|a, b| (a.advert.name.to_lowercase(), &a.npub).cmp(&(b.advert.name.to_lowercase(), &b.npub)));
+    found
+}
+
+/// The exits of `found` to list: those whose operator is known to the user
+/// (`known`) first, and only those where `only_known`; else in the order
+/// they come. [`MAX_LISTED`] at most, and how many there were.
+pub fn listed(mut found: Vec<Found>, known: impl Fn(&Found) -> bool, only_known: bool) -> (Vec<Found>, usize) {
+    if only_known {
+        found.retain(|exit| known(exit));
+    }
+    found.sort_by_key(|exit| !known(exit));
     let all = found.len();
     found.truncate(MAX_LISTED);
     (found, all)
@@ -441,6 +469,241 @@ pub fn names(events: &[Event]) -> std::collections::HashMap<[u8; 32], String> {
             Some((key, name))
         })
         .collect()
+}
+
+/// An event as `fips_exit_proto::follows` reads a contact list.
+fn contact_list(event: &Event) -> ContactList {
+    ContactList {
+        id: hex(&event.id),
+        author: hex(&event.pubkey),
+        created_at: event.created_at,
+        kind: event.kind,
+        tags: event.tags.clone(),
+    }
+}
+
+/// The relays `me` names in the newest of their relay lists (NIP-65) among
+/// `events`, for reading or writing: each once, none of `known`, and
+/// [`MAX_OWN_RELAYS`] at most. One this program does not ask (`ws://` off
+/// the mesh, and the like) is passed over.
+pub fn own_relays(events: &[Event], me: &[u8; 32], known: &[&Relay]) -> Vec<Relay> {
+    let newest = events
+        .iter()
+        .filter(|event| event.kind == RELAY_LIST_KIND && event.pubkey == *me)
+        .max_by_key(|event| (event.created_at, std::cmp::Reverse(event.id)));
+    let mut own: Vec<Relay> = Vec::new();
+    for tag in newest.map_or(&[][..], |event| &event.tags[..]) {
+        let [name, url, ..] = tag.as_slice() else { continue };
+        if name != "r" || own.len() == MAX_OWN_RELAYS {
+            continue;
+        }
+        let Ok(relay) = relay(url) else { continue };
+        let mut known = known.iter().map(|known| known.which()).chain(own.iter().map(Relay::which));
+        if !known.any(|which| which == relay.which()) {
+            own.push(relay);
+        }
+    }
+    own
+}
+
+/// How the second round asks a relay, by its index, one question of the
+/// filters given: the contact lists it gave, checked.
+type Asking<'a> = dyn FnMut(usize, &[Value]) -> Result<Vec<ContactList>, String> + 'a;
+
+/// The second round (`fips_exit_proto::follows`): `relays` relays asked one
+/// after the other, each by `asking` (its index, and the filters of one
+/// question), for the contact lists of the people `me` follows that name
+/// one of `operators`; again while it gives someone new for an operator
+/// still short of [`follows::MAX_COUNTED`], then the next, until none is
+/// short or no relay is left. What they give goes into `lists`, as far as
+/// it is the contact list of someone it was asked about. Those that failed,
+/// and why: what one gave before it did counts.
+fn second_round(
+    me: &str,
+    operators: &[&str],
+    lists: &mut Vec<ContactList>,
+    relays: usize,
+    asking: &mut Asking,
+) -> Vec<(usize, String)> {
+    let counted = |lists: &[ContactList]| -> Vec<Option<Distance>> {
+        operators.iter().map(|operator| follows::distance(me, lists, operator)).collect()
+    };
+    let mut failed = Vec::new();
+    for relay in 0..relays {
+        loop {
+            let asks = follows::to_ask(me, lists, operators);
+            if asks.is_empty() {
+                return failed;
+            }
+            let before = counted(lists);
+            let mut stopped = None;
+            for question in follows::questions(&asks) {
+                let filters: Vec<Value> = question
+                    .iter()
+                    .map(|ask| {
+                        json!({ "kinds": [follows::CONTACTS_KIND], "authors": ask.authors, "#p": [ask.operator],
+                                "limit": ask.limit })
+                    })
+                    .collect();
+                match asking(relay, &filters) {
+                    Ok(given) => lists.extend(given.into_iter().filter(|list| {
+                        list.kind == follows::CONTACTS_KIND
+                            && question.iter().any(|ask| ask.authors.contains(&list.author))
+                    })),
+                    Err(why) => {
+                        stopped = Some(why);
+                        break;
+                    }
+                }
+            }
+            if let Some(why) = stopped {
+                failed.push((relay, why));
+                break;
+            }
+            if counted(lists) == before {
+                break;
+            }
+        }
+    }
+    failed
+}
+
+/// How far each of `operators` is from `me` (`fips_exit_proto::follows`),
+/// as `public`, the public relays that answered, and `me`'s own relays say;
+/// what each failed at is said. Only those whose distance is known: none
+/// but `me` where their contact list is not found.
+fn reckon(
+    me: &[u8; 32],
+    operators: &[[u8; 32]],
+    public: &[(&Relay, Vec<SocketAddr>)],
+    tls: &Arc<rustls::ClientConfig>,
+    around: &mut Around,
+) -> std::collections::HashMap<[u8; 32], Distance> {
+    let secp = secp256k1::Secp256k1::verification_only();
+    let mine = hex(me);
+    let theirs = |kinds: &[u64]| -> Vec<Value> {
+        kinds.iter().map(|kind| json!({ "kinds": [kind], "authors": [mine], "limit": 3 })).collect()
+    };
+    // At once, of each: what each gave of the user's own, and who failed.
+    let ask_each =
+        |relays: &[(&Relay, Vec<SocketAddr>)], filters: &[Value]| -> Vec<(usize, Result<Vec<Event>, String>)> {
+            std::thread::scope(|scope| {
+                let asked: Vec<_> = relays
+                    .iter()
+                    .map(|(relay, at)| scope.spawn(|| ask_for(relay, at, tls, filters, WAIT, MAX_LIST_MESSAGE)))
+                    .collect();
+                asked
+                    .into_iter()
+                    .map(|thread| thread.join().unwrap_or_else(|_| Err("failed".into())))
+                    .map(|given| {
+                        given.map(|given| {
+                            given
+                                .iter()
+                                .filter_map(|event| verified(&secp, event))
+                                .filter(|event| event.pubkey == *me)
+                                .collect()
+                        })
+                    })
+                    .enumerate()
+                    .collect()
+            })
+        };
+    let failed = |around: &mut Around, url: &str, why: &str| {
+        note!(around, "fips-exit-pay: {}, asked whom you follow: {}", plain(url, 80), plain(why, 160));
+    };
+    // The user's contact list and relay list, of the public relays.
+    let mut events: Vec<Event> = Vec::new();
+    let mut answered: Vec<(&Relay, &[SocketAddr])> = Vec::new();
+    let mut publics: Vec<(&Relay, &[SocketAddr])> = Vec::new();
+    for (i, given) in ask_each(public, &theirs(&[follows::CONTACTS_KIND, RELAY_LIST_KIND])) {
+        match given {
+            Ok(given) => {
+                events.extend(given);
+                publics.push((public[i].0, &public[i].1));
+            }
+            Err(why) => failed(around, &public[i].0.url, &why),
+        }
+    }
+    // Their contact list of their own relays, which hold it.
+    let known: Vec<&Relay> = public.iter().map(|(relay, _)| *relay).collect();
+    let own = own_relays(&events, me, &known);
+    let (own_asking, own_failed) = located(&own, around);
+    for (url, why) in own_failed {
+        failed(around, &url, &why);
+    }
+    for (i, given) in ask_each(&own_asking, &theirs(&[follows::CONTACTS_KIND])) {
+        match given {
+            Ok(given) => {
+                events.extend(given);
+                answered.push((own_asking[i].0, &own_asking[i].1));
+            }
+            Err(why) => failed(around, &own_asking[i].0.url, &why),
+        }
+    }
+    // Then theirs that follow an operator: of the user's own relays first,
+    // which hold whom they follow already.
+    answered.extend(publics);
+    let mut lists: Vec<ContactList> =
+        events.iter().filter(|event| event.kind == follows::CONTACTS_KIND).map(contact_list).collect();
+    let operators_hex: Vec<String> = operators.iter().map(|key| hex(key)).collect();
+    let operators_hex: Vec<&str> = operators_hex.iter().map(String::as_str).collect();
+    if lists.is_empty() {
+        note!(
+            around,
+            "fips-exit-pay: no contact list of {} on the relays asked: whom it follows is not known",
+            npub_of(me)
+        );
+    } else {
+        let mut open: Option<(usize, tungstenite::WebSocket<Stream>, Instant, u32)> = None;
+        let mut asking = |relay: usize, filters: &[Value]| -> Result<Vec<ContactList>, String> {
+            if open.as_ref().is_none_or(|(at, ..)| *at != relay) {
+                if let Some((_, mut socket, ..)) = open.take() {
+                    let _ = socket.close(None);
+                    let _ = socket.flush();
+                }
+                let (which, at) = answered[relay];
+                let socket = open_for(which, at, tls, WAIT, MAX_LIST_MESSAGE)?;
+                open = Some((relay, socket, Instant::now() + WAIT, 0));
+            }
+            let Some((_, socket, deadline, questions)) = open.as_mut() else { return Err("failed".into()) };
+            *questions += 1;
+            let given = question(socket, &format!("{SUBSCRIPTION}-{questions}"), filters, *deadline);
+            if given.is_err() {
+                open = None;
+            }
+            Ok(given?.iter().filter_map(|event| verified(&secp, event)).map(|event| contact_list(&event)).collect())
+        };
+        let stopped = second_round(&mine, &operators_hex, &mut lists, answered.len(), &mut asking);
+        if let Some((_, mut socket, ..)) = open.take() {
+            let _ = socket.close(None);
+            let _ = socket.flush();
+        }
+        for (relay, why) in stopped {
+            failed(around, &answered[relay].0.url, &why);
+        }
+    }
+    operators
+        .iter()
+        .zip(&operators_hex)
+        .filter_map(|(key, operator)| Some((*key, follows::distance(&mine, &lists, operator)?)))
+        .collect()
+}
+
+/// How far an operator is, for a person: on their line, under the exit.
+fn distance_said(distance: &Distance, theirs: bool) -> String {
+    let n = match distance.by_your_follows {
+        follows::MAX_COUNTED => "5 or more".to_string(),
+        n => n.to_string(),
+    };
+    let s = if distance.by_your_follows == 1 { "s" } else { "" };
+    match (theirs, distance.by_you, distance.by_your_follows) {
+        (true, ..) => "that is you".into(),
+        (false, true, 0) => "you follow them".into(),
+        (false, true, 1) => "you follow them, and so does 1 you follow".into(),
+        (false, true, _) => format!("you follow them, and so do {n} you follow"),
+        (false, false, 0) => "nobody you follow follows them, that the relays asked know of".into(),
+        (false, false, _) => format!("{n} you follow follow{s} them"),
+    }
 }
 
 /// The connection to a relay: plain on the mesh, TLS anywhere else.
@@ -501,6 +764,17 @@ pub(crate) fn open(
     tls: &Arc<rustls::ClientConfig>,
     wait: Duration,
 ) -> Result<tungstenite::WebSocket<Stream>, String> {
+    open_for(relay, at, tls, wait, MAX_MESSAGE)
+}
+
+/// As [`open`], reading messages of up to `message` bytes.
+fn open_for(
+    relay: &Relay,
+    at: &[SocketAddr],
+    tls: &Arc<rustls::ClientConfig>,
+    wait: Duration,
+    message: usize,
+) -> Result<tungstenite::WebSocket<Stream>, String> {
     let mut last = String::from("no address");
     let tcp = at
         .iter()
@@ -514,9 +788,8 @@ pub(crate) fn open(
     } else {
         Stream::Plain(tcp)
     };
-    let config = tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(MAX_MESSAGE))
-        .max_frame_size(Some(MAX_MESSAGE));
+    let config =
+        tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(message)).max_frame_size(Some(message));
     let (socket, _) =
         tungstenite::client::client_with_config(relay.url.as_str(), stream, Some(config)).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(e) => e.to_string(),
@@ -593,10 +866,45 @@ fn ask(
     filter: &Value,
     wait: Duration,
 ) -> Result<Vec<Value>, String> {
+    ask_for(relay, at, tls, std::slice::from_ref(filter), wait, MAX_MESSAGE)
+}
+
+/// As [`ask`], with `filters` in one question, and messages of up to
+/// `message` bytes.
+fn ask_for(
+    relay: &Relay,
+    at: &[SocketAddr],
+    tls: &Arc<rustls::ClientConfig>,
+    filters: &[Value],
+    wait: Duration,
+    message: usize,
+) -> Result<Vec<Value>, String> {
     let deadline = Instant::now() + wait;
-    let mut socket = open(relay, at, tls, wait)?;
-    let question = json!(["REQ", SUBSCRIPTION, filter]);
-    socket.send(Message::text(question.to_string())).map_err(|e| e.to_string())?;
+    let mut socket = open_for(relay, at, tls, wait, message)?;
+    let given = question(&mut socket, SUBSCRIPTION, filters, deadline);
+    let _ = socket.close(None);
+    let _ = socket.flush();
+    given
+}
+
+/// Ask a relay, on `socket`, for the events `filters` name, as the
+/// subscription `id`, until `deadline` at most: the events it gave, as
+/// given, and no more than the filters' limits add up to. What came before
+/// a relay stopped short counts. The subscription is closed after.
+fn question(
+    socket: &mut tungstenite::WebSocket<Stream>,
+    id: &str,
+    filters: &[Value],
+    deadline: Instant,
+) -> Result<Vec<Value>, String> {
+    let most = filters
+        .iter()
+        .map(|filter| filter["limit"].as_u64().map_or(MAX_EVENTS, |limit| usize::try_from(limit).unwrap_or(MAX_EVENTS)))
+        .fold(0, usize::saturating_add)
+        .min(MAX_EVENTS);
+    let mut question = vec![json!("REQ"), json!(id)];
+    question.extend(filters.iter().cloned());
+    socket.send(Message::text(Value::Array(question).to_string())).map_err(|e| e.to_string())?;
     let mut events = Vec::new();
     let stopped = loop {
         let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) else {
@@ -606,11 +914,11 @@ fn ask(
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let Ok(Value::Array(message)) = serde_json::from_str::<Value>(text.as_str()) else { continue };
-                let ours = message.get(1).and_then(Value::as_str) == Some(SUBSCRIPTION);
+                let ours = message.get(1).and_then(Value::as_str) == Some(id);
                 match message.first().and_then(Value::as_str) {
                     Some("EVENT") if ours => {
                         events.extend(message.get(2).cloned());
-                        if events.len() >= MAX_EVENTS {
+                        if events.len() >= most {
                             break None;
                         }
                     }
@@ -632,9 +940,7 @@ fn ask(
             Err(e) => break Some(e.to_string()),
         }
     };
-    let _ = socket.send(Message::text(json!(["CLOSE", SUBSCRIPTION]).to_string()));
-    let _ = socket.close(None);
-    let _ = socket.flush();
+    let _ = socket.send(Message::text(json!(["CLOSE", id]).to_string()));
     match stopped {
         Some(why) if events.is_empty() => Err(why),
         _ => Ok(events),
@@ -668,9 +974,36 @@ fn described(advert: &Advert) -> String {
     }
 }
 
-/// `find [--country CC] [--free | --paid] [--relays "<url> ..."] [--no-lan] [--json]`.
+/// `find [--country CC] [--free | --paid] [--relays "<url> ..."] [--no-lan]
+/// [--from <npub> | none] [--known] [--json]`.
 pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     let relays = relays_named(asked, DEFAULT_RELAYS)?;
+    // Whose follows count: the npub named, which is remembered, or the one
+    // remembered; none, once forgotten.
+    let kept = Kept::at(asked.value("--state"), around.env);
+    let me: Option<[u8; 32]> = match asked.value("--from") {
+        Some("none") => {
+            if let Err(why) = kept.keep_find_from(None) {
+                note!(around, "fips-exit-pay: the npub remembered is not forgotten: {why}");
+            }
+            None
+        }
+        Some(npub) => {
+            match kept.keep_find_from(Some(npub)) {
+                Ok(_) => note!(
+                    around,
+                    "fips-exit-pay: {npub} is remembered for find, which asks the public relays whom it follows \
+                     (it tells them that this address looks for it): find --from none forgets it"
+                ),
+                Err(why) => note!(around, "fips-exit-pay: {npub} counts for this search, and is not remembered: {why}"),
+            }
+            identity::npub_key(npub)
+        }
+        None => kept.find_from().and_then(|npub| identity::npub_key(&npub)),
+    };
+    if asked.has("--known") && me.is_none() {
+        return Err(Stop::Usage("--known: known to whom? Give your npub with --from".into()));
+    }
     let country = asked.value("--country").map(str::to_ascii_uppercase);
     let access = match (asked.has("--free"), asked.has("--paid")) {
         (true, _) => Some(Access::Open),
@@ -727,14 +1060,72 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     for (url, why) in &failed {
         note!(around, "fips-exit-pay: {}: {}", plain(url, 80), plain(why, 160));
     }
-    let (found, all) = select(&secp, &events, now(), country.as_deref(), access);
-    // Of those listed, the ones announced here: what the count says, and
+    let found = select(&secp, &events, now(), country.as_deref(), access);
+    // Of those found, the ones announced here: what the count says, and
     // what keeps an answer from no relay from being a failure.
-    let here: Vec<&String> = found.iter().map(|exit| &exit.npub).filter(|npub| announced_here.contains(npub)).collect();
+    let here: Vec<String> =
+        found.iter().map(|exit| &exit.npub).filter(|npub| announced_here.contains(npub)).cloned().collect();
     if answered.is_empty() && here.is_empty() {
         let lan = if listen { ", and no exit is announced on this network" } else { "" };
         return Err(Stop::Failed(format!("no relay answered{lan}")));
     }
+    // The confirmed operators, each once: as many as exits are listed.
+    let mut operators: Vec<[u8; 32]> = Vec::new();
+    for exit in &found {
+        if let Some(RunBy::Confirmed { key, .. }) = &exit.operator
+            && !operators.contains(key)
+            && operators.len() < MAX_LISTED
+        {
+            operators.push(*key);
+        }
+    }
+    // Their names, asked of the relays that answered, at once: one more
+    // question to each, and only where there is someone to ask about. And
+    // meanwhile, where the user gave their npub, how far each is from them,
+    // asked of the public relays that answered.
+    let answering: Vec<(&Relay, Vec<SocketAddr>)> =
+        asking.iter().filter(|(relay, _)| answered.contains(relay)).cloned().collect();
+    let public: Vec<(&Relay, Vec<SocketAddr>)> = answering.iter().filter(|(relay, _)| relay.tls).cloned().collect();
+    let (names, distances) = std::thread::scope(|scope| {
+        let names = (!operators.is_empty()).then(|| {
+            scope.spawn(|| {
+                let profiles = json!({
+                    "kinds": [PROFILE_KIND],
+                    "authors": operators.iter().map(|key| hex(key)).collect::<Vec<_>>(),
+                    "limit": MAX_EVENTS,
+                });
+                let given: Vec<Value> = std::thread::scope(|scope| {
+                    let asked: Vec<_> = answering
+                        .iter()
+                        .map(|(relay, at)| scope.spawn(|| ask(relay, at, &tls, &profiles, NAMES_WAIT)))
+                        .collect();
+                    asked.into_iter().filter_map(|thread| thread.join().ok()?.ok()).flatten().collect()
+                });
+                let profiles: Vec<Event> = given
+                    .iter()
+                    .filter_map(|event| verified(&secp, event))
+                    .filter(|event| operators.contains(&event.pubkey))
+                    .collect();
+                names(&profiles)
+            })
+        });
+        let distances = match me {
+            Some(_) if !operators.is_empty() && public.is_empty() => {
+                note!(around, "fips-exit-pay: no public relay answered, to ask whom you follow");
+                std::collections::HashMap::new()
+            }
+            Some(me) if !operators.is_empty() => reckon(&me, &operators, &public, &tls, around),
+            _ => std::collections::HashMap::new(),
+        };
+        let names = names.and_then(|thread| thread.join().ok()).unwrap_or_default();
+        (names, distances)
+    });
+    let distance_of = |exit: &Found| match &exit.operator {
+        Some(RunBy::Confirmed { key, .. }) => distances.get(key).copied(),
+        _ => None,
+    };
+    let known = |exit: &Found| distance_of(exit).is_some_and(|d| d.by_you || d.by_your_follows > 0);
+    let (found, all) = listed(found, known, asked.has("--known"));
     if all > found.len() {
         note!(
             around,
@@ -743,40 +1134,6 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
             all - found.len()
         );
     }
-    // The confirmed operators' names, asked of the relays that answered, at
-    // once: one more question to each, and only where there is someone to
-    // ask about.
-    let mut operators: Vec<[u8; 32]> = Vec::new();
-    for exit in &found {
-        if let Some(RunBy::Confirmed { key, .. }) = &exit.operator
-            && !operators.contains(key)
-        {
-            operators.push(*key);
-        }
-    }
-    let names = if operators.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        let profiles = json!({
-            "kinds": [PROFILE_KIND],
-            "authors": operators.iter().map(|key| hex(key)).collect::<Vec<_>>(),
-            "limit": MAX_EVENTS,
-        });
-        let given: Vec<Value> = std::thread::scope(|scope| {
-            let asked: Vec<_> = asking
-                .iter()
-                .filter(|(relay, _)| answered.contains(relay))
-                .map(|(relay, at)| scope.spawn(|| ask(relay, at, &tls, &profiles, NAMES_WAIT)))
-                .collect();
-            asked.into_iter().filter_map(|thread| thread.join().ok()?.ok()).flatten().collect()
-        });
-        let profiles: Vec<Event> = given
-            .iter()
-            .filter_map(|event| verified(&secp, event))
-            .filter(|event| operators.contains(&event.pubkey))
-            .collect();
-        names(&profiles)
-    };
     if asked.has("--json") {
         for exit in &found {
             let advert = &exit.advert;
@@ -796,23 +1153,27 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
                 Some(RunBy::NotConfirmed) => (None, None, None, Some(false)),
                 None => (None, None, None, None),
             };
+            let distance = distance_of(exit);
             let line = json!({
                 "npub": exit.npub, "name": advert.name, "about": advert.about, "access": advert.access.word(),
                 "country": advert.country, "created_at": exit.created_at, "expires": advert.expires, "terms": terms,
-                "announced_on_this_network": here.contains(&&exit.npub),
+                "announced_on_this_network": here.contains(&exit.npub),
                 "operator": operator, "operator_name": operator_name, "operator_until": until,
                 "operator_confirmed": confirmed,
+                "followed_by_you": distance.map(|d| d.by_you),
+                "followed_by_your_follows": distance.map(|d| d.by_your_follows),
             });
             say!(around, "{}", ascii(&line));
         }
         return Ok(DONE);
     }
-    let of = match (&country, access) {
-        (Some(country), Some(access)) => format!(" ({}, in {country})", access.word()),
-        (Some(country), None) => format!(" (in {country})"),
-        (None, Some(access)) => format!(" ({})", access.word()),
-        (None, None) => String::new(),
-    };
+    let mut of: Vec<String> = Vec::new();
+    of.extend(access.map(|access| access.word().to_string()));
+    of.extend(country.as_ref().map(|country| format!("in {country}")));
+    if asked.has("--known") {
+        of.push("run by someone you or those you follow follow".into());
+    }
+    let of = if of.is_empty() { String::new() } else { format!(" ({})", of.join(", ")) };
     let lan = match (listen, here.len()) {
         (false, _) => String::new(),
         (true, 0) => ", none announced on this network".into(),
@@ -827,12 +1188,15 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         if !advert.about.is_empty() {
             say!(around, "  {}", plain(&advert.about, 200));
         }
-        let lan = if here.contains(&&exit.npub) { " (announced on this network)" } else { "" };
+        let lan = if here.contains(&exit.npub) { " (announced on this network)" } else { "" };
         say!(around, "  {}{lan}", exit.npub);
         match &exit.operator {
             Some(RunBy::Confirmed { key, npub, until }) => {
                 let by = names.get(key).map_or_else(|| npub.clone(), |name| format!("{} ({npub})", plain(name, 40)));
                 say!(around, "  run by {by}, confirmed until {}", date(*until));
+                if let Some(distance) = distance_of(exit) {
+                    say!(around, "  {}", distance_said(&distance, me.as_ref() == Some(key)));
+                }
             }
             Some(RunBy::NotConfirmed) => say!(around, "  operator not confirmed"),
             None => {}
@@ -845,6 +1209,9 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
              them); a name beside them is their own word. To go through one: sudo fips-exit-client use <npub>.\n\
              At a paid one, first: fips-exit-pay terms <npub>, and buy."
         );
+        if found.iter().any(|exit| distance_of(exit).is_some()) {
+            say!(around, "Who follows whom is as the relays asked say: a follow says interest, not trust.");
+        }
     }
     Ok(DONE)
 }
@@ -1006,15 +1373,12 @@ mod tests {
         .iter()
         .filter_map(|event| verified(&secp, event))
         .collect();
-        let names = |(found, all): (Vec<Found>, usize)| {
-            assert_eq!(found.len(), all);
-            found.into_iter().map(|f| f.advert.name).collect::<Vec<_>>()
-        };
+        let names = |found: Vec<Found>| found.into_iter().map(|f| f.advert.name).collect::<Vec<_>>();
         assert_eq!(names(select(&secp, &events, NOW, None, None)), ["Alpha", "beta", "Café \"Ünï\" \\ exit"]);
         assert_eq!(names(select(&secp, &events, NOW, Some("DE"), None)), ["beta"]);
         assert_eq!(names(select(&secp, &events, NOW, None, Some(Access::Paid))), ["Café \"Ünï\" \\ exit"]);
         assert_eq!(names(select(&secp, &events, NOW, None, Some(Access::Open))), ["beta"]);
-        let (paid, _) = select(&secp, &events, NOW, Some("IE"), None);
+        let paid = select(&secp, &events, NOW, Some("IE"), None);
         assert_eq!(paid[0].npub, npub_of(&unhex::<32>(&published()["pubkey"]).unwrap()));
         assert_eq!(paid[0].advert.terms.as_ref().unwrap().price_msat_per_gb, 50_000);
         assert_eq!(described(&paid[0].advert), "paid, 50 sat a GB; packages: 1 GB for 1 day(s) 50 sat");
@@ -1073,7 +1437,7 @@ mod tests {
         .iter()
         .filter_map(|event| verified(&secp, event))
         .collect();
-        let (found, _) = select(&secp, &events, NOW, None, None);
+        let found = select(&secp, &events, NOW, None, None);
         let by: Vec<(&str, Option<&RunBy>)> =
             found.iter().map(|exit| (exit.advert.name.as_str(), exit.operator.as_ref())).collect();
         let confirmed = RunBy::Confirmed { key: key_of(5), npub: npub_of(&key_of(5)), until: NOW - 60 + 86_400 };
@@ -1365,8 +1729,343 @@ mod tests {
             })
             .filter_map(|event| verified(&secp, &event))
             .collect();
-        let (found, all) = select(&secp, &events, NOW, None, None);
-        assert_eq!((found.len(), all), (MAX_LISTED, MAX_LISTED + 5));
+        let found = select(&secp, &events, NOW, None, None);
+        let (listed_all, all) = listed(found.clone(), |_| false, false);
+        assert_eq!((listed_all.len(), all), (MAX_LISTED, MAX_LISTED + 5));
+        assert_eq!(listed_all[0].advert.name, "exit 001");
+        // Those known first, in the order they came; and only those, where
+        // asked: their count is theirs.
+        let known = |exit: &Found| ["exit 105", "exit 050"].contains(&exit.advert.name.as_str());
+        let (first, all) = listed(found.clone(), known, false);
+        let names: Vec<&str> = first.iter().take(3).map(|exit| exit.advert.name.as_str()).collect();
+        assert_eq!((names, first.len(), all), (vec!["exit 050", "exit 105", "exit 001"], MAX_LISTED, MAX_LISTED + 5));
+        let (only, all) = listed(found, known, true);
+        assert_eq!(
+            (only.iter().map(|exit| exit.advert.name.as_str()).collect::<Vec<_>>(), all),
+            (vec!["exit 050", "exit 105"], 2)
+        );
+    }
+
+    /// Whether `event` is one `filter` asks for: its kinds, its authors and
+    /// its `#p`, as a relay reads them.
+    fn matches(filter: &Value, event: &Value) -> bool {
+        let among = |field: &str, value: &Value| {
+            filter.get(field).is_none_or(|values| values.as_array().unwrap().contains(value))
+        };
+        let named = filter.get("#p").is_none_or(|keys| {
+            event["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tag| tag[0] == "p" && keys.as_array().unwrap().contains(&tag[1]))
+        });
+        among("kinds", &event["kind"]) && among("authors", &event["pubkey"]) && named
+    }
+
+    /// A relay on 127.0.0.1 that keeps `events`, and answers each question
+    /// on each connection as a relay does: of each filter, the newest that
+    /// match, as many as its limit. What it was asked is in the second; it
+    /// stops when the third is set.
+    fn relay_of(
+        events: Vec<Value>,
+    ) -> (SocketAddr, Arc<std::sync::Mutex<Vec<Value>>>, Arc<std::sync::atomic::AtomicBool>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (questions, stopped) = (asked.clone(), stop.clone());
+        let events = Arc::new(events);
+        std::thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let (questions, events) = (questions.clone(), events.clone());
+                std::thread::spawn(move || {
+                    let Ok(mut socket) = tungstenite::accept(stream) else { return };
+                    while let Ok(message) = socket.read() {
+                        let Ok(text) = message.into_text() else { continue };
+                        let Ok(Value::Array(message)) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                        if message[0] != "REQ" {
+                            continue;
+                        }
+                        questions.lock().unwrap().push(Value::Array(message.clone()));
+                        for filter in &message[2..] {
+                            let mut given: Vec<&Value> = events.iter().filter(|event| matches(filter, event)).collect();
+                            given.sort_by_key(|event| std::cmp::Reverse(event["created_at"].as_u64()));
+                            given.truncate(filter["limit"].as_u64().map_or(usize::MAX, |n| n as usize));
+                            for event in given {
+                                let _ = socket.send(Message::text(json!(["EVENT", message[1], event]).to_string()));
+                            }
+                        }
+                        let _ = socket.send(Message::text(json!(["EOSE", message[1]]).to_string()));
+                    }
+                });
+            }
+        });
+        (at, asked, stop)
+    }
+
+    /// A contact list signed by `secret`, at `at`, following `keys`.
+    fn contacts(secret: u8, at: u64, keys: &[[u8; 32]]) -> Value {
+        let tags: Vec<Value> = keys.iter().map(|key| json!(["p", hex(key)])).collect();
+        signed_as(secret, at, follows::CONTACTS_KIND, &Value::Array(tags), "")
+    }
+
+    /// A relay as the stand-ins are: at 127.0.0.1, without TLS.
+    fn plain_relay(name: &str) -> Relay {
+        Relay { url: format!("ws://{name}"), tls: false, host: name.to_string(), port: 80, path: "/".into() }
+    }
+
+    /// An Around for a test, its notes into `err`.
+    fn around_of<'a>(out: &'a mut Vec<u8>, err: &'a mut Vec<u8>) -> Around<'a> {
+        Around {
+            out,
+            err,
+            input: Box::leak(Box::new(std::io::empty())),
+            env: &|_| None,
+            resolve: &|_, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]),
+            tty: false,
+            pace: None,
+            client_config: "/nonexistent/client.conf",
+            lan: &|_| Ok(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn follows_are_counted_of_one_relay_after_another() {
+        const ME: u8 = 30;
+        let follows: Vec<[u8; 32]> = (31..=36).map(key_of).collect();
+        let (operator, other) = (key_of(5), key_of(6));
+        let mut mine = follows.clone();
+        mine.push(operator);
+        // The first relay: the user's list, an older one that follows
+        // nobody, and their relays (one on the mesh, said to be here: not
+        // asked). Five lists of one they follow, as snort keeps them, and an
+        // older one of another; and a list of somebody they do not follow.
+        let mesh = format!("ws://{NODE}.fips");
+        let mut first = vec![
+            contacts(ME, NOW, &mine),
+            contacts(ME, NOW - 100, &[]),
+            signed_as(ME, NOW, RELAY_LIST_KIND, &json!([["r", mesh], ["r", "ws://plain.example"]]), ""),
+            contacts(32, NOW - 500, &[operator]),
+            contacts(40, NOW, &[operator]),
+        ];
+        first.extend((0..5).map(|n| contacts(31, NOW - n, &[operator, other])));
+        // The second: three more, one that does not name the operator, and
+        // one that does no more.
+        let second = vec![
+            contacts(33, NOW, &[operator]),
+            contacts(34, NOW, &[operator]),
+            contacts(35, NOW, &[operator]),
+            contacts(36, NOW, &[other]),
+            contacts(36, NOW - 50, &[operator]),
+        ];
+        let (first_at, first_asked, first_stop) = relay_of(first);
+        let (second_at, second_asked, second_stop) = relay_of(second);
+        let (a, b) = (plain_relay("first.example"), plain_relay("second.example"));
+        let public = [(&a, vec![first_at]), (&b, vec![second_at])];
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let distances = reckon(
+            &key_of(ME),
+            &[operator, other, key_of(ME)],
+            &public,
+            &tls_config().unwrap(),
+            &mut around_of(&mut out, &mut err),
+        );
+        first_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        second_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(distances[&operator], Distance { by_you: true, by_your_follows: 5 }, "{err}");
+        // 36's newest list names the other, its older one the operator.
+        assert_eq!(distances[&other], Distance { by_you: false, by_your_follows: 2 }, "{err}");
+        assert_eq!(distances[&key_of(ME)], Distance { by_you: true, by_your_follows: 0 }, "{err}");
+        assert!(err.contains(&format!("{mesh}, asked whom you follow: said to be at 127.0.0.1")), "{err}");
+        assert_eq!(err.lines().count(), 1, "{err}");
+        // The first relay: once for the user's own, then again while it gave
+        // someone new; the second, until each was at five or none was left.
+        let first_asked = first_asked.lock().unwrap().clone();
+        let second_asked = second_asked.lock().unwrap().clone();
+        let mine_hex = hex(&key_of(ME));
+        assert_eq!(first_asked[0][2], json!({ "kinds": [3], "authors": [mine_hex], "limit": 3 }));
+        assert_eq!(first_asked[0][3], json!({ "kinds": [RELAY_LIST_KIND], "authors": [mine_hex], "limit": 3 }));
+        let filters = |question: &Value| -> Vec<(String, usize, u64)> {
+            question.as_array().unwrap()[2..]
+                .iter()
+                .map(|f| {
+                    (
+                        f["#p"][0].as_str().unwrap().to_string(),
+                        f["authors"].as_array().unwrap().len(),
+                        f["limit"].as_u64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        // Of the people followed, all but the operator, about the operator;
+        // all, the operator too, about the other; nobody about the user.
+        let (op, ot) = (hex(&operator), hex(&other));
+        assert_eq!(filters(&first_asked[1]), [(op.clone(), 6, 5), (ot.clone(), 7, 5)]);
+        // 31 counted for both after the first; 32 for the operator after the
+        // second: then nothing new.
+        assert_eq!(filters(&first_asked[2]), [(op.clone(), 5, 4), (ot.clone(), 6, 4)]);
+        assert_eq!(filters(&first_asked[3]), [(op.clone(), 4, 3), (ot.clone(), 6, 4)]);
+        assert_eq!(first_asked.len(), 4);
+        assert_eq!(filters(&second_asked[1]), [(op.clone(), 4, 3), (ot.clone(), 6, 4)]);
+        // The operator at five; the other short, and nothing new.
+        assert_eq!(filters(&second_asked[2]), [(ot, 5, 3)]);
+        assert_eq!(second_asked.len(), 3);
+        // A question of its own to each, on one connection.
+        let ids: Vec<&Value> = first_asked.iter().skip(1).map(|question| &question[1]).collect();
+        assert_eq!(ids, [&json!("fips-exit-find-1"), &json!("fips-exit-find-2"), &json!("fips-exit-find-3")]);
+    }
+
+    #[test]
+    fn without_the_users_own_list_nothing_is_counted() {
+        let operator = key_of(5);
+        let (at, asked, stop) = relay_of(vec![contacts(31, NOW, &[operator])]);
+        let a = plain_relay("first.example");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let distances = reckon(
+            &key_of(30),
+            &[operator],
+            &[(&a, vec![at])],
+            &tls_config().unwrap(),
+            &mut around_of(&mut out, &mut err),
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = String::from_utf8(err).unwrap();
+        assert!(distances.is_empty());
+        assert!(err.contains(&format!("no contact list of {} on the relays asked", npub_of(&key_of(30)))), "{err}");
+        assert_eq!(asked.lock().unwrap().len(), 1, "only the user's own was asked for");
+    }
+
+    #[test]
+    fn the_users_own_relays_are_the_newest_lists() {
+        let secp = secp256k1::Secp256k1::verification_only();
+        let me = key_of(30);
+        let list = |secret: u8, at: u64, tags: Value| {
+            verified(&secp, &signed_as(secret, at, RELAY_LIST_KIND, &tags, "")).unwrap()
+        };
+        let known = relay("wss://nos.lol").unwrap();
+        let events = [
+            list(30, NOW - 10, json!([["r", "wss://old.example"]])),
+            list(
+                30,
+                NOW,
+                json!([
+                    ["r", "wss://mine.example", "write"],
+                    ["r", "wss://Mine.Example/"],
+                    ["r", "wss://read.example", "read"],
+                    ["r", "wss://nos.lol"],
+                    ["r", "ws://plain.example"],
+                    ["relay", "wss://other.example"],
+                    ["r"],
+                    ["r", "wss://a.example"],
+                    ["r", "wss://b.example"],
+                    ["r", "wss://c.example"],
+                    ["r", "wss://d.example"],
+                    ["r", "wss://e.example"]
+                ]),
+            ),
+            list(31, NOW + 10, json!([["r", "wss://theirs.example"]])),
+        ];
+        let own: Vec<String> = own_relays(&events, &me, &[&known]).into_iter().map(|relay| relay.url).collect();
+        assert_eq!(
+            own,
+            [
+                "wss://mine.example",
+                "wss://read.example",
+                "wss://a.example",
+                "wss://b.example",
+                "wss://c.example",
+                "wss://d.example"
+            ]
+        );
+        assert!(own_relays(&events, &key_of(32), &[]).is_empty());
+    }
+
+    /// The rounds on the public relays of the default list, for the npub
+    /// `FIND_FROM` and the operators `FIND_OPERATORS` (npubs, a space
+    /// between): `FIND_FROM=npub1… FIND_OPERATORS="npub1… npub1…" cargo test
+    /// follows_on_the_public_relays -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "asks the public relays"]
+    fn follows_on_the_public_relays() {
+        let key = |npub: &str| identity::npub_key(npub).expect("an npub");
+        let me = key(&std::env::var("FIND_FROM").expect("FIND_FROM"));
+        let operators: Vec<[u8; 32]> =
+            std::env::var("FIND_OPERATORS").expect("FIND_OPERATORS").split_whitespace().map(key).collect();
+        let relays: Vec<Relay> = DEFAULT_RELAYS.iter().map(|url| relay(url).unwrap()).filter(|r| r.tls).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut around = Around {
+            out: &mut out,
+            err: &mut err,
+            input: &mut std::io::empty(),
+            env: &|_| None,
+            resolve: &crate::resolve,
+            tty: false,
+            pace: None,
+            client_config: "/nonexistent/client.conf",
+            lan: &|_| Ok(Vec::new()),
+        };
+        let (public, failed) = located(&relays, &around);
+        let started = Instant::now();
+        let distances = reckon(&me, &operators, &public, &tls_config().unwrap(), &mut around);
+        println!("{failed:?}\n{}", String::from_utf8_lossy(&err));
+        for operator in &operators {
+            println!("{}: {:?}", npub_of(operator), distances.get(operator));
+        }
+        println!("in {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_distance_is_said_as_a_count() {
+        let d = |by_you, by_your_follows| Distance { by_you, by_your_follows };
+        assert_eq!(distance_said(&d(true, 0), false), "you follow them");
+        assert_eq!(distance_said(&d(true, 1), false), "you follow them, and so does 1 you follow");
+        assert_eq!(distance_said(&d(true, 3), false), "you follow them, and so do 3 you follow");
+        assert_eq!(distance_said(&d(false, 1), false), "1 you follow follows them");
+        assert_eq!(distance_said(&d(false, 5), false), "5 or more you follow follow them");
+        assert_eq!(distance_said(&d(false, 0), false), "nobody you follow follows them, that the relays asked know of");
+        assert_eq!(distance_said(&d(true, 0), true), "that is you");
+    }
+
+    #[test]
+    fn the_npub_given_is_remembered_and_forgotten() {
+        let dir = std::env::temp_dir().join(format!("fips-exit-pay-find-from-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let me = npub_of(&key_of(30));
+        let find = |args: &[&str]| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut line: Vec<String> = ["find", "--relays", &format!("ws://{NODE}.fips"), "--no-lan", "--state"]
+                .iter()
+                .map(|a| a.to_string())
+                .collect();
+            line.push(dir.display().to_string());
+            line.extend(args.iter().map(|a| a.to_string()));
+            let ended = crate::run(&line, &mut around_of(&mut out, &mut err));
+            (ended, String::from_utf8(err).unwrap())
+        };
+        let (ended, err) = find(&["--known"]);
+        assert_eq!(ended, crate::USAGE);
+        assert!(err.contains("--known: known to whom? Give your npub with --from"), "{err}");
+        let (ended, err) = find(&["--from", "npub1nothing"]);
+        assert_eq!(ended, crate::USAGE, "{err}");
+        let (_, err) = find(&["--from", &me]);
+        assert!(err.contains(&format!("{me} is remembered for find")), "{err}");
+        let kept = Kept::at(Some(&dir.display().to_string()), &|_| None);
+        assert_eq!(kept.find_from(), Some(me.clone()));
+        // Remembered: --known is known to whom.
+        let (_, err) = find(&["--known"]);
+        assert!(!err.contains("known to whom"), "{err}");
+        let (ended, err) = find(&["--from", "none", "--known"]);
+        assert_eq!(ended, crate::USAGE, "{err}");
+        let _ = find(&["--from", "none"]);
+        assert_eq!(kept.find_from(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

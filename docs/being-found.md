@@ -93,7 +93,9 @@ the exit's key. You sign that you run this exit, with whatever you sign
 Nostr events with; the exit carries your signature in each advert; and
 `fips-exit-pay find` shows it under the exit, as `run by Alice (npub1…),
 confirmed until 2027-06-10 12:00 UTC`. Your secret key never goes on the
-exit.
+exit. Someone who gives `find` their own npub (`--from`) sees, under
+your name, whether they follow you, and how many of the people they
+follow do ([Follow distance](web-of-trust.md#follow-distance)).
 
 ```sh
 sudo fips-exit operator > event.json         # the event to sign: this exit's key, for six months (--days 1 to 366)

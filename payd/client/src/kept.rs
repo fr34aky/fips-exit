@@ -21,6 +21,9 @@
 //!   "channel":  { "channel": "<its name>", "state", "key", "params", ... }   see `payer::Record`
 //!   "channels": [ { "channel", "mint", "how", "home_sat", "token", "ended" } ]   the newest last
 //! ```
+//!
+//! Beside the exits' files, `find.json` keeps the npub that `find --from`
+//! was given last, whose follows it reckons with: `{ "from": "npub1…" }`.
 
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -30,6 +33,9 @@ use serde_json::{Value, json};
 
 use crate::show::{is_key, is_order_id, is_package_id};
 
+/// The name of the file of what `find` keeps, as an exit's npub names
+/// theirs: `find.json`.
+const FIND: &str = "find";
 /// How many orders are remembered for an exit, and how many keys: the
 /// newest.
 const ORDERS: usize = 20;
@@ -186,6 +192,27 @@ impl Kept {
             failed(&file, e)
         })?;
         Ok(file)
+    }
+
+    /// The npub `find` reckons follows from (`--from`), as it was last
+    /// named: kept in a file of its own, `find.json`, which no exit's npub
+    /// can be named.
+    pub fn find_from(&self) -> Option<String> {
+        let from = self.read(FIND)["from"].as_str()?.to_string();
+        crate::identity::npub_key(&from).map(|_| from)
+    }
+
+    /// Keep `npub` as the one `find` reckons follows from, or forget the one
+    /// kept, where there is none.
+    pub fn keep_find_from(&self, npub: Option<&str>) -> Result<PathBuf, String> {
+        self.change(FIND, |kept| match npub {
+            Some(npub) => kept["from"] = json!(npub),
+            None => {
+                if let Some(kept) = kept.as_object_mut() {
+                    kept.remove("from");
+                }
+            }
+        })
     }
 
     /// Keep `key` as the key of `package` at `npub`, and have that package
@@ -403,6 +430,22 @@ mod tests {
 
     const A: &str = "p00000000000000aa";
     const B: &str = "p00000000000000bb";
+
+    #[test]
+    fn the_npub_find_reckons_from_is_kept_until_forgotten() {
+        let dir = scratch("find-from");
+        let kept = Kept { dir: Some(dir.clone()) };
+        let npub = "npub19gvc005p4zwlf6qldnd8yvpumyqcn4xkhedjwrfqs43udk27gkmqu9p3yl";
+        assert_eq!(kept.find_from(), None);
+        assert_eq!(kept.keep_find_from(Some(npub)), Ok(dir.join("find.json")));
+        assert_eq!(kept.find_from().as_deref(), Some(npub));
+        kept.keep_find_from(None).unwrap();
+        assert_eq!((kept.find_from(), kept.read("find")), (None, json!({})));
+        // What is no npub is not taken for one.
+        std::fs::write(dir.join("find.json"), r#"{"from": "npub1notone"}"#).unwrap();
+        assert_eq!(kept.find_from(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn what_is_kept_is_its_owners_alone_and_read_again() {

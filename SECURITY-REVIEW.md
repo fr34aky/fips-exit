@@ -410,7 +410,25 @@ IPv4 address derived from the client's fips address.
     of a distant exit's current advert, announced here, is marked too.
     Only interfaces that broadcast are listened on (Linux's
     `/sys/class/net`): not fips's, not a tunnel, not loopback, so the
-    question does not go over the mesh or into an exit.
+    question does not go over the mesh or into an exit. **Follows**
+    (`--from <npub>`, kept in `find.json` as an exit's file is kept: the
+    user's alone) are asked only where an npub was given, and only about
+    confirmed operators. Its contact list and relay list (NIP-65) are
+    asked of the public relays that answered (never of the relay on the
+    mesh), then of six of its own relays at most, from its newest relay
+    list and held to the rules of `--relays` (TLS, or the mesh at the
+    npub's address); then, of one relay after another, the contact lists
+    of the people it follows that name an operator: 1000 authors at most
+    in one question and ten filters, each limited to the lists still to be
+    counted (five an operator), over one connection with ten seconds in
+    all. Messages of 1 MiB at most; no more events are read than the
+    filters' limits add up to. An event counts as an advert does (id,
+    signature), then only as its author's newest, and only from an author
+    it was asked about; the reckoning is `fips_exit_proto::follows`, held
+    to `vectors/follows.json`. A relay can leave lists out, or give an old
+    one that still names the operator, not forge one; what is shown is a
+    count, never *trusted*. Asking tells the relays asked that this
+    address looks for that npub, and whom it follows.
 23. **`check`**, root, raw ICMP sockets: a ping to the exit the daemon
     goes through (the status file's, said beside the config's where they
     differ) over the mesh

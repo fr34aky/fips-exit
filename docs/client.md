@@ -704,7 +704,12 @@ A paid exit counts what all of them use against this node's package.
   (`payd/proto/vectors/mdns.json`); what it carries counts as a relay's
   events do, and such an exit is marked *announced on this network*, which
   proves nothing of where it is. Only interfaces that broadcast are
-  listened on, not fips's or a tunnel. Browsing is
+  listened on, not fips's or a tunnel. With `--from <npub>`, remembered,
+  it asks the public relays that answered, and the user's own, for that
+  npub's contact list and then for those of the people it follows that
+  follow each confirmed operator, five at most each, and says how many do
+  (`fips_exit_proto::follows`; [Web of Trust](web-of-trust.md#follow-distance)).
+  Browsing is
   `mdns-sd`'s, the crate fips finds its own LAN peers with. Its WebSocket client (`tungstenite`) and
   TLS (`rustls` with ring, and the Mozilla roots built in) are
   `fips-exit-pay`'s first dependencies beyond plain HTTP over the mesh,

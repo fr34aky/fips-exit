@@ -114,6 +114,11 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
                                      publish to (a relay on the mesh, and six public ones), or of those
                                      named (`default` among them stands for that list); and those that
                                      announce themselves on this network (mDNS), but with --no-lan
+            --from <npub> | none       your npub, remembered (none forgets it): whether you, and how many
+                                       of those you follow, follow each confirmed operator, as the public
+                                       relays and your own (NIP-65) say; those exits come first. It tells
+                                       those relays that this address looks for that npub
+            --known                    only the exits whose operator you, or those you follow, follow
   sign    <file | -> [--relays \"<url> ...\"]
                                      sign the event `sudo fips-exit operator` prints, in the file (- for
                                      standard input), with Amber or another signer on a phone: it scans
@@ -215,9 +220,11 @@ impl From<Failed> for Stop {
 }
 
 /// The flags there are, and whether each takes a value.
-const FLAGS: [(&str, bool); 23] = [
+const FLAGS: [(&str, bool); 25] = [
     ("--country", true),
     ("--no-lan", false),
+    ("--from", true),
+    ("--known", false),
     ("--relays", true),
     ("--free", false),
     ("--paid", false),
@@ -349,7 +356,8 @@ impl Asked {
             }
             #[cfg(feature = "find")]
             "find" => {
-                let flags = ["--country", "--free", "--paid", "--relays", "--no-lan", "--json"];
+                let flags =
+                    ["--country", "--free", "--paid", "--relays", "--no-lan", "--from", "--known", "--state", "--json"];
                 if let Some(odd) = self.flags.keys().find(|flag| !flags.contains(flag)) {
                     return Err(Stop::Usage(format!("find takes no {odd}")));
                 }
@@ -361,6 +369,12 @@ impl Asked {
                 }
                 if self.value("--country").is_some_and(|code| !find::country_ok(code)) {
                     return usage("--country: a country's two letters, as ISO 3166-1 has them (DE, IE, ...)");
+                }
+                if self.value("--from").is_some_and(|npub| npub != "none" && identity::npub_key(npub).is_none()) {
+                    return usage("--from: your npub (npub1...), or none to forget the one remembered");
+                }
+                if self.value("--from") == Some("none") && self.has("--known") {
+                    return usage("--known: known to whom? --from none forgets the npub it counts from");
                 }
             }
             #[cfg(feature = "sign")]

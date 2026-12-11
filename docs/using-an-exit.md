@@ -386,6 +386,13 @@ anything but `EXIT`.
   reach, is not listed. Its npub, from its operator or another device,
   does as well. Listening says on this network that something here looks
   for exits; `--no-lan` leaves it out.
+- **Who runs an exit, and whether you know them.** Where an exit's
+  operator signed that they run it, `find` shows them. With your own npub
+  (`fips-exit-pay find --from npub1…`, remembered until `--from none`) it
+  says too whether you follow them, and how many of the people you follow
+  do: a follow says interest, not trust. It tells the public relays it
+  asks that this address looks for your npub, and whom you follow
+  ([Follow distance](web-of-trust.md#follow-distance)).
 - **The exit sees your traffic**, as any VPN server does: what is not
   encrypted end to end can be read and changed there, and so can the names
   you look up, unless `DNS` names another resolver.

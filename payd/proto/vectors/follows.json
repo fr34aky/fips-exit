@@ -1,0 +1,212 @@
+{
+ "about": "Follow distance (docs/web-of-trust.md, phase 2): the cases payd/proto's follows module, and every client that reckons it, is held to. What each case expects was written out case by case, not produced by an implementation. A case is the user's key ('me'), the operators asked about, and contact lists as a client took them from relays, their id and signature already checked (keys and ids in lower-case hex; a key here is one digit 64 times). 'distance' is, for each operator, whether the user follows them or is them ('by_you') and how many of the people the user follows do (up to 5, which means 5 or more), or null where the user's own contact list is not among the lists; a user who is the operator is that, and nothing more is counted. 'to_ask' is what the second round still asks: for each operator other than the user with fewer than 5 counted, the people the user follows that are not counted for them, and how many lists are still to be counted.",
+ "cases": [
+  {
+   "case": "the user follows the operator, and so does one they follow",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], ["p", "1111111111111111111111111111111111111111111111111111111111111111"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
+   ],
+   "distance": [{"by_you": true, "by_your_follows": 1}],
+   "to_ask": []
+  },
+  {
+   "case": "two the user follows follow the operator: the third is still to be asked about",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"], ["p", "2222222222222222222222222222222222222222222222222222222222222222"], ["p", "3333333333333333333333333333333333333333333333333333333333333333"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005b", "author": "2222222222222222222222222222222222222222222222222222222222222222", "created_at": 91, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], ["p", "3333333333333333333333333333333333333333333333333333333333333333"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005c", "author": "3333333333333333333333333333333333333333333333333333333333333333", "created_at": 92, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"]]}
+   ],
+   "distance": [{"by_you": false, "by_your_follows": 2}],
+   "to_ask": [{"operator": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "authors": ["3333333333333333333333333333333333333333333333333333333333333333"], "limit": 3}]
+  },
+  {
+   "case": "six follow the operator: five or more, and nothing is still to ask",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"], ["p", "2222222222222222222222222222222222222222222222222222222222222222"], ["p", "3333333333333333333333333333333333333333333333333333333333333333"], ["p", "4444444444444444444444444444444444444444444444444444444444444444"], ["p", "5555555555555555555555555555555555555555555555555555555555555555"], ["p", "6666666666666666666666666666666666666666666666666666666666666666"], ["p", "7777777777777777777777777777777777777777777777777777777777777777"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005b", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 91, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005c", "author": "2222222222222222222222222222222222222222222222222222222222222222", "created_at": 92, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005d", "author": "3333333333333333333333333333333333333333333333333333333333333333", "created_at": 93, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005e", "author": "4444444444444444444444444444444444444444444444444444444444444444", "created_at": 94, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005f", "author": "5555555555555555555555555555555555555555555555555555555555555555", "created_at": 95, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "0000000000000000000000000000000000000000000000000000000000000060", "author": "6666666666666666666666666666666666666666666666666666666666666666", "created_at": 96, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
+   ],
+   "distance": [{"by_you": false, "by_your_follows": 5}],
+   "to_ask": []
+  },
+  {
+   "case": "four follow the operator: one more is to be asked for, of the one left",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"], ["p", "2222222222222222222222222222222222222222222222222222222222222222"], ["p", "3333333333333333333333333333333333333333333333333333333333333333"], ["p", "4444444444444444444444444444444444444444444444444444444444444444"], ["p", "5555555555555555555555555555555555555555555555555555555555555555"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005b", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 91, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005c", "author": "2222222222222222222222222222222222222222222222222222222222222222", "created_at": 92, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005d", "author": "3333333333333333333333333333333333333333333333333333333333333333", "created_at": 93, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005e", "author": "4444444444444444444444444444444444444444444444444444444444444444", "created_at": 94, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
+   ],
+   "distance": [{"by_you": false, "by_your_follows": 4}],
+   "to_ask": [{"operator": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "authors": ["5555555555555555555555555555555555555555555555555555555555555555"], "limit": 1}]
+  },
+  {
+   "case": "only each author's newest list counts: an unfollow, and a follow",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"], ["p", "2222222222222222222222222222222222222222222222222222222222222222"]]},
+    {"id": "0000000000000000000000000000000000000000000000000000000000000050", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 80, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": []},
+    {"id": "0000000000000000000000000000000000000000000000000000000000000050", "author": "2222222222222222222222222222222222222222222222222222222222222222", "created_at": 80, "kind": 3, "tags": []},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "2222222222222222222222222222222222222222222222222222222222222222", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
+   ],
+   "distance": [{"by_you": false, "by_your_follows": 1}],
+   "to_ask": [{"operator": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "authors": ["1111111111111111111111111111111111111111111111111111111111111111"], "limit": 4}]
+  },
+  {
+   "case": "the user's own newest list says whom they follow",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"], ["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000006e", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 110, "kind": 3, "tags": [["p", "2222222222222222222222222222222222222222222222222222222222222222"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "2222222222222222222222222222222222222222222222222222222222222222", "created_at": 90, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"]]}
+   ],
+   "distance": [{"by_you": false, "by_your_follows": 0}],
+   "to_ask": [{"operator": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "authors": ["2222222222222222222222222222222222222222222222222222222222222222"], "limit": 5}]
+  },
+  {
+   "case": "two lists of one author at the same moment: the lower id counts",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"]]},
+    {"id": "2000000000000000000000000000000000000000000000000000000000000000", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": []},
+    {"id": "1000000000000000000000000000000000000000000000000000000000000000", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
+   ],
+   "distance": [{"by_you": false, "by_your_follows": 1}],
+   "to_ask": []
+  },
+  {
+   "case": "a list by someone the user does not follow counts for nothing",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": [["p", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"]]}
+   ],
+   "distance": [{"by_you": false, "by_your_follows": 0}],
+   "to_ask": [{"operator": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "authors": ["1111111111111111111111111111111111111111111111111111111111111111"], "limit": 5}]
+  },
+  {
+   "case": "no list of the user's own: whom they follow is not known",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 10002, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"], ["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
+   ],
+   "distance": [null],
+   "to_ask": []
+  },
+  {
+   "case": "the user is the operator, with no list of their own",
+   "me": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
+   ],
+   "distance": [{"by_you": true, "by_your_follows": 0}],
+   "to_ask": []
+  },
+  {
+   "case": "the user is the operator: nothing more is counted, or asked",
+   "me": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"], ["p", "2222222222222222222222222222222222222222222222222222222222222222"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], ["p", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]]}
+   ],
+   "distance": [{"by_you": true, "by_your_follows": 0}, {"by_you": false, "by_your_follows": 1}],
+   "to_ask": [{"operator": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "authors": ["2222222222222222222222222222222222222222222222222222222222222222"], "limit": 4}]
+  },
+  {
+   "case": "neither the user's list nor the operator's own counts among the people followed",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], ["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], ["p", "1111111111111111111111111111111111111111111111111111111111111111"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], ["p", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": []}
+   ],
+   "distance": [{"by_you": true, "by_your_follows": 0}],
+   "to_ask": [{"operator": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "authors": ["1111111111111111111111111111111111111111111111111111111111111111"], "limit": 5}]
+  },
+  {
+   "case": "only a p tag with a key in lower-case hex follows anyone",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"], ["p", "xyz"], ["p"], ["e", "1111111111111111111111111111111111111111111111111111111111111111"], ["P", "2222222222222222222222222222222222222222222222222222222222222222"], ["p", "33333333333333333333333333333333333333333333333333333333333333330"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "2222222222222222222222222222222222222222222222222222222222222222", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "3333333333333333333333333333333333333333333333333333333333333333", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
+   ],
+   "distance": [{"by_you": false, "by_your_follows": 0}],
+   "to_ask": []
+  },
+  {
+   "case": "a list of another kind is no contact list",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 10000, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
+    {"id": "0000000000000000000000000000000000000000000000000000000000000050", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 80, "kind": 30000, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
+   ],
+   "distance": [{"by_you": false, "by_your_follows": 0}],
+   "to_ask": [{"operator": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "authors": ["1111111111111111111111111111111111111111111111111111111111111111"], "limit": 5}]
+  },
+  {
+   "case": "a key followed twice counts once, and a p tag may say more",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111", "wss://relay.example", "one"], ["p", "1111111111111111111111111111111111111111111111111111111111111111"], ["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "", "op"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "wss://relay.example", "the operator"], ["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
+   ],
+   "distance": [{"by_you": true, "by_your_follows": 1}],
+   "to_ask": []
+  },
+  {
+   "case": "two operators, each counted and asked about alone",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"], ["p", "2222222222222222222222222222222222222222222222222222222222222222"], ["p", "3333333333333333333333333333333333333333333333333333333333333333"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], ["p", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]]},
+    {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "2222222222222222222222222222222222222222222222222222222222222222", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
+   ],
+   "distance": [{"by_you": false, "by_your_follows": 2}, {"by_you": false, "by_your_follows": 1}],
+   "to_ask": [{"operator": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "authors": ["3333333333333333333333333333333333333333333333333333333333333333"], "limit": 3}, {"operator": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "authors": ["2222222222222222222222222222222222222222222222222222222222222222", "3333333333333333333333333333333333333333333333333333333333333333"], "limit": 4}]
+  },
+  {
+   "case": "a user who follows nobody: nothing to ask",
+   "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+   "lists": [
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": []}
+   ],
+   "distance": [{"by_you": false, "by_your_follows": 0}],
+   "to_ask": []
+  }
+ ]
+}

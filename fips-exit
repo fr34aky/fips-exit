@@ -1283,8 +1283,9 @@ def cmd_operator(*args):
         elif note:
             print(f"fips-exit: {note}", file=sys.stderr)
         print(json.dumps(operator_unsigned(exit_key, now, days)))
-        print("fips-exit: sign this event with your own Nostr key (nak, a NIP-46 bunker, Amber, a browser "
-              "extension), and give it back: sudo fips-exit operator <file>, or - to paste it", file=sys.stderr)
+        print("fips-exit: sign this event with your own Nostr key (nak, a NIP-46 bunker, a browser extension; "
+              "with Amber on a phone: fips-exit-pay sign <a file with it>), and give it back: "
+              "sudo fips-exit operator <file>, or - to paste it", file=sys.stderr)
         return
     try:
         if args[0] == "-":

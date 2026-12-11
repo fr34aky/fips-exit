@@ -96,10 +96,11 @@ confirmed until 2027-06-10 12:00 UTC`. Your secret key never goes on the
 exit.
 
 ```sh
-sudo fips-exit operator             # the event to sign: this exit's key, for six months (--days 1 to 366)
-# sign it with nak, a NIP-46 bunker, Amber on a phone or a browser extension, and bring the signed event here
-sudo fips-exit operator signed.json # or: sudo fips-exit operator -   and paste it
-sudo fips-exit advert show          # the advert with your tag, and until when
+sudo fips-exit operator > event.json         # the event to sign: this exit's key, for six months (--days 1 to 366)
+fips-exit-pay sign event.json > signed.json  # with Amber on a phone: scan the QR code it draws, and approve
+# or sign event.json with nak, a NIP-46 bunker or a browser extension, and bring the signed event here
+sudo fips-exit operator signed.json          # or: sudo fips-exit operator -   and paste it
+sudo fips-exit advert show                   # the advert with your tag, and until when
 ```
 
 - What you sign is an ordinary Nostr event: kind 30078, `d` =
@@ -111,6 +112,20 @@ sudo fips-exit advert show          # the advert with your tag, and until when
 - `fips-exit operator` takes back only the event it printed, signed for
   this exit, not with the exit's own key, and in date; it keeps it in
   `/etc/fips-exit/operator.json`. Each advert run checks it again.
+- `fips-exit-pay sign` (`./install.sh client`, or the release's binary)
+  draws a `nostrconnect://` link as a QR code, in the terminal, so it
+  works over SSH as well; on another computer, copy `event.json` there.
+  Amber, or another signer that reads such links (NIP-46), scans it,
+  names the key it signs with, and signs the event when you approve it.
+  The phone and the computer meet at two public relays, relay.primal.net
+  and relay.snort.social (`--relays "<url> ..."` names others), and need
+  not reach each other; what they say is encrypted to the two of them
+  (NIP-44), so a relay learns that two keys spoke, from where, and when.
+  The link's key is made for the one run and forgotten after it, so the
+  connection Amber lists afterwards can do nothing more. What comes back
+  is taken only if it is the event as printed, signed by the key the
+  signer named, and holds as a client checks it; it waits ten minutes
+  for the scan, and five for each answer.
 - It runs out, on purpose. From 30 days before, each advert run says so
   (`advert show`, and the journal of `fips-exit-advert`): sign again
   before then. Once it has run out, or when what is left is shorter than

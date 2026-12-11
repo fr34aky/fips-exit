@@ -200,7 +200,8 @@ The operator's secret key does not go onto the exit. Instead:
    this exit's key, and an expiration 182 days ahead (`--days` from 1 to
    366).
 2. The operator signs it with whatever they sign Nostr events with: `nak`,
-   a NIP-46 bunker, Amber on a phone, a browser extension.
+   a NIP-46 bunker, a browser extension, or Amber on a phone, through the
+   QR code `fips-exit-pay sign` draws.
 3. `fips-exit operator <file>` (or `-` for standard input) takes the signed
    event back and checks it as a client will: the tags and content as
    printed, this exit's key, the dates (*What the operator signs*), the id
@@ -445,8 +446,9 @@ Each has the answer this design assumes until someone says otherwise.
   and any exit can name anyone, a fake one too. Assumed: `p`, with the
   role `operator` and the three fields after it.
 - **Signing from the exit.** `fips-exit operator` could ask a NIP-46
-  bunker itself, which needs NIP-44 encryption in the script. Assumed:
-  printed, and signed elsewhere.
+  bunker itself, which needs NIP-44 encryption in the script. Decided:
+  printed, and signed elsewhere; `fips-exit-pay sign` asks a signer on a
+  phone for it, over Nostr Connect, with NIP-44 in Rust.
 - **The user's npub on the phone.** Typed, or taken from a signer app
   (NIP-55), which phase 3 needs anyway. Assumed: typed, in phase 2.
 - **How far.** Two hops, or a third through the counts? Assumed: two.

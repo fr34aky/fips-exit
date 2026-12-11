@@ -138,11 +138,11 @@ pub fn lan_events(wait: Duration) -> Result<Vec<Value>, String> {
 type Given = Result<Vec<Value>, String>;
 
 /// The relays named, in order and each once, with `default` standing for
-/// [`DEFAULT_RELAYS`] where it is written.
-fn named_relays(text: &str) -> Vec<&str> {
+/// `default` where it is written: [`DEFAULT_RELAYS`], for `find`.
+pub(crate) fn named_relays<'a>(text: &'a str, default: &[&'a str]) -> Vec<&'a str> {
     let mut urls: Vec<&str> = Vec::new();
     for word in text.split(|c: char| c == ',' || c.is_whitespace()).filter(|word| !word.is_empty()) {
-        let words = if word == "default" { DEFAULT_RELAYS.to_vec() } else { vec![word] };
+        let words = if word == "default" { default.to_vec() } else { vec![word] };
         for url in words {
             if !urls.contains(&url) {
                 urls.push(url);
@@ -154,7 +154,7 @@ fn named_relays(text: &str) -> Vec<&str> {
 /// A relay is waited for this long to connect, and this long in all; for
 /// the operators' names, which are not worth a search taking twice as long,
 /// less.
-const CONNECT: Duration = Duration::from_secs(5);
+pub(crate) const CONNECT: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(10);
 const NAMES_WAIT: Duration = Duration::from_secs(4);
 /// Events asked of a relay, and the largest message read from one.
@@ -181,7 +181,7 @@ pub struct Relay {
 
 impl Relay {
     /// What it is, however it was written: two names of one relay are one.
-    fn which(&self) -> (bool, &str, u16, &str) {
+    pub(crate) fn which(&self) -> (bool, &str, u16, &str) {
         (self.tls, &self.host, self.port, &self.path)
     }
 }
@@ -249,7 +249,7 @@ pub struct Event {
     pub content: String,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -258,7 +258,7 @@ fn unhex<const N: usize>(value: &Value) -> Option<[u8; N]> {
     unhex_text(value.as_str()?)
 }
 
-fn unhex_text<const N: usize>(text: &str) -> Option<[u8; N]> {
+pub(crate) fn unhex_text<const N: usize>(text: &str) -> Option<[u8; N]> {
     if text.len() != 2 * N || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return None;
     }
@@ -272,7 +272,7 @@ fn unhex_text<const N: usize>(text: &str) -> Option<[u8; N]> {
 /// The event in `value`, if its id is the hash of what it says (NIP-01's
 /// serialization) and its signature is its author's. `None` for anything
 /// else.
-pub fn verified(secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>, value: &Value) -> Option<Event> {
+pub fn verified<C: secp256k1::Verification>(secp: &secp256k1::Secp256k1<C>, value: &Value) -> Option<Event> {
     let id = unhex::<32>(&value["id"])?;
     let pubkey = unhex::<32>(&value["pubkey"])?;
     let sig = unhex::<64>(&value["sig"])?;
@@ -348,7 +348,7 @@ pub enum RunBy {
 /// Whether the operator's tag in the advert of the exit `exit` holds:
 /// their signature of what they signed for this exit, and their key not
 /// the exit's own.
-pub fn run_by(secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>, exit: &[u8; 32], tag: &OperatorTag) -> RunBy {
+pub fn run_by<C: secp256k1::Verification>(secp: &secp256k1::Secp256k1<C>, exit: &[u8; 32], tag: &OperatorTag) -> RunBy {
     let OperatorTag::Signed(operator) = tag else { return RunBy::NotConfirmed };
     let holds = || {
         let key = unhex_text::<32>(&operator.key).filter(|key| key != exit)?;
@@ -444,13 +444,13 @@ pub fn names(events: &[Event]) -> std::collections::HashMap<[u8; 32], String> {
 }
 
 /// The connection to a relay: plain on the mesh, TLS anywhere else.
-enum Stream {
+pub(crate) enum Stream {
     Plain(TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
 }
 
 impl Stream {
-    fn tcp(&self) -> &TcpStream {
+    pub(crate) fn tcp(&self) -> &TcpStream {
         match self {
             Stream::Plain(tcp) => tcp,
             Stream::Tls(tls) => &tls.sock,
@@ -483,7 +483,7 @@ impl Write for Stream {
     }
 }
 
-fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
@@ -493,22 +493,14 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     Ok(Arc::new(config))
 }
 
-/// The filter adverts are asked for with.
-fn adverts() -> Value {
-    json!({ "kinds": [KIND], "#d": [D_TAG], "limit": MAX_EVENTS })
-}
-
-/// Ask `relay`, at one of `at`, for the events `filter` names, for `wait`
-/// at most: the events it gave, as given. What came before a relay stopped
-/// short counts.
-fn ask(
+/// A WebSocket to `relay`, at one of `at`: connected within [`CONNECT`],
+/// and each read and write of it given `wait`.
+pub(crate) fn open(
     relay: &Relay,
     at: &[SocketAddr],
     tls: &Arc<rustls::ClientConfig>,
-    filter: &Value,
     wait: Duration,
-) -> Result<Vec<Value>, String> {
-    let deadline = Instant::now() + wait;
+) -> Result<tungstenite::WebSocket<Stream>, String> {
     let mut last = String::from("no address");
     let tcp = at
         .iter()
@@ -525,11 +517,84 @@ fn ask(
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));
-    let (mut socket, _) =
+    let (socket, _) =
         tungstenite::client::client_with_config(relay.url.as_str(), stream, Some(config)).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(e) => e.to_string(),
             tungstenite::HandshakeError::Interrupted(_) => "interrupted".to_string(),
         })?;
+    Ok(socket)
+}
+
+/// The filter adverts are asked for with.
+fn adverts() -> Value {
+    json!({ "kinds": [KIND], "#d": [D_TAG], "limit": MAX_EVENTS })
+}
+
+/// The relays `--relays` names, each once, with `default` standing for
+/// `default`; or those of `default`, where it names none.
+pub(crate) fn relays_named(asked: &Asked, default: &[&str]) -> Result<Vec<Relay>, Stop> {
+    let mut relays: Vec<Relay> = Vec::new();
+    for url in named_relays(asked.value("--relays").unwrap_or("default"), default) {
+        let named = relay(url).map_err(Stop::Usage)?;
+        if !relays.iter().any(|known| known.which() == named.which()) {
+            relays.push(named);
+        }
+    }
+    if relays.is_empty() || relays.len() > MAX_RELAYS {
+        return Err(Stop::Usage(format!(
+            "--relays: one to {MAX_RELAYS} relays (default is {} of them)",
+            default.len()
+        )));
+    }
+    Ok(relays)
+}
+
+/// Where each of `relays` is, as this node resolves its name: those that
+/// can be connected to, at what, and why each other cannot be.
+#[allow(clippy::type_complexity)]
+pub(crate) fn located<'r>(
+    relays: &'r [Relay],
+    around: &Around,
+) -> (Vec<(&'r Relay, Vec<SocketAddr>)>, Vec<(String, String)>) {
+    let mut failed: Vec<(String, String)> = Vec::new();
+    let mut asking = Vec::new();
+    for relay in relays.iter() {
+        match (around.resolve)(&relay.host, relay.port) {
+            Ok(at) if !at.is_empty() && relay.tls => asking.push((relay, at)),
+            Ok(at) if !at.is_empty() => {
+                // On the mesh, and so without TLS: only at the address that
+                // follows from the npub, which fips carries to its holder
+                // and to nobody else. Said to be elsewhere, it is not asked.
+                let npub = relay.host.trim_end_matches(".fips");
+                let its = identity::npub_key(npub).map(|key| IpAddr::V6(identity::key_address(&key)));
+                let mesh: Vec<SocketAddr> = at.iter().copied().filter(|at| Some(at.ip()) == its).collect();
+                if mesh.is_empty() {
+                    let said = at.first().map_or(String::new(), |at| at.ip().to_string());
+                    failed
+                        .push((relay.url.clone(), format!("said to be at {said}, not the npub's address: not asked")));
+                } else {
+                    asking.push((relay, mesh));
+                }
+            }
+            Ok(_) => failed.push((relay.url.clone(), "no address".into())),
+            Err(e) => failed.push((relay.url.clone(), e.to_string())),
+        }
+    }
+    (asking, failed)
+}
+
+/// Ask `relay`, at one of `at`, for the events `filter` names, for `wait`
+/// at most: the events it gave, as given. What came before a relay stopped
+/// short counts.
+fn ask(
+    relay: &Relay,
+    at: &[SocketAddr],
+    tls: &Arc<rustls::ClientConfig>,
+    filter: &Value,
+    wait: Duration,
+) -> Result<Vec<Value>, String> {
+    let deadline = Instant::now() + wait;
+    let mut socket = open(relay, at, tls, wait)?;
     let question = json!(["REQ", SUBSCRIPTION, filter]);
     socket.send(Message::text(question.to_string())).map_err(|e| e.to_string())?;
     let mut events = Vec::new();
@@ -605,19 +670,7 @@ fn described(advert: &Advert) -> String {
 
 /// `find [--country CC] [--free | --paid] [--relays "<url> ..."] [--no-lan] [--json]`.
 pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
-    let mut relays: Vec<Relay> = Vec::new();
-    for url in named_relays(asked.value("--relays").unwrap_or("default")) {
-        let named = relay(url).map_err(Stop::Usage)?;
-        if !relays.iter().any(|known| known.which() == named.which()) {
-            relays.push(named);
-        }
-    }
-    if relays.is_empty() || relays.len() > MAX_RELAYS {
-        return Err(Stop::Usage(format!(
-            "--relays: one to {MAX_RELAYS} relays (default is {} of them)",
-            DEFAULT_RELAYS.len()
-        )));
-    }
+    let relays = relays_named(asked, DEFAULT_RELAYS)?;
     let country = asked.value("--country").map(str::to_ascii_uppercase);
     let access = match (asked.has("--free"), asked.has("--paid")) {
         (true, _) => Some(Access::Open),
@@ -626,30 +679,7 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     };
     // Where each is, looked up here and one after the other; then all of
     // them asked at once.
-    let mut failed: Vec<(String, String)> = Vec::new();
-    let mut asking = Vec::new();
-    for relay in relays.iter() {
-        match (around.resolve)(&relay.host, relay.port) {
-            Ok(at) if !at.is_empty() && relay.tls => asking.push((relay, at)),
-            Ok(at) if !at.is_empty() => {
-                // On the mesh, and so without TLS: only at the address that
-                // follows from the npub, which fips carries to its holder
-                // and to nobody else. Said to be elsewhere, it is not asked.
-                let npub = relay.host.trim_end_matches(".fips");
-                let its = identity::npub_key(npub).map(|key| IpAddr::V6(identity::key_address(&key)));
-                let mesh: Vec<SocketAddr> = at.iter().copied().filter(|at| Some(at.ip()) == its).collect();
-                if mesh.is_empty() {
-                    let said = at.first().map_or(String::new(), |at| at.ip().to_string());
-                    failed
-                        .push((relay.url.clone(), format!("said to be at {said}, not the npub's address: not asked")));
-                } else {
-                    asking.push((relay, mesh));
-                }
-            }
-            Ok(_) => failed.push((relay.url.clone(), "no address".into())),
-            Err(e) => failed.push((relay.url.clone(), e.to_string())),
-        }
-    }
+    let (asking, mut failed) = located(&relays, around);
     let tls = tls_config().map_err(Stop::Failed)?;
     // The local network listened to meanwhile.
     let listen = !asked.has("--no-lan");
@@ -1344,10 +1374,10 @@ mod tests {
         // fips-exit-proto holds the list equal to the script's.
         assert!(DEFAULT_RELAYS.iter().all(|url| relay(url).is_ok()) && DEFAULT_RELAYS.len() < MAX_RELAYS);
         assert!(!relay(DEFAULT_RELAYS[0]).unwrap().tls, "the mesh relay first");
-        assert_eq!(named_relays("default"), DEFAULT_RELAYS);
+        assert_eq!(named_relays("default", DEFAULT_RELAYS), DEFAULT_RELAYS);
         let mut mine = vec!["wss://mine.example"];
         mine.extend(DEFAULT_RELAYS);
-        assert_eq!(named_relays("wss://mine.example, default wss://nos.lol default"), mine);
+        assert_eq!(named_relays("wss://mine.example, default wss://nos.lol default", DEFAULT_RELAYS), mine);
     }
 
     #[test]

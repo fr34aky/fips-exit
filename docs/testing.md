@@ -199,7 +199,9 @@ systemd-resolved, and with no fips of its own: the BPF program that
 `fips-exit-client mark-fips` attaches to fips's unit marks every socket of
 a stand-in unit from its creation, beside systemd's own programs and again
 after a restart, and no other unit's; the whole machine's check finds the
-mark there, and finds a fips outside its unit; without the mark the unit
+mark there, and finds a fips outside its unit, but not a copy of
+another program called fips, nor the unit's own program called so by
+another user; without the mark the unit
 does not start; and systemd-resolved sends the machine's names to the
 relay as `up` sets it up, its settings put back afterwards.
 

@@ -492,9 +492,17 @@ IPv4 address derived from the client's fips address.
     it is gone, puts back missing rules and the route into the dummy
     link, and checks
     fips's mark (`fips_marked`: the unit's cgroup from systemd, the program
-    on it by name, and no process called `fips` in this network namespace
-    outside that cgroup and those below it); after two failed checks in a
-    row it takes the routes into the TUN away until the mark is back.
+    on it by name, and no fips in this network namespace outside that
+    cgroup and those below it); after two failed checks in a row it takes
+    the routes into the TUN away until the mark is back. A fips there is a
+    process called `fips` that runs the file the unit runs (its
+    `ExecStart=`, or what the unit's own `fips` runs: the file by its
+    device and inode, not its name or path), as root or as the user the
+    unit's `fips` runs as, real and effective. Not its name alone: any user
+    can start a program called `fips`, a copy of fips, fips itself as that
+    user, or a setuid program by a link of that name, and up to 0.12.0
+    each made the check fail, which took the machine off the internet with
+    the kill switch and sent it around the exit without.
     `up` writes down that it has begun before its first change, so that
     what a failed `up` leaves is kept and taken away like the rest. Uplinks whose
     reverse-path check is strict (`rp_filter` 1, the larger of `all`'s
@@ -1163,7 +1171,9 @@ IPv4 address derived from the client's fips address.
   checks.** Between a fips started outside its unit and the daemon
   noticing, up to ten seconds, fips's own packets go into the tunnel,
   where the daemon drops what comes from fips's ports; they do not leave
-  around it.
+  around it. A fips started by hand from another file than the unit's (a
+  build of one's own), or as a user the unit's fips does not run as, is
+  not noticed at all: its packets go the same way for as long as it runs.
 - **What someone else takes away is put back within five seconds.** Until
   then, after an nftables reload, the guarantee is gone; the rules and
   the route into the dummy link, if left, still hold. With the daemon

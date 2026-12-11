@@ -7,6 +7,17 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Fixed
+
+- The whole machine's mode took any process called `fips` outside fips's
+  unit for a fips whose sockets are not marked: any user of the machine
+  could start one (`cp /bin/sleep ~/fips; ~/fips 1d`), and after two
+  checks the routes into the tunnel were taken away, which with the kill
+  switch took the machine off the internet and without it sent its
+  traffic around the exit. Such a process counts now only where it runs
+  the file fips's unit runs, as root or as the user the unit's fips runs
+  as. Restart `fips-exit-client` after installing.
+
 ## [0.12.0] - 2026-12-11
 
 For fips-ui: what an exit does, said for a program to read. Each run of the

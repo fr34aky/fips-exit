@@ -87,13 +87,29 @@ ok "every socket of a sandboxed unit carries the mark from its creation, beside 
 
 FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact machine::tests::root_fips_marked --test-threads=1 >/dev/null \
   || fail "fips_marked: $(FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact machine::tests::root_fips_marked 2>&1 | tail -20)"
+# Not a fips, though called so: what any user can start, a copy of another
+# program and the stand-in's own program as a user the unit does not run
+# as; and that copy as root. The mark still holds.
+cp /bin/sleep "$dir/fips"
+setpriv --reuid=65533 --regid=65533 --clear-groups "$dir/fips" 60 &
+impostors=$!
+setpriv --reuid=65533 --regid=65533 --clear-groups \
+  python3 -c 'import ctypes, time; ctypes.CDLL(None).prctl(15, b"fips", 0, 0, 0); time.sleep(60)' &
+impostors="$impostors $!"
+"$dir/fips" 60 &
+impostors="$impostors $!"
+sleep 0.3
+[ "$(pgrep -cx fips)" -ge 4 ] || fail "test setup: the processes called fips: $(pgrep -ax fips)"
+FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact machine::tests::root_fips_marked --test-threads=1 >/dev/null \
+  || fail "A PROCESS THAT ONLY CALLS ITSELF FIPS WAS TAKEN FOR ONE: $(FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact machine::tests::root_fips_marked 2>&1 | tail -20)"
+kill $impostors
 python3 -c 'import ctypes, time; ctypes.CDLL(None).prctl(15, b"fips", 0, 0, 0); time.sleep(60)' &
 outside=$!
 sleep 0.3
 FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact machine::tests::root_fips_outside_its_unit --test-threads=1 >/dev/null \
   || fail "a fips outside its unit was not noticed"
 kill $outside
-ok "the whole machine's check finds the mark on the unit, not on others, and a fips outside its unit"
+ok "the whole machine's check finds the mark on the unit, not on others, and a fips outside its unit, not what only calls itself fips"
 
 r=$("$client" mark-fips "$unit" 2>&1) && fail "mark-fips marked the cgroup it was run from: $r"
 echo "$r" | grep -q "not in $unit's cgroup" || fail "mark-fips from a shell: $r"

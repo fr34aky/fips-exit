@@ -19,6 +19,11 @@ its version, and that section becomes the release's notes
   the list that is not a client (written by hand) is skipped and said, as
   the daemon skips it, where the script stopped with a Python traceback;
   `add` and `remove` say which line it is and leave the list as it is.
+- The payment service writes a new wallet's seed whole before it is the
+  seed: a first start that stopped (a crash, power lost) just after making
+  the file could leave it empty, and every start after it then stopped at
+  a seed that is "not a seed of words". Such an empty seed, beside no
+  wallet's file, is made again now.
 
 ## [0.12.0] - 2026-12-11
 

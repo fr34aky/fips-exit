@@ -797,8 +797,12 @@ IPv4 address derived from the client's fips address.
   must never be logged, printed, put in an answer or an error, or sent; a
   seed file that holds something else is not replaced, and its contents not
   repeated; and none is made beside a wallet's file that has lost its own,
-  where it would be taken for the one that is gone. The same for the
-  tokens: one is not written to the log.
+  where it would be taken for the one that is gone. A new one is written
+  whole, 0600 from the start, to `seed.new` and the disk, and only then
+  linked as `seed` (a link fails where a seed is there), so a start that
+  stops leaves the whole seed or none; an empty `seed`, which a start
+  before this could leave, is made again only where no wallet's file is.
+  The same for the tokens: one is not written to the log.
 - **The service asking anyone but its mints.** It has the internet now, to
   reach the mints in `MINTS`, and the host of the Lightning address in
   `SWEEP_TO` when the wallet is sent on; both come from root's config.

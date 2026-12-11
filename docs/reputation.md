@@ -508,14 +508,16 @@ then has to publish again. Nothing of it goes into the mDNS record.
 
 Its write policy, `relay/write-policy.py` here with the job that prunes
 (how to run a relay like it: [Running a relay on the
-mesh](relay-on-the-mesh.md)), took adverts alone before phase 5 (kind 30078, `d` = `fips-exit`, an
-expiration within 31 days, at most 30 tags and 8 KiB). Beside them it now
+mesh](relay-on-the-mesh.md)), took adverts alone before phase 5 (kind
+30078, `d` = `fips-exit`, an expiration within 31 days, at most 30 tags and
+8 KiB). Beside them it now
 takes lists, and its host prunes them (both in place since 2026-12-11):
 
 - kind 30078, `d` = `fips-exit-operator-list`, from any key; the content
-  empty; no tags but `d`, at most one `name` (up to 40 characters) and one
-  `about` (up to 200), and `p` (64 lowercase hex digits, at most 100 of
-  them); at most 110 tags and 16 KiB in all; no expiration needed.
+  empty; no tags but `d`, at most one `name` and one `about` (which clients
+  cut to 40 and 200 characters, as the relay does not), and `p` (64
+  lowercase hex digits, at most 100 of them); at most 110 tags and 16 KiB
+  in all; no expiration needed.
 - **Pruned.** An advert's expiration takes it off: three hours for an
   exit's, at most 31 days by the policy. A list has none, and operator keys
   cost nothing, so lists made up by the thousand would stay for good. A
@@ -530,7 +532,9 @@ takes lists, and its host prunes them (both in place since 2026-12-11):
   could be sent again, by that exit, once the newer one was pruned. The job
   keeps, for each list it deletes, its author, `created_at` and id (a line
   each, kept for good), and the policy refuses a list of that author that
-  is not newer, by the order of *It says* above.
+  is older, by the order of *It says* above. The pruned list itself is
+  taken again: the exits that name its operator carry it once they are
+  back.
 - **What it does not stop.** Exit keys cost nothing either: lists of
   made-up operators, each named by a made-up advert published every day,
   stay. Pruning makes that a cost of sending, not of storing once; a cap

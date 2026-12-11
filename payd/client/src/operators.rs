@@ -400,14 +400,14 @@ fn publish(
             operator::MAX_EXITS
         ))
     })?;
-    // Clients cut a name or a note that is too long; the relay on the mesh
-    // refuses the list, and the exits could not carry it there.
+    // Clients cut a name or a note that is too long: said before anyone
+    // sees it cut.
     for (name, most) in [("name", MAX_NAME), ("about", MAX_ABOUT)] {
         let long = held.tags.iter().find(|tag| tag[0] == name && tag[1].chars().count() > most);
         if let Some(tag) = long {
             return Err(Stop::Failed(format!(
-                "its {name} is {} characters long, of {most} at most: clients would cut it, and the relay on the \
-                 mesh refuses the list. A new one: fips-exit-pay operator <npub> --exits \"<npub> ...\" --{name} ...",
+                "its {name} is {} characters long, of {most} at most: clients would cut it. A new one: \
+                 fips-exit-pay operator <npub> --exits \"<npub> ...\" --{name} ...",
                 tag[1].chars().count()
             )));
         }

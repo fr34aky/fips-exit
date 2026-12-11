@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Deletes, from a relay on the fips mesh run by strfry, every operator's list
 whose author no current exit advert there names, and notes each one it
-deletes in PRUNED, which write-policy.py reads: no list of that author that
-is not newer is taken again (docs/relay-on-the-mesh.md).
+deletes in PRUNED, which write-policy.py reads: no older list of that author
+is taken again (docs/relay-on-the-mesh.md).
 
 An advert is current when it was published in the last day and its
 expiration is still ahead: an exit publishes one every hour, valid for three,

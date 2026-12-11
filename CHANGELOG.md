@@ -29,7 +29,8 @@ its version, and that section becomes the release's notes
 - `fips-exit-pay operator`, for the organization, on any machine: its
   newest list on the relays; with `--exits`, a new list to be signed in any
   Nostr signer, dated after the newest; with `--publish`, a signed list
-  checked as clients check one, refused where a relay has a newer one, and
+  checked as clients check one, refused where its name or note is longer
+  than clients show (40 and 200 characters) or a relay has a newer one, and
   published ([The organization's
   list](docs/being-found.md#the-organizations-list)).
 - A relay on the mesh of one's own: [Running a relay on the

@@ -184,8 +184,9 @@ that does not hold; a relay that cannot be reached, `advert show`, and an
 left is said until it is gone. Beside it, `test/test_relay.py` runs the
 relay on the mesh's write policy as strfry runs it, a line of JSON in and
 out for each event: adverts and lists taken in their form and refused out
-of it, with a reason; a list no newer than one pruned refused; anything
-else taken only from the host's own keys or from strfry itself. And the
+of it, with a reason; a list older than one pruned refused, and that one
+itself taken; anything else taken only from the keys in `authors` or from
+strfry itself. And the
 prune job against a stand-in for strfry: the lists no current advert
 names deleted and noted, the adverts left.
 

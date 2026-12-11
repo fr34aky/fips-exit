@@ -53,18 +53,17 @@ class Policy(unittest.TestCase):
         self.dir.cleanup()
 
     def answers(self, *requests, authors=None):
-        """What the policy answers for `requests` (events, or whole requests)."""
-        policy = POLICY
-        if authors is not None:
-            policy = os.path.join(self.dir.name, "write-policy.py")
-            with open(POLICY) as source, open(policy, "w") as copy:
-                copy.write(source.read().replace("AUTHORS = set()", f"AUTHORS = {set(authors)!r}"))
+        """What the policy answers for `requests` (events, or whole requests),
+        with the keys `authors` in its file of them."""
+        with open(os.path.join(self.dir.name, "authors"), "w") as file:
+            file.write("# the host's own\n" + "".join(f"{key}  # one of them\n" for key in authors or []))
         lines = [json.dumps(r if "type" in r else {"type": "new", "event": r, "receivedAt": 0,
                                                    "sourceType": "IP4", "sourceInfo": "192.0.2.1"})
                  for r in requests]
-        done = subprocess.run([sys.executable, "-I", policy], input="\n".join(lines) + "\n", text=True,
+        done = subprocess.run([sys.executable, "-I", POLICY], input="\n".join(lines) + "\n", text=True,
                               capture_output=True, timeout=20, check=True,
-                              env={**os.environ, "OPERATOR_LISTS_PRUNED": self.pruned})
+                              env={**os.environ, "OPERATOR_LISTS_PRUNED": self.pruned,
+                                   "RELAY_AUTHORS": os.path.join(self.dir.name, "authors")})
         return [json.loads(line) for line in done.stdout.splitlines()]
 
     def verdicts(self, *events, **kw):
@@ -85,33 +84,36 @@ class Policy(unittest.TestCase):
         self.assertTrue(all(a["msg"].startswith("blocked: ") for a in answers), answers)
 
     def test_an_operators_list_is_taken_in_its_form(self):
-        self.assertEqual(self.verdicts(operator_list(), operator_list(name="x" * 40, exits=[EXIT, OTHER]),
-                                       operator_list(name="", exits=[]),
+        # A name or a note too long is cut by clients, so taken here.
+        long_about = operator_list()
+        long_about["tags"].append(["about", "é" * 201])
+        self.assertEqual(self.verdicts(operator_list(), operator_list(name="x" * 41, exits=[EXIT, OTHER]),
+                                       operator_list(name="", exits=[]), long_about,
                                        operator_list(exits=["%064x" % n for n in range(100)])),
-                         ["accept"] * 4)
+                         ["accept"] * 5)
         two_d = operator_list()
         two_d["tags"].append(["d", "fips-exit-operator-list"])
         other_tag = operator_list()
         other_tag["tags"].append(["t", "x"])
         three_words = operator_list()
         three_words["tags"].append(["p", EXIT, "wss://relay.example"])
-        refused = [operator_list(name="x" * 41), operator_list(exits=["0A" * 32]),
+        two_names = operator_list()
+        two_names["tags"].append(["name", "Another"])
+        refused = [two_names, operator_list(exits=["0A" * 32]),
                    operator_list(exits=["%064x" % n for n in range(101)]), operator_list(content="hello"),
                    operator_list(created_at=int(time.time()) + 3600), two_d, other_tag, three_words]
-        about = operator_list()
-        about["tags"].append(["about", "é" * 201])
-        refused.append(about)
         self.assertEqual(self.verdicts(*refused), ["reject"] * len(refused))
 
-    def test_a_list_no_newer_than_one_pruned_is_refused(self):
+    def test_a_list_older_than_one_pruned_is_refused_and_that_one_taken_again(self):
         at = int(time.time()) - 3600
         with open(self.pruned, "w") as record:
-            record.write(f"{OPERATOR} {at} {'55' * 32}\njunk\n{OTHER} {at - 10} {'66' * 32}\n")
-        self.assertEqual(
-            self.verdicts(operator_list(created_at=at - 1), operator_list(created_at=at, id="66" * 32),
-                          operator_list(created_at=at, id="44" * 32), operator_list(created_at=at + 1),
-                          operator_list(pubkey=OTHER, created_at=at - 5)),
-            ["reject", "reject", "accept", "accept", "accept"])
+            record.write(f"{OPERATOR} {at} {'55' * 32}\njunk\n{OTHER} {at - 10} {'66' * 32}\n"
+                         f"{OPERATOR} {at - 100} {'77' * 32}\n")
+        answers = self.answers(operator_list(created_at=at - 1), operator_list(created_at=at, id="66" * 32),
+                               operator_list(created_at=at, id="55" * 32), operator_list(created_at=at, id="44" * 32),
+                               operator_list(created_at=at + 1), operator_list(pubkey=OTHER, created_at=at - 5))
+        self.assertEqual([a["action"] for a in answers], ["reject", "reject", "accept", "accept", "accept", "accept"])
+        self.assertEqual(answers[0]["msg"], "blocked: an operator's list older than one pruned here")
 
     def test_anything_else_only_from_the_hosts_authors_or_strfry_itself(self):
         note = event(OTHER, [], kind=1, content="hello")
@@ -119,6 +121,30 @@ class Policy(unittest.TestCase):
         self.assertEqual(self.verdicts(note, authors=[OTHER]), ["accept"])
         imported = {"type": "new", "event": note, "receivedAt": 0, "sourceType": "Import", "sourceInfo": ""}
         self.assertEqual(self.verdicts(imported), ["accept"])
+
+    def test_the_authors_file_is_read_again_when_it_changes(self):
+        authors = os.path.join(self.dir.name, "authors")
+        policy = subprocess.Popen([sys.executable, "-I", POLICY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  text=True, env={**os.environ, "RELAY_AUTHORS": authors,
+                                                  "OPERATOR_LISTS_PRUNED": self.pruned})
+        try:
+            def ask(e):
+                policy.stdin.write(json.dumps({"type": "new", "event": e, "sourceType": "IP6"}) + "\n")
+                policy.stdin.flush()
+                return json.loads(policy.stdout.readline())["action"]
+            note = event(OTHER, [], kind=1, content="hello")
+            self.assertEqual(ask(note), "reject", "no file: nobody's")
+            with open(authors, "w") as file:
+                file.write(OTHER + "\n")
+            self.assertEqual(ask(note), "accept")
+            with open(authors, "w") as file:
+                file.write("")
+            os.utime(authors, (time.time() + 5, time.time() + 5))
+            self.assertEqual(ask(note), "reject")
+        finally:
+            policy.stdin.close()
+            policy.wait(timeout=20)
+            policy.stdout.close()
 
     def test_every_new_event_is_answered_and_nothing_else(self):
         broken = advert()

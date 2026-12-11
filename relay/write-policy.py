@@ -10,14 +10,17 @@ exits and clients need, and nothing else from strangers:
   more than ten minutes ahead, at most 30 tags and 8 KiB of them.
 - An operator's list of its exits: kind 30078, `d` =
   `fips-exit-operator-list`, from any key; its content empty, not dated
-  more than ten minutes ahead, one `d`, at most one `name` (40 characters)
-  and one `about` (200), at most 100 exits as `p` tags of 64 lowercase hex
-  digits, no other tag, at most 110 tags and 16 KiB of them; and newer than
-  any list of the same author that prune-operator-lists deleted.
+  more than ten minutes ahead, one `d`, at most one `name` and one `about`
+  (which clients cut to 40 and 200 characters), at most 100 exits as `p`
+  tags of 64 lowercase hex digits, no other tag, at most 110 tags and
+  16 KiB of them; and not older than a list of the same author that
+  prune-operator-lists deleted (that list itself is taken again: its exits
+  carry it once they are back).
 
-Besides those, what the host chooses: every event of the authors in
-AUTHORS, and what strfry itself brings in (`strfry import`, `stream`,
-`router` and `sync`). Everything else is refused, with a reason.
+Besides those, what the host chooses: every event of the keys in the file
+`authors` beside this one (hex, one a line), and what strfry itself brings
+in (`strfry import`, `stream`, `router` and `sync`). Everything else is
+refused, with a reason.
 
 The checks are fips-exit's own (payd/proto: `Advert::read`, `operator`),
 as loose as a client's where a client would cut instead of refuse; strfry
@@ -30,18 +33,17 @@ import re
 import sys
 import time
 
-# Hex keys whose events this relay takes, whatever they are: the host's own,
-# for instance. Empty: none.
-AUTHORS = set()
-
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Hex keys whose events this relay takes, whatever they are, one a line (`#`
+# begins a comment): the host's own, for instance. No file: none.
+AUTHORS = os.environ.get("RELAY_AUTHORS", os.path.join(HERE, "authors"))
 # What strfry brings in itself, on the host's command, rather than a client.
 OWN_SOURCES = {"Import", "Stream", "Sync"}
 
 # Written by prune-operator-lists: a line for each list it deleted,
 # "<author> <created_at> <id>". Beside this file: `start` mounts the folder
 # that holds both into the container.
-PRUNED = os.environ.get("OPERATOR_LISTS_PRUNED",
-                        os.path.join(os.path.dirname(os.path.abspath(__file__)), "operator-lists-pruned"))
+PRUNED = os.environ.get("OPERATOR_LISTS_PRUNED", os.path.join(HERE, "operator-lists-pruned"))
 
 KIND = 30078
 ADVERT = "fips-exit"
@@ -57,30 +59,38 @@ def newer(a, b):
     return a[0] > b[0] or (a[0] == b[0] and a[1] < b[1])
 
 
-_pruned, _pruned_mtime = {}, None
+_read = {}
 
 
-def pruned():
-    """author -> (created_at, id) of the newest of its lists that was
-    pruned, read again whenever the file changes."""
-    global _pruned, _pruned_mtime
+def read(path, parse):
+    """`parse` of the file's lines, read again whenever the file changes;
+    `parse` of none while there is no file."""
     try:
-        mtime = os.stat(PRUNED).st_mtime
+        mtime = os.stat(path).st_mtime
     except OSError:
-        return {}
-    if mtime != _pruned_mtime:
-        table = {}
-        with open(PRUNED) as file:
-            for line in file:
-                words = line.split()
-                try:
-                    author, gone = words[0], (int(words[1]), words[2])
-                except (IndexError, ValueError):
-                    continue
-                if author not in table or newer(gone, table[author]):
-                    table[author] = gone
-        _pruned, _pruned_mtime = table, mtime
-    return _pruned
+        return parse([])
+    if path not in _read or _read[path][0] != mtime:
+        with open(path) as file:
+            _read[path] = (mtime, parse(file))
+    return _read[path][1]
+
+
+def pruned_of(lines):
+    """author -> (created_at, id) of the newest of its lists that was pruned."""
+    table = {}
+    for line in lines:
+        words = line.split()
+        try:
+            author, gone = words[0], (int(words[1]), words[2])
+        except (IndexError, ValueError):
+            continue
+        if author not in table or newer(gone, table[author]):
+            table[author] = gone
+    return table
+
+
+def authors_of(lines):
+    return {key for line in lines for key in line.split("#", 1)[0].split() if HEX64.fullmatch(key)}
 
 
 def marked(event):
@@ -128,21 +138,20 @@ def operator_list(event, now):
             return "an operator's list has d, name, about and p tags alone, each with one value"
         count[tag[0]] += 1
         name, value = tag
-        if ((name == "d" and value != LIST) or (name == "name" and len(value) > 40)
-                or (name == "about" and len(value) > 200) or (name == "p" and not HEX64.fullmatch(value))):
+        if (name == "d" and value != LIST) or (name == "p" and not HEX64.fullmatch(value)):
             return f"an operator's list: its {name} is not as it is to be"
     if count["d"] != 1 or count["name"] > 1 or count["about"] > 1 or count["p"] > 100:
         return "an operator's list: one d, a name and an about at most, 100 exits at most"
-    gone = pruned().get(event["pubkey"])
-    if gone is not None and not newer((event["created_at"], event["id"]), gone):
-        return "an operator's list no newer than one pruned here"
+    gone = read(PRUNED, pruned_of).get(event["pubkey"])
+    if gone is not None and newer(gone, (event["created_at"], event["id"])):
+        return "an operator's list older than one pruned here"
     return None
 
 
 def decide(request, now):
     """("accept" or "reject", the reason) for a new event."""
     event = request["event"]
-    if event["pubkey"] in AUTHORS or request.get("sourceType") in OWN_SOURCES:
+    if request.get("sourceType") in OWN_SOURCES or event["pubkey"] in read(AUTHORS, authors_of):
         return "accept", ""
     d = marked(event)
     why = advert(event, now) if d == ADVERT else operator_list(event, now) if d == LIST else (

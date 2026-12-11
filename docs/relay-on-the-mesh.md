@@ -21,7 +21,8 @@ from strangers.
 
 ```sh
 git clone https://github.com/fr34aky/fips-exit
-sudo cp -r fips-exit/relay /opt/fips-relay
+sudo mkdir -p /opt/fips-relay
+sudo cp fips-exit/relay/* /opt/fips-relay/
 ```
 
 They are all in `/opt/fips-relay`, and the steps below expect them there:
@@ -104,26 +105,33 @@ event as a client reads it, and refuses the rest with its reason:
   expiration within 31 days, at most 30 tags and 8 KiB. They go when they
   expire, three hours after an exit stops.
 - **Operators' lists:** kind 30078, `d` = `fips-exit-operator-list`, an
-  empty content, at most one `name` (40 characters) and one `about` (200),
-  at most 100 exits as `p` tags, nothing else. Once a day the prune job
-  deletes the lists that no current advert names, and notes them in
+  empty content, at most one `name` and one `about`, at most 100 exits as
+  `p` tags, nothing else. Once a day the prune job deletes the lists that
+  no current advert names, and notes them in
   `/opt/fips-relay/operator-lists-pruned`, so that the policy refuses an
-  older copy of one sent again. Why, in
+  older list of the same operator sent again. Why, in
   [the design](reputation.md#the-relay-on-the-mesh).
 
-To have it take everything from keys of your own as well, put their hex in
-`AUTHORS` at the top of `/opt/fips-relay/write-policy.py`, and restart it:
-`sudo systemctl restart fips-relay`.
+To have it take everything from keys of your own as well, put them in
+`/opt/fips-relay/authors`, in hex, one a line. It is read again when it
+changes, and updating leaves it alone.
 
 ## Keeping it up to date
 
 ```sh
-cd fips-exit && git pull
-sudo cp relay/start relay/write-policy.py relay/prune-operator-lists /opt/fips-relay/
+git -C fips-exit pull
+sudo cp fips-exit/relay/* /opt/fips-relay/
+```
+
+Then steps 2 and 3 again, which put the firewall rule and the units in
+place anew, and:
+
+```sh
 sudo systemctl restart fips-relay
 ```
 
-strfry's version is the image's tag in `start`.
+strfry's version is the image's tag in `start`. What the relay holds, the
+pruned lists' record and `authors` stay as they are.
 
 ## When something is wrong
 

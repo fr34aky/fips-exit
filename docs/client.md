@@ -275,7 +275,8 @@ The same on every system, except where said.
   `HISTORY` in the config, empty to keep none.
 - **Signals**: SIGHUP reads the exit from the config again, so another exit
   can be chosen without taking the TUN down. SIGTERM and SIGINT end the
-  session under way, into the history, and stop the daemon.
+  session under way, into the history, and stop the daemon, also while it
+  still waits for fips at its start.
 
 It runs as root, with libc as its only dependency, as `fips-exitd` does:
 it needs raw sockets and a TUN, and moves nothing but packets.

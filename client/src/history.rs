@@ -50,8 +50,16 @@ const PEAK_OVER: Duration = Duration::from_secs(9);
 const PEAK_KEPT: Duration = Duration::from_secs(12);
 const PEAK_LEAST: u64 = 1_000_000;
 /// A drop: packets went to the exit this long and none came back, after
-/// some had.
+/// some had; and in that time a question to its resolver went unanswered,
+/// or this many packets did. One connection that gets no answer, to a host
+/// that is down, sends far fewer (a SYN and its few retries): that is not
+/// the exit's.
 const DROP_AFTER: Duration = Duration::from_secs(20);
+const DROP_PACKETS: u64 = 20;
+/// Between two looks, more than this by the wall clock is a sleep (the
+/// monotonic clock stops while the machine is suspended): no drop is
+/// counted across it, as the mesh comes back after one.
+const ASLEEP: u64 = 15;
 
 /// One session, as it is written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,27 +162,43 @@ pub(crate) struct History {
 }
 
 impl History {
-    /// What `path` holds already; nothing kept where `path` is none.
+    /// What `path` holds already; nothing kept where `path` is none. A file
+    /// that is there and cannot be read is left as it is, and nothing is
+    /// kept this time, rather than written over with this run's sessions
+    /// alone; a line that does not read (a byte gone wrong) is passed over.
     pub fn load(path: Option<String>, every: u64) -> History {
-        let done = path
-            .as_deref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map(|text| {
-                text.lines()
+        let every = Duration::from_secs(every);
+        let (path, done) = match path.as_deref().map(std::fs::read) {
+            None => (None, Vec::new()),
+            Some(Ok(bytes)) => {
+                let lines = String::from_utf8_lossy(&bytes)
+                    .lines()
                     .map(str::trim)
                     .filter(|l| !l.is_empty() && !l.starts_with('#'))
                     .filter_map(Line::read)
-                    .collect()
-            })
-            .unwrap_or_default();
-        History { path, every: Duration::from_secs(every), done: Mutex::new(done) }
+                    .collect();
+                (path, lines)
+            }
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => (path, Vec::new()),
+            Some(Err(e)) => {
+                eprintln!(
+                    "fips-exit-client: {}: {e}: no history is kept until the daemon is started again",
+                    path.unwrap_or_default()
+                );
+                (None, Vec::new())
+            }
+        };
+        History { path, every, done: Mutex::new(done) }
     }
 
-    /// The file written again, with `current`, the session under way, as it
-    /// stands. Nothing where no file is kept.
-    pub fn write(&self, current: Option<&Session>, now: u64) -> std::io::Result<()> {
+    /// The file written again, with the session under way as `current` says
+    /// it stands; `current` asked with the history held, so that what it
+    /// says cannot cross a session's end (`end_with`). Nothing where no file
+    /// is kept.
+    pub fn write_with(&self, now: u64, current: impl FnOnce() -> Option<Session>) -> std::io::Result<()> {
         let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
-        self.write_held(&done, current, now)
+        let current = current();
+        self.write_held(&done, current.as_ref(), now)
     }
 
     /// The file written again, of `done` and `current`: with `done`'s lock
@@ -193,7 +217,11 @@ impl History {
         if let Some(dir) = path.parent() {
             std::fs::DirBuilder::new().recursive(true).mode(0o755).create(dir)?;
         }
-        let new = path.with_extension(format!("new.{}", std::process::id()));
+        // One name: one write at a time (the lock), and one left by a write
+        // that died is written over by the next, not left beside it.
+        let mut new = path.as_os_str().to_owned();
+        new.push(".new");
+        let new = std::path::PathBuf::from(new);
         let written = (|| {
             let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o644).open(&new)?;
             out.set_permissions(std::fs::Permissions::from_mode(0o644))?;
@@ -207,11 +235,13 @@ impl History {
         written
     }
 
-    /// A session that ended: kept, and the file written.
-    pub fn end(&self, session: Option<Session>, now: u64) -> std::io::Result<()> {
+    /// A session that ended, as `ended` says, asked with the history held
+    /// (and anything it changes changed meanwhile, the exit and the counts):
+    /// kept, and the file written.
+    pub fn end_with(&self, now: u64, ended: impl FnOnce() -> Option<Session>) -> std::io::Result<()> {
         let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(session) = &session {
-            done.push(Line::of(session));
+        if let Some(session) = ended() {
+            done.push(Line::of(&session));
             let all = std::mem::take(&mut *done);
             *done = kept(all, now);
         }
@@ -242,42 +272,57 @@ pub(crate) fn latency_of(counts: &[u32]) -> Option<u64> {
 #[derive(Default)]
 pub(crate) struct Sampler {
     epoch: u64,
-    last: Option<(Instant, [u64; 4])>,
+    last: Option<(Instant, u64, [u64; 4])>,
     window: VecDeque<(Instant, u64)>,
-    /// Since when packets went to the exit and none came back.
-    sending_since: Option<Instant>,
+    /// Since when packets went to the exit and none came back, and how many
+    /// packets and questions went meanwhile.
+    stalled: Option<(Instant, u64, u64)>,
     in_drop: bool,
 }
 
 impl Sampler {
-    pub fn tick(&mut self, c: &Counters, now: Instant) {
+    /// A look, at `now` (monotonic) and `wall` (unix seconds).
+    pub fn tick(&mut self, c: &Counters, now: Instant, wall: u64) {
         let epoch = c.epoch.load(Ordering::Relaxed);
         if epoch != self.epoch {
             *self = Sampler { epoch, ..Sampler::default() };
         }
+        // What is added below belongs to this session: a change of exit
+        // meanwhile (`Counters::reset`, which counts the epoch first) and
+        // it is not added.
+        let ours = || c.epoch.load(Ordering::Relaxed) == epoch;
         let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
-        // Packets to the exit, from it; questions to its resolver, answers.
-        let counts =
-            [load(&c.to_exit_packets), load(&c.from_exit_packets), load(&c.relay_queries), load(&c.relay_answers)];
+        // Packets to the exit (sent or tried), from it; questions to its
+        // resolver, answers.
+        let counts = [
+            load(&c.to_exit_packets) + load(&c.send_failed),
+            load(&c.from_exit_packets),
+            load(&c.relay_queries),
+            load(&c.relay_answers),
+        ];
         let from_bytes = load(&c.from_exit_bytes);
-        if let Some((then, before)) = self.last {
-            let sent = counts[0] > before[0] || counts[2] > before[2];
-            let got = counts[1] > before[1] || counts[3] > before[3];
-            if sent || got {
+        if let Some((then, then_wall, before)) = self.last {
+            let packets = counts[0].saturating_sub(before[0]);
+            let questions = counts[2].saturating_sub(before[2]);
+            let (sent, got) = (packets + questions > 0, counts[1] > before[1] || counts[3] > before[3]);
+            if (sent || got) && ours() {
                 c.active_secs.fetch_add(now.duration_since(then).as_secs_f64().round() as u64, Ordering::Relaxed);
             }
-            if got {
-                (self.sending_since, self.in_drop) = (None, false);
+            if got || wall.saturating_sub(then_wall) > ASLEEP {
+                (self.stalled, self.in_drop) = (None, false);
             } else if sent {
-                let since = *self.sending_since.get_or_insert(then);
+                let (since, stalled_packets, stalled_questions) = self.stalled.get_or_insert((then, 0, 0));
+                *stalled_packets += packets;
+                *stalled_questions += questions;
                 let reached = load(&c.first_from_ms) != 0;
-                if reached && !self.in_drop && now.duration_since(since) >= DROP_AFTER {
+                let telling = *stalled_questions > 0 || *stalled_packets >= DROP_PACKETS;
+                if reached && telling && !self.in_drop && now.duration_since(*since) >= DROP_AFTER && ours() {
                     c.drops.fetch_add(1, Ordering::Relaxed);
                     self.in_drop = true;
                 }
             }
         }
-        self.last = Some((now, counts));
+        self.last = Some((now, wall, counts));
         self.window.push_back((now, from_bytes));
         while self.window.front().is_some_and(|(at, _)| now.duration_since(*at) > PEAK_KEPT) {
             self.window.pop_front();
@@ -285,7 +330,7 @@ impl Sampler {
         if let Some(&(at, bytes)) = self.window.front() {
             let over = now.duration_since(at);
             let came = from_bytes.saturating_sub(bytes);
-            if over >= PEAK_OVER && came > PEAK_LEAST {
+            if over >= PEAK_OVER && came > PEAK_LEAST && ours() {
                 let bps = (came as f64 * 8.0 / over.as_secs_f64()) as u64;
                 c.peak_bps.fetch_max(bps, Ordering::Relaxed);
             }
@@ -296,6 +341,9 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unix seconds, for the sampler's wall clock.
+    const WALL: u64 = 1_800_000_000;
 
     fn session(start: u64, exit: &str) -> Session {
         Session {
@@ -361,32 +409,44 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fips-exit-client-history-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sub/history");
-        let history = History::load(Some(path.to_string_lossy().into_owned()), EVERY);
+        let named = || Some(path.to_string_lossy().into_owned());
+        let history = History::load(named(), EVERY);
         let now = 1_800_000_000;
-        history.end(Some(session(now - 100, "fd00::1")), now).unwrap();
-        history
-            .write(
-                Some(&session(now - 30, "FD00:0::2".parse::<std::net::Ipv6Addr>().unwrap().to_string().as_str())),
-                now,
-            )
-            .unwrap();
+        history.end_with(now, || Some(session(now - 100, "fd00::1"))).unwrap();
+        let under_way = session(now - 30, &"FD00:0::2".parse::<std::net::Ipv6Addr>().unwrap().to_string());
+        history.write_with(now, || Some(under_way.clone())).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with(HEADER));
         assert_eq!(text.lines().count(), 3, "{text}");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o644);
+        assert!(!dir.join("sub/history.new").exists(), "nothing left beside it");
         // What is under way is written, not kept as ended: it is written
         // again as it stands.
-        let again = History::load(Some(path.to_string_lossy().into_owned()), EVERY);
+        let again = History::load(named(), EVERY);
         assert_eq!(again.done.lock().unwrap().len(), 2, "a daemon that died finds the one under way");
-        history.end(None, now).unwrap();
+        history.end_with(now, || None).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        // A byte gone wrong costs its line, not the rest.
+        let mut bytes = format!("{HEADER}{}\n", Line::of(&session(now - 100, "fd00::1")).text).into_bytes();
+        bytes.extend_from_slice(b"start=1 end=2 exit=fd00::\xff reached=1\n");
+        std::fs::write(&path, &bytes).unwrap();
+        let read = History::load(named(), EVERY);
+        let read = read.done.lock().unwrap();
+        assert_eq!((read.len(), read[0].exit.as_str()), (1, "fd00::1"), "the other line is read");
+        // A file that cannot be read at all is left as it is, and nothing
+        // is kept: it is not written over.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let unreadable = History::load(named(), EVERY);
+        unreadable.end_with(now, || Some(session(now - 10, "fd00::3"))).unwrap();
+        assert!(path.is_dir() && unreadable.path.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn nothing_is_written_where_none_is_kept() {
         let history = History::load(None, EVERY);
-        history.end(Some(session(10, "fd00::1")), 100).unwrap();
+        history.end_with(100, || Some(session(10, "fd00::1"))).unwrap();
     }
 
     #[test]
@@ -408,37 +468,76 @@ mod tests {
         let c = Counters::default();
         let mut sampler = Sampler::default();
         let t0 = Instant::now();
-        let at = |s: u64| t0 + Duration::from_secs(s);
-        sampler.tick(&c, at(0));
+        let mut tick = |s: u64| sampler.tick(&c, t0 + Duration::from_secs(s), WALL + s);
+        tick(0);
         // 3 s of sending and getting, 4 MB in 9 s: a speed.
         for s in [3, 6, 9] {
             c.to_exit_packets.fetch_add(10, Ordering::Relaxed);
             c.from_exit_packets.fetch_add(10, Ordering::Relaxed);
             c.from_exit_bytes.fetch_add(1_333_334, Ordering::Relaxed);
             c.first_from_ms.store(1, Ordering::Relaxed);
-            sampler.tick(&c, at(s));
+            tick(s);
         }
         assert_eq!(c.active_secs.load(Ordering::Relaxed), 9);
         let bps = c.peak_bps.load(Ordering::Relaxed);
         assert!((3_500_000..=3_600_000).contains(&bps), "{bps}");
-        // Sending, nothing back: a drop once 20 s have passed, and only one.
-        for s in (12..=45).step_by(3) {
-            c.to_exit_packets.fetch_add(1, Ordering::Relaxed);
-            sampler.tick(&c, at(s));
+        // Packets to the exit, nothing back: a drop once 20 s have passed
+        // and 20 packets gone, and only one.
+        for s in (12..=60).step_by(3) {
+            c.to_exit_packets.fetch_add(2, Ordering::Relaxed);
+            tick(s);
         }
         assert_eq!(c.drops.load(Ordering::Relaxed), 1);
-        // Something back, then nothing again: another.
+        // Something back, then a question unanswered for 20 s: another.
         c.from_exit_packets.fetch_add(1, Ordering::Relaxed);
-        sampler.tick(&c, at(48));
-        for s in (51..=75).step_by(3) {
-            c.relay_queries.fetch_add(1, Ordering::Relaxed);
-            sampler.tick(&c, at(s));
+        tick(63);
+        for s in (66..=90).step_by(3) {
+            if s == 66 {
+                c.relay_queries.fetch_add(1, Ordering::Relaxed);
+            }
+            c.to_exit_packets.fetch_add(1, Ordering::Relaxed);
+            tick(s);
         }
-        assert_eq!(c.drops.load(Ordering::Relaxed), 2, "questions to the resolver count as sending");
+        assert_eq!(c.drops.load(Ordering::Relaxed), 2, "an unanswered question tells");
+        // Sends that fail count as sent.
+        c.from_exit_packets.fetch_add(1, Ordering::Relaxed);
+        tick(93);
+        for s in (96..=126).step_by(3) {
+            c.send_failed.fetch_add(3, Ordering::Relaxed);
+            tick(s);
+        }
+        assert_eq!(c.drops.load(Ordering::Relaxed), 3, "failed sends tell");
         // Nothing sent: no time counted.
         let time = c.active_secs.load(Ordering::Relaxed);
-        sampler.tick(&c, at(78));
+        tick(129);
         assert_eq!(c.active_secs.load(Ordering::Relaxed), time);
+    }
+
+    #[test]
+    fn one_connection_unanswered_or_a_sleep_is_no_drop() {
+        let c = Counters::default();
+        let mut sampler = Sampler::default();
+        let t0 = Instant::now();
+        c.first_from_ms.store(1, Ordering::Relaxed);
+        sampler.tick(&c, t0, WALL);
+        // A connection to a host that is down: its SYN and a few retries.
+        for s in (3..=60).step_by(3) {
+            if s % 9 == 0 {
+                c.to_exit_packets.fetch_add(1, Ordering::Relaxed);
+            }
+            sampler.tick(&c, t0 + Duration::from_secs(s), WALL + s);
+        }
+        assert_eq!(c.drops.load(Ordering::Relaxed), 0, "a lone connection unanswered is not the exit's");
+        // Much sent, but across a sleep of the machine's: the monotonic
+        // clock stopped, the wall clock did not.
+        c.from_exit_packets.fetch_add(1, Ordering::Relaxed);
+        sampler.tick(&c, t0 + Duration::from_secs(63), WALL + 63);
+        for (n, s) in (66..=84).step_by(3).enumerate() {
+            c.to_exit_packets.fetch_add(10, Ordering::Relaxed);
+            let wall = if n >= 3 { WALL + s + 3600 } else { WALL + s };
+            sampler.tick(&c, t0 + Duration::from_secs(s), wall);
+        }
+        assert_eq!(c.drops.load(Ordering::Relaxed), 0, "a sleep is no drop");
     }
 
     #[test]
@@ -447,8 +546,8 @@ mod tests {
         let mut sampler = Sampler::default();
         let t0 = Instant::now();
         for s in (0..=60).step_by(3) {
-            c.to_exit_packets.fetch_add(1, Ordering::Relaxed);
-            sampler.tick(&c, t0 + Duration::from_secs(s));
+            c.to_exit_packets.fetch_add(10, Ordering::Relaxed);
+            sampler.tick(&c, t0 + Duration::from_secs(s), WALL + s);
         }
         assert_eq!(c.drops.load(Ordering::Relaxed), 0, "not reached is not a drop");
     }

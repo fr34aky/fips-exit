@@ -88,12 +88,15 @@ session in which this node sent nothing either way is not kept.
 | Connect time | From the first packet or question to the exit to the first back. |
 | Latency | The lowest tenth of the times the exit's resolver took to answer through the relay, in ms: mostly its cache, so mostly the way there and back. Only with `DNS=exit`, the relay's; none when nothing was asked. |
 | Speed | The most bytes that came from the exit in about 10 s (the daemon looks every 3 s, over 9 to 12 s), in Mbit/s: what it gave when much was asked of it. None when none of those held more than 1 MB. |
-| Drops | Times when packets went to the exit for 20 s and none came back, after some had. |
+| Drops | Times when packets went to the exit for 20 s and none came back, after some had, and in that time a question to its resolver went unanswered or 20 packets did: one connection to a host that is down sends a few, and is not the exit's. Not across a sleep of the machine's (its wall clock jumped), after which the mesh comes back. What this node's own network lost counts too: the daemon cannot tell it apart. |
 | Length | How long the session carried traffic, and the bytes each way. |
 
 - The fips address follows from the npub, so `find` matches an exit it
   found to its history either way, and an exit named in the config by its
   address alone has one too.
+- A packet or a question counts as sent to the exit when the daemon tried
+  to send it: a session whose sends all failed, the exit gone from the
+  mesh, did not reach it.
 - **Where:** `/var/lib/fips-exit-client/history`, written by the daemon
   when a session ends (a change of exit, SIGTERM), and every hour of a long
   one, whole and renamed into place. One session a line of `key=value`

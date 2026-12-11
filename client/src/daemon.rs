@@ -199,7 +199,7 @@ pub(crate) struct Counters {
     tun_not_ours: AtomicU64,
     tun_link_local: AtomicU64,
     tun_fips_port: AtomicU64,
-    send_failed: AtomicU64,
+    pub(crate) send_failed: AtomicU64,
     /// Whether the last send failed: a failure is said once each time sends
     /// start failing, not once ever.
     send_failing: AtomicBool,
@@ -234,7 +234,10 @@ pub(crate) struct Counters {
 
 impl Counters {
     /// Everything back to nothing, for the session that starts at `now`.
+    /// The epoch first: a look of the sampler's under way when this begins
+    /// then adds nothing of the old session to the new one.
     fn reset(&self, now: u64) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
         for counter in [
             &self.to_exit_packets,
             &self.to_exit_bytes,
@@ -266,7 +269,6 @@ impl Counters {
         }
         self.latency.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.session_start.store(now, Ordering::Relaxed);
-        self.epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     /// An answer of the exit's resolver, `ms` after its question went.
@@ -301,6 +303,8 @@ pub(crate) struct State {
     pub(crate) kept: Arc<crate::machine::Kept>,
     /// The sessions this node had through exits.
     history: crate::history::History,
+    /// The daemon stops: the session under way has ended, once.
+    finished: AtomicBool,
 }
 
 impl State {
@@ -335,12 +339,20 @@ impl State {
                 if before.0 != exit {
                     eprintln!("fips-exit-client: the exit is now {}", config.exit_shown());
                     // The session with the exit before ends here, and its
-                    // counts with it: the status says the new one's.
+                    // counts with it: the status says the new one's. All
+                    // of it with the history held, so that the status
+                    // thread's write of the session under way comes before
+                    // or after, not between.
                     let now = unix_now();
-                    let ended = self.session(now);
-                    *self.exit.write().unwrap_or_else(|e| e.into_inner()) = new;
-                    self.counters.reset(now);
-                    self.keep_history(ended, now);
+                    let ended = self.history.end_with(now, || {
+                        let ended = self.session(now);
+                        *self.exit.write().unwrap_or_else(|e| e.into_inner()) = new;
+                        self.counters.reset(now);
+                        ended
+                    });
+                    if let Err(e) = ended {
+                        eprintln!("fips-exit-client: the history: {e}");
+                    }
                 } else if before.1 != new.1 {
                     // The same exit, named now by its npub or no longer: the
                     // same session.
@@ -359,7 +371,7 @@ impl State {
         let c = &self.counters;
         let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let (to, from) = (n(&c.first_to_ms), n(&c.first_from_ms));
-        if to == 0 {
+        if to == 0 || self.finished.load(Ordering::Relaxed) {
             return None;
         }
         let start = match n(&c.session_start) {
@@ -383,17 +395,27 @@ impl State {
         })
     }
 
-    /// A session that ended, into the history.
-    fn keep_history(&self, ended: Option<crate::history::Session>, now: u64) {
-        if let Err(e) = self.history.end(ended, now) {
+    /// The daemon stops: the session under way ends, into the history.
+    /// Once, of all the ways it stops (a signal, a socket that fails, both
+    /// at once).
+    fn finish(&self) {
+        let now = unix_now();
+        let ended = self.history.end_with(now, || {
+            let ended = self.session(now);
+            self.finished.store(true, Ordering::Relaxed);
+            ended
+        });
+        if let Err(e) = ended {
             eprintln!("fips-exit-client: the history: {e}");
         }
     }
 
-    /// The daemon stops: the session under way ends.
-    fn finish(&self) {
+    /// The session under way, as it stands, written into the history.
+    fn checkpoint(&self) {
         let now = unix_now();
-        self.keep_history(self.session(now), now);
+        if let Err(e) = self.history.write_with(now, || self.session(now)) {
+            eprintln!("fips-exit-client: the history: {e}");
+        }
     }
 }
 
@@ -482,6 +504,9 @@ fn tun_to_mesh(state: &State, tun: RawFd, socket4: RawFd, socket6: RawFd) -> io:
         };
         let to = sockaddr(&state.exit());
         let socket = if proto == PROTO_IPV4 { socket4 } else { socket6 };
+        // Sent or not, it was for the exit: a session whose sends all fail,
+        // the exit gone from the mesh, did not reach it (history.rs).
+        mark(&c.first_to_ms);
         // Larger than the mesh's MTU beside the outer header: the kernel
         // sends it as fragments, which the exit reassembles.
         let sent = unsafe {
@@ -505,7 +530,6 @@ fn tun_to_mesh(state: &State, tun: RawFd, socket4: RawFd, socket6: RawFd) -> io:
             continue;
         }
         c.send_failing.store(false, Ordering::Relaxed);
-        mark(&c.first_to_ms);
         c.to_exit_packets.fetch_add(1, Ordering::Relaxed);
         c.to_exit_bytes.fetch_add(inner.len() as u64, Ordering::Relaxed);
         c.last_to_exit.store(unix_now(), Ordering::Relaxed);
@@ -572,6 +596,14 @@ fn write_status(path: &str, text: &str) -> io::Result<()> {
     std::fs::rename(&temp, path)
 }
 
+/// What the thread that waits for signals is handed: the daemon's state,
+/// once it is made, and whether a SIGHUP came before.
+#[derive(Default)]
+struct Ready {
+    state: Option<Arc<State>>,
+    hangup: bool,
+}
+
 /// SIGHUP, SIGTERM and SIGINT, kept from every thread so that one thread can
 /// wait for them: the exit read again, or the session ended and the daemon
 /// stopped. To be called before any other thread is started: they take over
@@ -592,6 +624,39 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
     let config = crate::config::read(&config_path)?;
     let exit = config.exit()?;
     let signals = hold_signals();
+    // The thread that waits for them, at once: a stop is taken while the
+    // daemon still waits for fips below. The state, once it is made, is
+    // handed to it; a SIGHUP before then is kept for it.
+    let ready: Arc<Mutex<Ready>> = Arc::default();
+    {
+        let ready = ready.clone();
+        std::thread::spawn(move || {
+            loop {
+                let mut signal = 0;
+                if unsafe { libc::sigwait(&signals, &mut signal) } != 0 {
+                    continue;
+                }
+                let state = {
+                    let mut ready = ready.lock().unwrap_or_else(|e| e.into_inner());
+                    if ready.state.is_none() && signal == libc::SIGHUP {
+                        ready.hangup = true;
+                    }
+                    ready.state.clone()
+                };
+                match (signal == libc::SIGHUP, state) {
+                    (true, Some(state)) => state.reload(),
+                    (true, None) => {}
+                    (false, state) => {
+                        // Nothing carried yet, nothing to end.
+                        if let Some(state) = state {
+                            state.finish();
+                        }
+                        std::process::exit(0);
+                    }
+                }
+            }
+        });
+    }
     // fips brings its interface up a moment after it starts.
     let own6 = (0..60)
         .find_map(|i| {
@@ -621,8 +686,18 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
             let (path, every) = config.history();
             crate::history::History::load(path, every)
         },
+        finished: AtomicBool::new(false),
     });
     state.counters.session_start.store(unix_now(), Ordering::Relaxed);
+    let hangup = {
+        let mut ready = ready.lock().unwrap_or_else(|e| e.into_inner());
+        ready.state = Some(state.clone());
+        std::mem::take(&mut ready.hangup)
+    };
+    if hangup {
+        // The config changed while the daemon started.
+        state.reload();
+    }
     eprintln!(
         "fips-exit-client: {} ⇄ {} as {} and {}, through the exit {}",
         config.mesh_if,
@@ -700,23 +775,6 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
         });
     }
     {
-        let state = state.clone();
-        std::thread::spawn(move || {
-            loop {
-                let mut signal = 0;
-                if unsafe { libc::sigwait(&signals, &mut signal) } != 0 {
-                    continue;
-                }
-                if signal == libc::SIGHUP {
-                    state.reload();
-                } else {
-                    state.finish();
-                    std::process::exit(0);
-                }
-            }
-        });
-    }
-    {
         // Every few seconds, so that a count can stand beside the exit's;
         // and what the history keeps of the session under way, noted.
         let state = state.clone();
@@ -726,12 +784,9 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
             let mut sampler = crate::history::Sampler::default();
             let mut written = Instant::now();
             loop {
-                sampler.tick(&state.counters, Instant::now());
+                sampler.tick(&state.counters, Instant::now(), unix_now());
                 if written.elapsed() >= state.history.every {
-                    let now = unix_now();
-                    if let Err(e) = state.history.write(state.session(now).as_ref(), now) {
-                        eprintln!("fips-exit-client: the history: {e}");
-                    }
+                    state.checkpoint();
                     written = Instant::now();
                 }
                 match write_status(&path, &status_text(&state)) {
@@ -770,6 +825,7 @@ mod tests {
             mode: crate::config::Mode::Apps,
             kept: Arc::default(),
             history: crate::history::History::load(Some(dir.join("history").to_string_lossy().into_owned()), 3600),
+            finished: AtomicBool::new(false),
         }
     }
 
@@ -818,6 +874,16 @@ mod tests {
         state.reload();
         assert_eq!(state.exit_npub().as_deref(), Some(npub));
         assert_eq!(c.epoch.load(Ordering::Relaxed), 2, "the same exit by its npub is the same session");
+        // Stopped twice (a signal, and a socket failing meanwhile): one line.
+        c.first_to_ms.store(1_800_000_100_000, Ordering::Relaxed);
+        state.checkpoint();
+        let written = std::fs::read_to_string(dir.join("history")).unwrap().lines().count();
+        state.finish();
+        state.finish();
+        state.checkpoint();
+        let text = std::fs::read_to_string(dir.join("history")).unwrap();
+        assert_eq!(text.lines().count(), written, "the session under way, ended once: {text}");
+        assert_eq!(text.lines().filter(|line| line.contains(&format!("npub={npub}"))).count(), 1, "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

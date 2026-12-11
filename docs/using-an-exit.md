@@ -276,10 +276,12 @@ the exit translates to its own.
 
 **What gets in.** Replies to what the programs sent, and nothing else: a
 firewall in the namespace lets no new connection in. Before that, the
-daemon takes tunnel packets from the exit's address only (fips vouches for
-it), addressed to this node's inner address, and from an address a reply of
-the internet's could have: never a private, mesh or reserved one, which
-would be the exit passing a packet off as a host on your LAN or the mesh.
+daemon takes tunnel packets from the exit's address only, over the mesh
+(fips vouches for it there: what claims to be the exit on your LAN or Wi-Fi
+is not heard), addressed to this node's inner address, and from an address
+a reply of the internet's could have: never a private, mesh or reserved
+one, which would be the exit passing a packet off as a host on your LAN or
+the mesh.
 
 **Names.** A program in the namespace asks `127.0.0.1`, where the daemon
 listens and passes the question to the exit's resolver over the mesh: no

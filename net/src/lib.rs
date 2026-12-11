@@ -275,11 +275,121 @@ fn socket_cloexec(domain: i32, kind: i32, proto: i32) -> io::Result<OwnedFd> {
     Ok(socket)
 }
 
+/// Take only what arrives on the mesh interface `mesh_if`, and send only
+/// by it (`SO_BINDTODEVICE`), then throw away what came before.
+///
+/// A socket bound to the fips address alone is not enough: Linux takes a
+/// packet for a local address on any interface, so a neighbour on the LAN
+/// could send to that address, from any source it likes, and IPv6 has no
+/// reverse-path check to stop it. fips vouches for the source of what comes
+/// over the mesh only. What the socket had received before it was bound is
+/// read off and dropped, for the same reason. The socket is bound to the
+/// interface that has the name now: [`follow_interface`] keeps it on one
+/// that fips makes again.
+#[cfg(target_os = "linux")]
+pub fn bind_to_device(fd: std::os::fd::RawFd, mesh_if: &str) -> io::Result<()> {
+    set_device(fd, mesh_if)?;
+    // A datagram at a time; more than a new socket's buffer holds, so that
+    // traffic arriving meanwhile over the mesh cannot keep this going.
+    let mut byte = 0u8;
+    for _ in 0..4096 {
+        if unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_DONTWAIT) } < 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn set_device(fd: std::os::fd::RawFd, mesh_if: &str) -> io::Result<()> {
+    if mesh_if.is_empty() || mesh_if.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "interface name too long"));
+    }
+    let set = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            mesh_if.as_ptr().cast(),
+            mesh_if.len() as libc::socklen_t,
+        )
+    };
+    if set < 0 {
+        return Err(last_error(&format!("bind the socket to {mesh_if}")));
+    }
+    Ok(())
+}
+
+/// Whether the socket is bound to the interface that is called `mesh_if`
+/// now. Not when that interface is gone: the kernel then has no name for
+/// the index the socket holds, and says so.
+#[cfg(target_os = "linux")]
+fn on_device(fd: std::os::fd::RawFd, mesh_if: &str) -> bool {
+    let mut name = [0u8; libc::IFNAMSIZ];
+    let mut len = name.len() as libc::socklen_t;
+    let got =
+        unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_BINDTODEVICE, name.as_mut_ptr().cast(), &mut len) };
+    let name = &name[..(len as usize).min(name.len())];
+    got == 0 && name.split(|&b| b == 0).next() == Some(mesh_if.as_bytes())
+}
+
+/// Keep `sockets` on the mesh interface `mesh_if` when fips makes it again.
+///
+/// `SO_BINDTODEVICE` holds the interface's index, not its name, and fips
+/// makes a new interface when it starts again (a crash, procd or systemd
+/// starting it again without its dependents): a socket left on the old
+/// index would hear nothing and send nothing again. Once a second, in a
+/// thread of its own, each socket that is not on the interface of that
+/// name is bound to it, as soon as there is one; until then nothing
+/// reaches it. The thread keeps its own descriptors of the sockets, so
+/// that it never acts on a number that has since been given to another
+/// file. `who` begins what it says in the log.
+#[cfg(target_os = "linux")]
+pub fn follow_interface(sockets: Vec<OwnedFd>, mesh_if: String, who: &'static str) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    std::thread::Builder::new().spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let mut moved = false;
+            for socket in &sockets {
+                let fd = socket.as_raw_fd();
+                if !on_device(fd, &mesh_if) && set_device(fd, &mesh_if).is_ok() {
+                    moved = true;
+                }
+            }
+            if moved {
+                eprintln!("{who}: {mesh_if} was made again; its sockets are bound to the new one");
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// Not on this system yet: it comes with the system's phase
+/// (`docs/client.md`), with its TUN.
+#[cfg(not(target_os = "linux"))]
+pub fn bind_to_device(_fd: std::os::fd::RawFd, _mesh_if: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no socket bound to an interface on this system yet (docs/client.md, Phases)",
+    ))
+}
+
+/// As [`bind_to_device`].
+#[cfg(not(target_os = "linux"))]
+pub fn follow_interface(_sockets: Vec<OwnedFd>, _mesh_if: String, _who: &'static str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no socket bound to an interface on this system yet (docs/client.md, Phases)",
+    ))
+}
+
 /// A raw IPv6 socket for one next-header value, bound to this node's fips
-/// address: it receives only what the mesh delivers to that address, each
-/// datagram whole (the kernel reassembles), and what it sends is fragmented
-/// by the kernel when it exceeds the mesh's MTU.
-pub fn raw_socket(proto: i32, local: &[u8; 16]) -> io::Result<OwnedFd> {
+/// address and to the mesh interface ([`bind_to_device`]): it receives only
+/// what the mesh delivers to that address, each datagram whole (the kernel
+/// reassembles), and what it sends is fragmented by the kernel when it
+/// exceeds the mesh's MTU.
+pub fn raw_socket(proto: i32, local: &[u8; 16], mesh_if: &str) -> io::Result<OwnedFd> {
     use std::os::fd::AsRawFd;
     let socket = socket_cloexec(libc::AF_INET6, libc::SOCK_RAW, proto)
         .map_err(|e| io::Error::new(e.kind(), format!("raw {e}")))?;
@@ -289,6 +399,7 @@ pub fn raw_socket(proto: i32, local: &[u8; 16]) -> io::Result<OwnedFd> {
     if unsafe { libc::bind(fd, (&raw const sa).cast(), len) } < 0 {
         return Err(last_error("bind raw socket to the mesh address"));
     }
+    bind_to_device(fd, mesh_if)?;
     // Room for a burst: the default is a few hundred packets.
     let size: libc::c_int = 4 << 20;
     for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
@@ -308,6 +419,23 @@ pub fn raw_socket(proto: i32, local: &[u8; 16]) -> io::Result<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A socket knows which interface it is on, by name; `lo` is one any
+    /// user may bind a socket to that is not bound yet.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_is_on_the_interface_it_was_bound_to() {
+        use std::os::fd::AsRawFd;
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fd = socket.as_raw_fd();
+        assert!(!on_device(fd, "lo"));
+        bind_to_device(fd, "lo").unwrap();
+        assert!(on_device(fd, "lo"));
+        assert!(!on_device(fd, "l"));
+        assert!(!on_device(fd, "lo0"));
+        assert!(bind_to_device(fd, "").is_err());
+        assert!(bind_to_device(fd, "a-name-too-long-0").is_err());
+    }
 
     /// The contract's vectors, the same the script and fips2go are held to
     /// (`.github/workflows/build.yml`).

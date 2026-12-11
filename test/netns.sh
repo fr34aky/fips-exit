@@ -472,6 +472,118 @@ printf "WAN=wan\nFIPS_FIREWALL=\nBLOCK_CIDRS=9.9.9.0/24\n" > "$FIPS_EXIT_DIR/con
 "$here/fips-exit" up >/dev/null
 ok "a bad BLOCK_CIDRS entry is refused"
 
+# --- the exit's fips address, by the mesh alone ----------------------------------
+# Linux takes a packet for a local address on any interface. A neighbour on
+# the uplink's LAN that sends to the exit's fips address, with a client's
+# address as the source, must reach neither the daemon (its sockets are bound
+# to the mesh interface) nor anything else that listens there (the exit's
+# table drops it). fips vouches for the source of what comes over the mesh
+# alone. The exit itself reaches its own address, by lo.
+cat > "$FIPS_EXIT_DIR/spoof.py" <<'PY'
+# One IPv6 packet from any source, sent as it is: what a neighbour can send.
+#   spoof.py <source> <destination> udp <port> <text>
+#   spoof.py <source> <destination> dns                    (a query, from port 5555)
+#   spoof.py <source> <destination> tunnel <inner source> <inner destination> <port> <text>
+import ipaddress, socket, struct, sys
+def csum(data):
+    data += b"\0" * (len(data) % 2)
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    while total >> 16: total = (total & 0xffff) + (total >> 16)
+    return ~total & 0xffff
+def udp(src, dst, port, data):
+    u = struct.pack("!HHHH", 5555, port, 8 + len(data), 0) + data
+    if src.version == 6:
+        u = u[:6] + struct.pack("!H", csum(src.packed + dst.packed + struct.pack("!IHBB", len(u), 0, 0, 17) + u) or 0xffff) + u[8:]
+    return u
+def ip6(src, dst, nh, payload):
+    return struct.pack("!IHBB", 0x60000000, len(payload), nh, 64) + src.packed + dst.packed + payload
+a = sys.argv[1:]
+src, dst = ipaddress.ip_address(a[0]), ipaddress.ip_address(a[1])
+if a[2] == "udp":
+    packet = ip6(src, dst, 17, udp(src, dst, int(a[3]), a[4].encode()))
+elif a[2] == "dns":
+    query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+    packet = ip6(src, dst, 17, udp(src, dst, 53, query))
+else:
+    isrc, idst = ipaddress.ip_address(a[3]), ipaddress.ip_address(a[4])
+    u = udp(isrc, idst, int(a[5]), a[6].encode())
+    if isrc.version == 4:
+        head = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(u), 0, 0, 64, 17, 0, isrc.packed, idst.packed)
+        packet = ip6(src, dst, 4, head[:10] + struct.pack("!H", csum(head)) + head[12:] + u)
+    else:
+        packet = ip6(src, dst, 41, ip6(isrc, idst, 17, u))
+socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_RAW).sendto(packet, (a[1], 0))
+PY
+listen() { # address port file: what arrives there, one line each, until killed
+  exec python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET, socket.SOCK_DGRAM)
+s.bind((sys.argv[1], int(sys.argv[2]))); log = open(sys.argv[3], "w")
+while True:
+    data, peer = s.recvfrom(4096); log.write(data.decode(errors="replace") + " " + peer[0] + "\n"); log.flush()' "$@"
+}
+ip -n inet -6 route add $E/128 via 2001:4860:1::1
+lan_round() { # name: the neighbour's packets and the mesh's, and what of them arrived
+  : > "$FIPS_EXIT_DIR/$1.carried"; : > "$FIPS_EXIT_DIR/$1.heard"
+  ip netns exec inet python3 -c '
+import select, socket, sys
+s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s4.bind(("8.8.8.2", 4447))
+s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s6.bind(("2001:4860:1::2", 4447))
+log = open(sys.argv[1], "w")
+while True:
+    for s in select.select([s4, s6], [], [])[0]:
+        log.write(s.recv(4096).decode() + "\n"); log.flush()' "$FIPS_EXIT_DIR/$1.carried" &
+  carried_pid=$!
+  listen $E 7778 "$FIPS_EXIT_DIR/$1.heard" &
+  heard_pid=$!
+  ip netns exec c1 python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind((sys.argv[1], 5555)); s.settimeout(3)
+try: s.recv(4096); print("answered")
+except socket.timeout: print("none")' $C1 > "$FIPS_EXIT_DIR/$1.answer" &
+  answer_pid=$!
+  sleep 0.5
+  ip netns exec inet python3 "$FIPS_EXIT_DIR/spoof.py" $C1 $E tunnel $C1V4 8.8.8.2 4447 lan4
+  ip netns exec inet python3 "$FIPS_EXIT_DIR/spoof.py" $C1 $E tunnel $C1 2001:4860:1::2 4447 lan6
+  ip netns exec inet python3 "$FIPS_EXIT_DIR/spoof.py" $C1 $E dns
+  ip netns exec inet python3 "$FIPS_EXIT_DIR/spoof.py" $C2 $E udp 7778 lan
+  # The same over the mesh, from the clients themselves; and from the exit.
+  ip netns exec c1 python3 "$FIPS_EXIT_DIR/spoof.py" $C1 $E tunnel $C1V4 8.8.8.2 4447 mesh4
+  ip netns exec c2 python3 "$FIPS_EXIT_DIR/spoof.py" $C2 $E udp 7778 mesh
+  python3 -c 'import socket, sys; socket.socket(socket.AF_INET6, socket.SOCK_DGRAM).sendto(b"self", (sys.argv[1], 7778))' $E
+  wait $answer_pid
+  kill $carried_pid $heard_pid
+}
+lan_round lan
+[ "$(cat "$FIPS_EXIT_DIR/lan.carried")" = mesh4 ] || fail "THE EXIT CARRIED A CLIENT'S PACKET THAT CAME FROM THE LAN: $(cat "$FIPS_EXIT_DIR/lan.carried")"
+[ "$(cat "$FIPS_EXIT_DIR/lan.answer")" = none ] || fail "THE EXIT'S RESOLVER ANSWERED A QUERY THAT CAME FROM THE LAN"
+[ "$(sort "$FIPS_EXIT_DIR/lan.heard" | tr '\n' ' ')" = "mesh $C2 self $E " ] || fail "what reached the exit's fips address: $(cat "$FIPS_EXIT_DIR/lan.heard")"
+# The daemon by itself, without the table's rule.
+nft flush chain inet fips_exit input
+lan_round bare
+"$here/fips-exit" up >/dev/null
+[ "$(cat "$FIPS_EXIT_DIR/bare.carried")" = mesh4 ] || fail "THE DAEMON TOOK A CLIENT'S PACKET FROM THE LAN: $(cat "$FIPS_EXIT_DIR/bare.carried")"
+[ "$(cat "$FIPS_EXIT_DIR/bare.answer")" = none ] || fail "THE DAEMON'S RESOLVER TOOK A QUERY FROM THE LAN"
+grep -q "^lan $C2$" "$FIPS_EXIT_DIR/bare.heard" || fail "test setup: without the table's rule the LAN does not reach the fips address"
+ip -n inet -6 route del $E/128 via 2001:4860:1::1
+ok "the exit's fips address is reached by the mesh and the host alone: from the LAN, as a client, nothing is carried, answered or heard"
+# Without the fips address there is no such rule to make: `up` refuses,
+# and leaves the table it had, rather than put one in that keeps nothing
+# from the LAN.
+# The rule as nft lists it: the words, not their spacing or the order of
+# the set, which differ between nft versions.
+mesh_only() {
+  nft list chain inet fips_exit input | grep -F 'ip6 daddr' | grep -F '"fips0"' | grep -F '"lo"' | grep -qw drop
+}
+mesh_only || fail "test setup: no rule for the fips address: $(nft list chain inet fips_exit input)"
+ip -6 addr del $E/128 dev fips0
+r=$("$here/fips-exit" up 2>&1) && fail "up without a fips address put its table in"
+echo "$r" | grep -q "fips0 has no fips address" || fail "up without a fips address said: $r"
+mesh_only || fail "UP WITHOUT A FIPS ADDRESS TOOK AWAY THE RULE THAT KEEPS IT FROM THE LAN: $(nft list chain inet fips_exit input)"
+ip -6 addr add $E/128 dev fips0 nodad
+"$here/fips-exit" up >/dev/null || fail "up with the fips address back"
+ok "up refuses to put in a table without the fips address, and leaves the one that keeps it from the LAN"
+
 # --- no upstream answers: the client is told at once ---------------------------
 kill $dns_pid
 r=$(resolve c2 $C2 example.com)
@@ -630,6 +742,64 @@ sleep 3.5
 [ "$(c4count not_from_exit)" -ge 1 ] || fail "status: $(cat "$FIPS_EXIT_DIR/c4.status")"
 kill $heard_pid
 ok "the exit can open nothing to a program in the namespace, nor pass a packet off as a LAN host or a mesh node, and other nodes get nothing in"
+# The same from the node's LAN, as the exit: a neighbour there who knows
+# the exit's address (adverts name it) sends to the node's fips address, by
+# its LAN interface. The daemon's sockets are bound to the mesh interface,
+# and hear none of it.
+ip link add c4lan netns inet type veth peer name lan0 netns c4
+ip -n inet link set c4lan up; ip -n c4 link set lan0 up
+ip -n inet -6 addr add 2001:4860:4::1/64 dev c4lan nodad; ip -n c4 -6 addr add 2001:4860:4::4/64 dev lan0 nodad
+ip -n inet -6 route add $C4/128 via 2001:4860:4::4
+ip netns exec inet ping -6 -c 1 -W 1 -q 2001:4860:4::4 >/dev/null 2>&1 || fail "test setup: the node's LAN"
+sleep 3.5
+carried=$(c4count from_exit_packets) others=$(c4count not_from_exit)
+ip netns exec inet python3 "$FIPS_EXIT_DIR/spoof.py" $E $C4 tunnel 8.8.8.2 $C4V4 7777 hiya
+ip netns exec inet python3 "$FIPS_EXIT_DIR/spoof.py" $E $C4 tunnel 2001:4860:1::2 $C4 7777 hiya
+ip netns exec inet python3 "$FIPS_EXIT_DIR/spoof.py" 2001:4860:4::1 $C4 tunnel 8.8.8.2 $C4V4 7777 hiya
+sleep 3.5
+[ "$(c4count from_exit_packets)" = "$carried" ] || fail "THE CLIENT TOOK A PACKET FROM ITS LAN FOR THE EXIT'S: $(cat "$FIPS_EXIT_DIR/c4.status")"
+[ "$(c4count not_from_exit)" = "$others" ] || fail "the client's raw sockets heard its LAN: $(cat "$FIPS_EXIT_DIR/c4.status")"
+ip -n inet link del c4lan
+[ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "the client after its LAN was gone"
+ok "the client hears the exit over the mesh alone: what its LAN sends as the exit reaches nothing"
+
+# fips makes its interface again when it starts again (a crash; procd, or
+# systemd, starting fips again without the daemons), with a new index, and
+# the daemons' sockets are bound to an index: they follow the name. First
+# the exit's interface, then the client's node's; after each, the
+# tunnel and names go through again.
+ports=$(ip -o link show master fips0 | awk -F': ' '{print $2}' | cut -d@ -f1)
+old=$(ip -o link show fips0 | cut -d: -f1)
+ip link del fips0
+ip link add fips0 type bridge
+ip link set fips0 address 02:00:00:00:0e:01
+ip link set fips0 mtu 1280 up
+ip -6 addr add $E/128 dev fips0 nodad
+ip -6 route add fd00::/8 dev fips0
+for p in $ports; do ip link set "$p" master fips0; done
+[ "$(ip -o link show fips0 | cut -d: -f1)" != "$old" ] || fail "test setup: the exit's fips0 has the index it had"
+sleep 2
+[ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "IPv4 after the exit's fips0 was made again: $(cat "$FIPS_EXIT_DIR/daemon.log")"
+[ "$(ask c4apps 6 2001:4860:1::2 100)" = 100 ] || fail "IPv6 after the exit's fips0 was made again"
+r=$("$client" run --config "$cconf" --user root -- getent hosts example.com 2>&1) || fail "a name after the exit's fips0 was made again: $r"
+[ "$(echo "$r" | awk '{print $1}')" = 1.2.3.4 ] || fail "a name after the exit's fips0 was made again: $r"
+grep -q "fips0 was made again" "$FIPS_EXIT_DIR/daemon.log" || fail "the exit's daemon did not say: $(cat "$FIPS_EXIT_DIR/daemon.log")"
+old=$(ip -n c4 -o link show fips0 | cut -d: -f1)
+ip link del vc4
+ip link add vc4 type veth peer name fips0 netns c4
+ip link set vc4 mtu 1280 master fips0 up
+ip -n c4 link set fips0 mtu 1280 up
+ip -n c4 -6 addr add $C4/128 dev fips0 nodad
+ip -n c4 -6 route add fd00::/8 dev fips0
+no_offload c4 fips0
+[ "$(ip -n c4 -o link show fips0 | cut -d: -f1)" != "$old" ] || fail "test setup: the node's fips0 has the index it had"
+sleep 2
+[ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "IPv4 after the node's fips0 was made again: $(cat "$FIPS_EXIT_DIR/client.log")"
+[ "$(ask c4apps 6 2001:4860:1::2 100)" = 100 ] || fail "IPv6 after the node's fips0 was made again"
+r=$("$client" run --config "$cconf" --user root -- getent hosts example.com 2>&1) || fail "a name after the node's fips0 was made again: $r"
+[ "$(echo "$r" | awk '{print $1}')" = 1.2.3.4 ] || fail "a name after the node's fips0 was made again: $r"
+grep -q "fips0 was made again" "$FIPS_EXIT_DIR/client.log" || fail "the client's daemon did not say: $(cat "$FIPS_EXIT_DIR/client.log")"
+ok "fips0 made again, at the exit and at the client's node: the daemons' sockets follow it, and the tunnel and names work again"
 
 # SIGHUP: another exit from the config, without taking the TUN down.
 sed -i "s/^EXIT=.*/EXIT=$C1/" "$cconf"

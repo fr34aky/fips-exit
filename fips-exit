@@ -545,9 +545,23 @@ def sysctl(key, value):
         die(f"sysctl {key}={value}: {error}")
 
 
-def ruleset(clients, config, wan):
-    """The whole nftables table, replaced in one transaction."""
+def ruleset(clients, config, wan, here):
+    """The whole nftables table, replaced in one transaction. `here`: this
+    node's fips addresses, which the table keeps to the mesh; never none."""
     tun, mesh = config["TUN"], config["MESH_IF"]
+    # This node's fips addresses are reached over the mesh, and from this
+    # host itself (lo). Linux takes a packet for a local address on any
+    # interface, and fips vouches for the source of what came over the mesh
+    # alone: from the uplink's LAN a neighbour could send to that address as
+    # any node it likes, a client among them, to the daemon's sockets (which
+    # are bound to the mesh interface as well) and to whatever else listens
+    # there, the payment service. Not a rule on fd00::/8 sources: a LAN's
+    # own unique-local addresses are in that range too, and the clients'
+    # packets come out of the TUN with them.
+    if not here:
+        die(f"{mesh} has no fips address: is fips running? (MESH_IF in {CONFIG})")
+    fips = ", ".join(str(a) for a in here)
+    mesh_only = f'ip6 daddr {{ {fips} }} iifname != {{ "{mesh}", "lo" }} drop'
     set4 = ", ".join(str(inner_ipv4(a)) for a, _ in clients)
     set6 = ", ".join(str(a) for a, _ in clients)
     blocked4, blocked6 = blocked(config)
@@ -639,10 +653,12 @@ table inet {TABLE} {{
         meta nfproto ipv6 tcp flags syn tcp option maxseg size > {MSS6} tcp option maxseg size set {MSS6}
         accept
     }}
-    # Nothing on this host is reachable through the tunnel.
+    # Nothing on this host is reachable through the tunnel, and its fips
+    # address by the mesh only.
     chain input {{
         type filter hook input priority filter; policy accept;
         iifname "{tun}" drop
+        {mesh_only}
     }}
     # With the kernel's own tunnel module loaded, the kernel answers every
     # tunnel packet the daemon has just taken with "port unreachable",
@@ -772,6 +788,12 @@ def cmd_up():
     tun = config["TUN"]
     if not tun_present(config):
         die(f"no interface {tun}: fips-exitd is not running (systemctl start fips-exit)")
+    # The table keeps these to the mesh, and is not put in without them:
+    # with no fips address (fips not running, or making its interface
+    # again), `up` stops here, before anything is changed.
+    here = mesh_addresses(config)
+    if not here:
+        die(f"{config['MESH_IF']} has no fips address: is fips running? (MESH_IF in {CONFIG})")
     resolver, pay = False, None
     if paid(config):
         port = pay_port(config)  # checked before anything is changed
@@ -797,7 +819,7 @@ def cmd_up():
         sysctl(f"net.ipv6.conf.{wan}.accept_ra", "2")
 
     remove_kernel_tunnels(config)
-    run("nft", "-f", "-", stdin=ruleset(clients, config, wan))
+    run("nft", "-f", "-", stdin=ruleset(clients, config, wan, here))
     fips_firewall(clients, config, True, resolver, pay)
     ufw(clients, config, True, resolver, pay)
 

@@ -5,29 +5,32 @@
 //! namespace and listens on port 53 there. In the whole machine's mode it
 //! listens on an address of the node's own instead, on a dummy link `up`
 //! makes for it (`machine.rs`), which systemd-resolved sends every name to.
-//! What it hears it sends to port
-//! 53 of the exit's fips address from a socket of this node's own, outside
-//! the namespace and bound to the node's fips address, so that the exit
-//! knows who asks, and answers its own client only. The answer goes back to
-//! the program that asked.
+//! What it hears it sends to port 53 of the exit's fips address, each query
+//! from a socket of its own outside the namespace: bound to the node's fips
+//! address, so that the exit knows who asks and answers its own client
+//! only, and to the mesh interface, on a port the kernel picks and
+//! connected to the exit, so that nothing but the exit's resolver, over
+//! the mesh, can answer it. The answer goes back to the program that asked.
 //!
-//! The relay reads nothing but a message's header: the ID, which it replaces
-//! with one of its own so that two programs' queries cannot be mixed up, and
-//! the bit that says query or answer. It answers nothing itself, holds at
-//! most [`IN_FLIGHT`] queries at once and forgets one after [`TIMEOUT`]. A
-//! namespace made again (`down`, then `up`) is entered again.
+//! The relay reads a message's header and its question, and nothing more:
+//! the ID, which it replaces with a random one of its own; the bit that
+//! says query or answer; and the one question, which an answer must repeat.
+//! It answers nothing itself, holds at most [`IN_FLIGHT`] queries at once
+//! and waits [`TIMEOUT`] for each. A namespace made again (`down`, then
+//! `up`) is entered again.
 //!
 //! A thread, because on Linux a thread can enter a network namespace of its
 //! own (`setns`); the BSDs, whose jails are entered by a process, will need a
 //! child of the daemon for this (docs/client.md).
 
 use crate::daemon::State;
-use std::collections::HashMap;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// Queries waiting for an answer, at most.
@@ -38,39 +41,94 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// at most, and a program's query is far smaller.
 const BUFFER: usize = 4096;
 
-/// A query waiting: who asked, and the ID it asked with.
-struct Waiting {
-    asker: SocketAddr,
-    id: [u8; 2],
-    since: Instant,
-}
-
-#[derive(Default)]
-struct Book {
-    next: u16,
-    waiting: HashMap<u16, Waiting>,
-}
-
-impl Book {
-    /// An ID of the relay's own for a query, if there is room.
-    fn enter(&mut self, asker: SocketAddr, id: [u8; 2], now: Instant) -> Option<u16> {
-        self.waiting.retain(|_, w| now.duration_since(w.since) < TIMEOUT);
-        if self.waiting.len() >= IN_FLIGHT {
+/// Where the question section of a DNS message ends: after the header and
+/// exactly one question, which a query has and its answer repeats. `None`
+/// for anything else. The bytes are a program's, or the exit's: every step
+/// is bounds-checked. As the exit reads a query (`question_end` in
+/// `fips-exitd`).
+fn question_end(message: &[u8]) -> Option<usize> {
+    if message.len() < 12 || message[4..6] != [0, 1] {
+        return None;
+    }
+    let mut at = 12;
+    loop {
+        let len = usize::from(*message.get(at)?);
+        if len == 0 {
+            at += 1;
+            break;
+        }
+        // A label, not a compression pointer: a question has none.
+        if len > 63 {
             return None;
         }
-        loop {
-            self.next = self.next.wrapping_add(1);
-            if !self.waiting.contains_key(&self.next) {
-                break;
-            }
+        at += 1 + len;
+        if at > 12 + 255 {
+            return None;
         }
-        self.waiting.insert(self.next, Waiting { asker, id, since: now });
-        Some(self.next)
     }
+    // QTYPE and QCLASS.
+    (at + 4 <= message.len()).then_some(at + 4)
+}
 
-    fn take(&mut self, ours: u16) -> Option<Waiting> {
-        self.waiting.remove(&ours)
+/// Is `answer` the answer to `query`, as it was sent: a response, with the
+/// query's ID, to the same question. The name is compared without regard to
+/// case, as DNS compares names; its type and class exactly.
+fn answers(query: &[u8], answer: &[u8]) -> bool {
+    let (Some(q), Some(a)) = (question_end(query), question_end(answer)) else {
+        return false;
+    };
+    answer[2] & 0x80 != 0
+        && answer[..2] == query[..2]
+        && q == a
+        && answer[12..a - 4].eq_ignore_ascii_case(&query[12..q - 4])
+        && answer[a - 4..a] == query[q - 4..q]
+}
+
+/// A place among the queries waiting, given back when it is dropped.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Ask the exit `query`, with a random ID of the relay's own, from a socket
+/// of its own; its answer, with the asker's ID put back, or `None`.
+fn ask(state: &State, mesh_if: &str, random: &File, mut query: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+    // A question to the exit is the session's traffic, as a packet through
+    // the tunnel is (history.rs): sent or not.
+    crate::daemon::mark(&state.counters.first_to_ms);
+    let theirs = [query[0], query[1]];
+    (&*random).read_exact(&mut query[..2])?;
+    let exit = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(state.exit()), 53, 0, 0));
+    let socket = UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::from(state.own6), 0, 0, 0))?;
+    fips_exit_net::bind_to_device(socket.as_raw_fd(), mesh_if)?;
+    socket.connect(exit)?;
+    socket.send(&query)?;
+    let mut buf = vec![0u8; BUFFER];
+    let since = Instant::now();
+    while let Some(left) = TIMEOUT.checked_sub(since.elapsed()) {
+        socket.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        let (n, from) = match socket.recv_from(&mut buf) {
+            Ok(v) => v,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // Nothing listens at the exit (an ICMP error): no answer.
+            Err(_) => break,
+        };
+        // From the exit's resolver, and the answer to this query.
+        if from != exit || !answers(&query, &buf[..n]) {
+            continue;
+        }
+        // The exit answered, and how soon: the session's latency.
+        crate::daemon::mark(&state.counters.first_from_ms);
+        state.counters.answered_in(since.elapsed().as_millis());
+        buf[..2].copy_from_slice(&theirs);
+        buf.truncate(n);
+        return Ok(Some(buf));
+    }
+    Ok(None)
 }
 
 /// The namespace's file, as (device, inode): it changes when the namespace
@@ -145,118 +203,107 @@ fn bind(listen: &Listen) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
-pub fn spawn(state: Arc<State>, listen: Listen) -> io::Result<()> {
-    // Made here, before any thread enters the namespace: this socket stays
-    // in the node's own, where the mesh is.
-    let upstream = UdpSocket::bind(SocketAddrV6::new(Ipv6Addr::from(state.own6), 0, 0, 0))?;
-    upstream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    let upstream = Arc::new(upstream);
-    let listener: Arc<Mutex<Option<Arc<UdpSocket>>>> = Arc::default();
-    let book: Arc<Mutex<Book>> = Arc::default();
+pub fn spawn(state: Arc<State>, listen: Listen, mesh_if: String) -> io::Result<()> {
+    // The relay's IDs, from the kernel.
+    let random = Arc::new(File::open("/dev/urandom")?);
+    let (to_ask, queries) = mpsc::channel::<(Vec<u8>, SocketAddr, Arc<UdpSocket>)>();
 
-    // The namespace's side: enter it, listen, and pass each query on.
+    // The exit's side, made here, before any thread enters the namespace:
+    // this thread, and each it starts for a query, stays in the node's own,
+    // where the mesh is.
     {
-        let (state, upstream, listener, book) = (state.clone(), upstream.clone(), listener.clone(), book.clone());
+        let state = state.clone();
         std::thread::spawn(move || {
-            let mut entered = None;
-            let mut said = false;
-            let mut buf = vec![0u8; BUFFER];
-            loop {
-                let now_there = place(&listen);
-                if now_there.is_none() || now_there != entered {
-                    *listener.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    entered = None;
-                    // Looked for often: `up` makes the namespace (or the
-                    // link) just after the daemon starts, and is done a
-                    // moment later, when what runs there may ask at once.
-                    let Some(there) = now_there else {
-                        std::thread::sleep(Duration::from_millis(100));
-                        continue;
-                    };
-                    match bind(&listen) {
-                        Ok(socket) => {
-                            *listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(socket));
-                            entered = Some(there);
-                            said = false;
-                        }
-                        // The link is there, its address not yet: a moment.
-                        Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {
-                            std::thread::sleep(Duration::from_millis(100));
-                            continue;
-                        }
-                        Err(e) => {
-                            if !said {
-                                eprintln!("fips-exit-client: the DNS relay {listen}: {e} (trying again)");
-                                said = true;
+            let waiting = Arc::new(AtomicUsize::new(0));
+            for (query, asker, socket) in queries {
+                if waiting.load(Ordering::Relaxed) >= IN_FLIGHT {
+                    state.counters.relay_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                waiting.fetch_add(1, Ordering::Relaxed);
+                let place = Place(waiting.clone());
+                let (by, mesh_if, random) = (state.clone(), mesh_if.clone(), random.clone());
+                let asked = std::thread::Builder::new().spawn(move || {
+                    let (_place, state) = (place, by);
+                    match ask(&state, &mesh_if, &random, query) {
+                        Ok(Some(answer)) => {
+                            if socket.send_to(&answer, asker).is_ok() {
+                                state.counters.relay_answers.fetch_add(1, Ordering::Relaxed);
                             }
-                            std::thread::sleep(Duration::from_secs(1));
-                            continue;
+                        }
+                        Ok(None) => {}
+                        // Not sent: no socket on the mesh, or no ID.
+                        Err(_) => {
+                            state.counters.relay_dropped.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                }
-                let Some(socket) = listener.lock().unwrap_or_else(|e| e.into_inner()).clone() else { continue };
-                let (n, asker) = match socket.recv_from(&mut buf) {
-                    Ok(v) => v,
-                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => {
-                        eprintln!("fips-exit-client: the DNS relay: {e}");
-                        std::thread::sleep(Duration::from_secs(1));
-                        continue;
-                    }
-                };
-                // A query: a header, and the response bit clear.
-                if n < 12 || buf[2] & 0x80 != 0 {
-                    state.counters.relay_dropped.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                state.counters.relay_queries.fetch_add(1, Ordering::Relaxed);
-                let entry =
-                    book.lock().unwrap_or_else(|e| e.into_inner()).enter(asker, [buf[0], buf[1]], Instant::now());
-                let Some(ours) = entry else {
-                    state.counters.relay_dropped.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                };
-                buf[..2].copy_from_slice(&ours.to_be_bytes());
-                let exit = SocketAddrV6::new(Ipv6Addr::from(state.exit()), 53, 0, 0);
-                // A question to the exit is the session's traffic, as a
-                // packet through the tunnel is (history.rs): sent or not.
-                crate::daemon::mark(&state.counters.first_to_ms);
-                if upstream.send_to(&buf[..n], exit).is_err() {
-                    book.lock().unwrap_or_else(|e| e.into_inner()).take(ours);
+                });
+                if asked.is_err() {
                     state.counters.relay_dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
         });
     }
 
-    // The exit's side: answers, back to whoever asked.
+    // The namespace's side: enter it, listen, and pass each query on.
     std::thread::spawn(move || {
+        let mut listener: Option<Arc<UdpSocket>> = None;
+        let mut entered = None;
+        let mut said = false;
         let mut buf = vec![0u8; BUFFER];
         loop {
-            let (n, from) = match upstream.recv_from(&mut buf) {
+            let now_there = place(&listen);
+            if now_there.is_none() || now_there != entered {
+                listener = None;
+                entered = None;
+                // Looked for often: `up` makes the namespace (or the
+                // link) just after the daemon starts, and is done a
+                // moment later, when what runs there may ask at once.
+                let Some(there) = now_there else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                match bind(&listen) {
+                    Ok(socket) => {
+                        listener = Some(Arc::new(socket));
+                        entered = Some(there);
+                        said = false;
+                    }
+                    // The link is there, its address not yet: a moment.
+                    Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => {
+                        std::thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    Err(e) => {
+                        if !said {
+                            eprintln!("fips-exit-client: the DNS relay {listen}: {e} (trying again)");
+                            said = true;
+                        }
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
+                    }
+                }
+            }
+            let Some(socket) = listener.clone() else { continue };
+            let (n, asker) = match socket.recv_from(&mut buf) {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!("fips-exit-client: the DNS relay: {e}");
+                    std::thread::sleep(Duration::from_secs(1));
+                    continue;
+                }
             };
-            let exit = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(state.exit()), 53, 0, 0));
-            // An answer, from the exit's resolver.
-            if from != exit || n < 12 || buf[2] & 0x80 == 0 {
+            // A query: the response bit clear, and one question, which its
+            // answer must repeat.
+            if question_end(&buf[..n]).is_none() || buf[2] & 0x80 != 0 {
+                state.counters.relay_dropped.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            let Some(waiting) =
-                book.lock().unwrap_or_else(|e| e.into_inner()).take(u16::from_be_bytes([buf[0], buf[1]]))
-            else {
-                continue;
-            };
-            // The exit answered, and how soon: the session's latency.
-            crate::daemon::mark(&state.counters.first_from_ms);
-            state.counters.answered_in(waiting.since.elapsed().as_millis());
-            buf[..2].copy_from_slice(&waiting.id);
-            let socket = listener.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(socket) = socket
-                && socket.send_to(&buf[..n], waiting.asker).is_ok()
-            {
-                state.counters.relay_answers.fetch_add(1, Ordering::Relaxed);
+            state.counters.relay_queries.fetch_add(1, Ordering::Relaxed);
+            if to_ask.send((buf[..n].to_vec(), asker, socket)).is_err() {
+                state.counters.relay_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     });
@@ -267,25 +314,66 @@ pub fn spawn(state: Arc<State>, listen: Listen) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_book_keeps_queries_apart_and_bounded() {
-        let mut book = Book::default();
-        let now = Instant::now();
-        let a: SocketAddr = "127.0.0.1:40000".parse().unwrap();
-        let b: SocketAddr = "127.0.0.1:40001".parse().unwrap();
-        // Two programs asking with the same ID get IDs of their own.
-        let one = book.enter(a, [0xab, 0xcd], now).unwrap();
-        let two = book.enter(b, [0xab, 0xcd], now).unwrap();
-        assert_ne!(one, two);
-        let w = book.take(two).unwrap();
-        assert_eq!((w.asker, w.id), (b, [0xab, 0xcd]));
-        assert!(book.take(two).is_none(), "an answer is given back once");
-        // At most IN_FLIGHT at once, until they time out.
-        let mut book = Book::default();
-        for i in 0..IN_FLIGHT {
-            assert!(book.enter(a, (i as u16).to_be_bytes(), now).is_some());
+    /// A query for `name`, type A, with the ID `id`.
+    fn query(id: [u8; 2], name: &str) -> Vec<u8> {
+        let mut q = id.to_vec();
+        q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+        for label in name.split('.') {
+            q.push(label.len() as u8);
+            q.extend_from_slice(label.as_bytes());
         }
-        assert!(book.enter(a, [0, 0], now).is_none());
-        assert!(book.enter(a, [0, 0], now + TIMEOUT).is_some(), "the old ones are forgotten");
+        q.extend_from_slice(&[0, 0, 1, 0, 1]);
+        q
+    }
+
+    /// Its answer: the response bit, one address.
+    fn answer(query: &[u8]) -> Vec<u8> {
+        let mut a = query.to_vec();
+        a[2] |= 0x80;
+        a[7] = 1;
+        a.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        a
+    }
+
+    #[test]
+    fn a_query_has_one_question() {
+        let q = query([0xab, 0xcd], "example.com");
+        assert_eq!(question_end(&q), Some(q.len()));
+        assert_eq!(question_end(&q[..q.len() - 1]), None, "cut short");
+        assert_eq!(question_end(&q[..11]), None, "no header");
+        let mut two = q.clone();
+        two[5] = 2;
+        assert_eq!(question_end(&two), None, "two questions");
+        let mut pointer = q.clone();
+        pointer[12] = 0xc0;
+        assert_eq!(question_end(&pointer), None, "a compression pointer");
+        // A name of more than 255 bytes, and no end.
+        let mut long = q[..12].to_vec();
+        for _ in 0..5 {
+            long.push(63);
+            long.extend_from_slice(&[b'a'; 63]);
+        }
+        assert_eq!(question_end(&long), None);
+    }
+
+    #[test]
+    fn an_answer_is_taken_only_for_its_own_question() {
+        let q = query([0x12, 0x34], "example.com");
+        assert!(answers(&q, &answer(&q)));
+        // DNS compares names without regard to case.
+        assert!(answers(&q, &answer(&query([0x12, 0x34], "ExAmple.COM"))));
+        // Another ID, another name, another type; not an answer at all;
+        // and no question in it.
+        assert!(!answers(&q, &answer(&query([0x12, 0x35], "example.com"))));
+        assert!(!answers(&q, &answer(&query([0x12, 0x34], "example.org"))));
+        assert!(!answers(&q, &answer(&query([0x12, 0x34], "exampl.com"))));
+        let mut aaaa = answer(&q);
+        aaaa[q.len() - 3] = 28;
+        assert!(!answers(&q, &aaaa));
+        assert!(!answers(&q, &q), "a query is no answer");
+        let mut none = answer(&q);
+        none[5] = 0;
+        assert!(!answers(&q, &none));
+        assert!(!answers(&q, &answer(&q)[..q.len() - 2]));
     }
 }

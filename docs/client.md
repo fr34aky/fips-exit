@@ -115,9 +115,9 @@ questions*). A node that does not turn the client on is not changed by it.
   comes from the holder of its key.
 - **The data plane's pieces**, now in `fips-exit-net` (`net/src/lib.rs`),
   which `fips-exitd` and the client share: `raw_socket` (bound to this
-  node's fips address; the kernel fragments what it sends and reassembles
-  what it receives), `mesh_address`, `inner_ipv4`, `open_tun` for Linux, and
-  the exit's blocked lists. A client is the exit's two loops with one peer
+  node's fips address and to the mesh interface; the kernel fragments what
+  it sends and reassembles what it receives), `mesh_address`,
+  `inner_ipv4`, `open_tun` for Linux, and the exit's blocked lists. A client is the exit's two loops with one peer
   and no accounts. The exit's TUN has no address of its own, so what the
   exit host sends itself (an ICMP error) comes from its uplink's address:
   public where the exit is on the internet itself, private where it sits
@@ -208,8 +208,12 @@ routing table and the mark are fixed by the pull requests that add them.
 The same on every system, except where said.
 
 - **Two raw sockets**, next-header 4 and 41, bound to this node's fips
-  address, as on the exit. A datagram from any address but the exit's is
-  dropped and counted. One from the exit is written to the TUN if its inner
+  address and to fips's interface, as on the exit: Linux takes a packet for
+  a local address on any interface, and fips vouches for its source only
+  over the mesh, so a neighbour on the LAN could otherwise send as the
+  exit. When fips makes its interface again they are bound to the new one
+  within a second. A datagram from any address but the exit's is dropped
+  and counted. One from the exit is written to the TUN if its inner
   packet is of the family its outer header names, whole, addressed to this
   node's inner address for that family, and from an address that the exit
   itself refuses to send to: the exit's two lists (`BLOCKED_V4`,
@@ -243,16 +247,20 @@ The same on every system, except where said.
   loaded, is *to be tried* in their phases. The exit clamps TCP's MSS in
   both directions; the client clamps it too, so that it does not rest on
   the exit.
-- **The DNS relay.** Queries go to port 53 of the exit's fips address from
-  a socket of the host's, bound to the fips address, and answers back to
-  the asker. Where the asker is in a namespace, a thread of the daemon
+- **The DNS relay.** Each query goes to port 53 of the exit's fips address
+  from a socket of its own in the host's namespace, bound to the fips
+  address and to fips's interface, on a port the kernel picks, with a
+  random ID of the relay's; an answer is taken only from the exit, with
+  that ID and the query's question, and goes back to the asker with its
+  own ID. Where the asker is in a namespace, a thread of the daemon
   enters it (`setns`, which on Linux a thread can do alone) and listens on
   `127.0.0.1:53` there, entering it again when it is made again; a jail is
   entered by a process, so on FreeBSD a child of the daemon will listen
   there and hand the queries over a socket pair. The relay parses nothing but the
-  header's ID, holds a bounded number of queries at once, and answers none
-  itself. `DNS=<address>` in the config sends the queries through the
-  tunnel to a resolver of the user's choice instead, as ordinary traffic.
+  header and the question, holds a bounded number of queries at once, and
+  answers none itself. `DNS=<address>` in the config sends the queries
+  through the tunnel to a resolver of the user's choice instead, as
+  ordinary traffic.
 - **The SOCKS5 proxy** (macOS's apps): on `127.0.0.1`, its outgoing
   connections from sockets bound to the TUN (`IP_BOUND_IF`), and its names
   resolved through the relay (`socks5h`).

@@ -1,12 +1,15 @@
 # Reputation of exits: design
 
-**Status: phase 1 released in 0.10.0 (2026-12-11); the rest proposed.**
-Decided with the user that day: what a client measures, states rather
-than a score, no weighting by payment, and no probing. Phase 1, *worked
-for you* from the client's own history, is built in fips-exit: the daemon
-keeps the history, `fips-exit-pay find` shows it. Where it differs from
-what was proposed, this says what was built. What is marked *to be tried*
-is what the design rests on and nobody has run yet.
+**Status: phase 1 released in 0.10.0; phases 3 and 4 designed, proposed
+(2026-12-11).** Decided with the user that day: what a client measures,
+states rather than a score, and no probing; for what is published, reports
+weighted by what was paid, anonymous unless the reporter puts their name to
+one, never the client's fips npub, the exit's age proven with
+OpenTimestamps, and no bond. Phase 1, *worked for you* from the client's
+own history, is built in fips-exit: the daemon keeps the history,
+`fips-exit-pay find` shows it. Where it differs from what was proposed,
+this says what was built. What is marked *to be tried* is what the design
+rests on and nobody has run yet.
 
 ## What this is for
 
@@ -18,14 +21,16 @@ a client learns of each exit it used, and shows it where exits are found:
 
 It is tied to the exit's fips key and to nothing else. No person's Nostr
 identity is in it: not the operator's (the [Web of Trust](web-of-trust.md)
-was withdrawn for that), and not the user's. The exit a client uses sees
+was withdrawn for that), and not the user's, unless they choose to put
+their name to a report. The exit a client uses sees
 that client's fips npub, as any fips node does whose packets it answers;
 nothing published for reputation carries it.
 
 The goal beyond phase 1 is that a new user, who has used no exit yet, can
 choose one that others found reliable, before buying there. What can be
 published for that without a person's identity, and without the exit
-faking it, is in *Later* below; phase 1 publishes nothing.
+faking it, is in *What others can see* below; phase 1 publishes
+nothing.
 
 What it cannot show is whether an exit logs or changes what it carries.
 
@@ -42,12 +47,21 @@ What it cannot show is whether an exit logs or changes what it carries.
 - **No probing.** A client learns from what it uses. Buying from an exit
   that is down fails and costs nothing; probing in advance would cost
   traffic, and tell exits who is looking.
-- **No weighting by payment** (for the reports of *Later*): one purchase,
-  one token, one report, whatever it cost.
-- **What is published can only warn** (*Later*). The exit would sign the
+- **Reports weigh what was paid** (phase 3), in sats, rounded down to a
+  power of ten unless the reporter chooses less. Proposed first as one
+  purchase, one token, one report, whatever it cost; changed the same day,
+  since tokens that cannot be tied to a person let money buy weight either
+  way (*Reports* below).
+- **Anonymous unless named.** A report carries no client's fips npub, ever;
+  the reporter may put their own Nostr name to it, by their choice alone.
+- **What is published can only warn** (phase 3). The exit would sign the
   tokens that make a report count, so it could make any number for
   itself, and with them any number of good reports. It will not report
-  itself, and a competitor has to buy from it for each report.
+  itself, and a competitor has to buy from it for each report, at the
+  weight it wants.
+- **For a new user: age, not a bond** (phase 4). How long the exit's key has
+  provably been there, by OpenTimestamps, beside what the exit says of
+  itself; no bitcoin locked as a pledge (*Decided against* below).
 
 ## What is already there
 
@@ -86,10 +100,11 @@ has sessions that did not reach an exit which still advertises and no
 longer carries (its own uplink down, the mesh's way from this node to it
 broken), as *avoid* needs. An exit that stops altogether leaves `find`'s
 list by itself within three hours: its advert is valid for three
-([Being found](being-found.md)). What the relay sends to the exit is traffic of the session, as
-what goes through the tunnel is: with `DNS=exit`, a dead exit fails the
-names first, and programs then send almost nothing into the tunnel. A
-session in which this node sent nothing either way is not kept.
+([Being found](being-found.md)). What the relay sends to the exit is
+traffic of the session, as what goes through the tunnel is: with
+`DNS=exit`, a dead exit fails the names first, and programs then send
+almost nothing into the tunnel. A session in which this node sent nothing
+either way is not kept.
 
 | What | How |
 | --- | --- |
@@ -207,55 +222,161 @@ Known since 2 Oct
 fips2go keeps its history in the app's own storage, of its own tunnel, by
 the same rules.
 
-## Later: what others can see
+## What others can see (phases 3 and 4)
 
 Phase 1 publishes nothing, so a new user sees nothing of other users'
-experience. Two things can be published without anyone's identity, and
-are to be designed in full when phase 1 has been used:
+experience. Two things are published, and neither carries a client's fips
+npub: problems reported by buyers (phase 3), and how long the exit's key
+has provably been there, beside what the exit says of itself (phase 4).
+Nothing published says that an exit is good: the exit could say that of
+itself as often as it liked.
 
-**Problem reports from buyers.** With each purchase the payment service
-gives a token, blind-signed with an RSA key of the exit's (RFC 9474, as
-Privacy Pass's publicly verifiable tokens): the client can later show that
-whoever holds it bought from this exit, and the exit cannot tell which
-purchase it was. The token is bound to a key the client makes for the
-report alone, so a token copied out of a report is of no use under
-another. A report says one of a few problems (*unreachable*, *paid but
-not served*, *broken*, *advert wrong*), as a Nostr event signed with that
-key; it goes out hours later, at random, and not over the mesh's relay,
-where the sending node's npub is known. The exit certifies its token key
-with its fips key, for one fixed period of 30 days (counted from 1970, so
-every exit's periods are the same), and names it in its adverts of that
-period: a different key per customer would tell them apart. Two keys of
-one exit certified for the same period are proof that it tried; an old
-period's key on a relay beside the new one is not, nor a report made
-later with an old period's token. Cashu's own blind signatures do not fit: checking
-one in public gives the exit what it needs to match it to the purchase.
+### Tokens at purchase (phase 3)
+
+With each purchase the payment service gives tokens, blind-signed with
+RSA keys of the exit's (RFC 9474, as Privacy Pass's publicly verifiable
+tokens, RFC 9578's type 2): proof that whoever holds them paid this exit,
+without the exit knowing which purchase they came from.
+
+- **Denominations.** There is a key for each amount: 1, 10, 100, 1000 and
+  10000 sat. A purchase gets tokens that sum to its price, as few as
+  possible: 350 sat is three of 100 and five of 10. Every buyer's tokens
+  are signed with the same keys, and which ones follow from the price
+  alone.
+- **Bound to the buyer.** The client makes a key for each purchase, its
+  *report key*, and each token's message is that key and a random nonce.
+  A token is of use only to whoever holds the report key: one copied out of
+  a report cannot be put into another.
+- **Kept** with the package's key, in `fips-exit-pay`'s state directory,
+  for 90 days, or until they are used.
+- Cashu's own blind signatures do not fit: checking one in public gives
+  the exit what it needs to match it to the purchase.
+
+### The period certificate (phases 3 and 4)
+
+Time is cut into periods of 30 days, counted from 1970 (period *n* is
+unix time divided by 2 592 000), the same for every exit.
+
+- For each period the exit signs, with its fips key, one **certificate**:
+  the period's number, and its token keys of that period, one for each
+  denomination. An exit that sells nothing signs one too, with no keys:
+  certificates are what its age is proven by (phase 4).
+- It is published on Nostr with the adverts, and the exit keeps all of
+  its certificates and publishes the old ones again.
+- **One per period.** A different set of keys for each customer would tell
+  them apart. Two certificates of one exit for the same period, with
+  different keys, are proof that it tried, which anyone can show. A key of
+  an earlier period on a relay beside the current one is not, nor a report
+  made later with an earlier period's tokens.
+- **No tokens.** An exit that names no token keys, or sells without giving
+  tokens, cannot be reported. The client notes a purchase without tokens
+  in its own history, and `find` says *gives no tokens* of an exit whose
+  certificate names none, so that refusing them is not cheaper than
+  serving well.
+
+### Reports (phase 3)
+
+- **What a report says:** one of a few problems:
+  - *unreachable*: it took the payment and could not be reached;
+  - *paid but not served*: it stopped carrying while the package had bytes
+    and time left;
+  - *broken*: reached, but nothing went through it, or names were not
+    answered;
+  - *advert wrong*: what it says of itself is not so, its country or its
+    speed.
+
+  Nothing more: no time but the day, no measurements, nothing of the
+  client's. What makes a report count is its tokens, and details would
+  tell the exit whose it is.
+- **One purchase each.** A report carries the exit's npub, the problem,
+  and tokens of one purchase, and is a Nostr event signed with that
+  purchase's report key. Never the client's fips npub: it would cost an
+  attacker nothing (fips keys are free to make), cost an honest reporter
+  their privacy, and tell the exit who reported.
+- **Its weight is the sats its tokens are worth.** By default the client
+  puts in tokens worth the largest power of ten not over the purchase's
+  price (a purchase of 350 sat reports with 100; one of 5000, with 1000),
+  so that it looks like other buyers' reports; the user may put in less,
+  never more than was bought. A token counts once: where two reports carry
+  the same one, they are shown as one.
+- **Named, if the user wants.** An event of the user's own Nostr key that
+  points to the report, with a signature of the report key over the user's
+  npub: only whoever made the report can put a name to it. It tells
+  everyone that this person bought from that exit. Its weight is the
+  report's; readers who follow the person see their name with it. Never
+  by default.
+- **Sent later.** Between 2 and 26 hours after it is made, at random, to
+  the relays exits publish to; not over the mesh's relay, where the
+  sending node's npub is known, and not through the exit it is about. A
+  client that goes through that exit with the whole machine sends it once
+  it goes through another, or directly. The relay learns the client's IP
+  address; Tor is the user's to add.
+- **How anonymous.** The exit knows who bought what, and when. A report
+  narrows it down to the buyers of at least its weight in that period: at
+  an exit with few buyers, to few. Rounding down to a power of ten is what
+  helps; it cannot help where one buyer alone paid that much.
+
+Why by weight: tokens cannot be tied to a person, so a buyer with ten
+tokens could send ten reports that look like ten people's. Money buys
+weight whatever the rules say; saying it in sats is honest, and makes a
+smear cost what it weighs, paid to the exit it smears.
+
+`find` shows them under the exit, those of the last 30 days, and nothing
+good:
+
+```text
+  3 reports in 30 days, backed by 1,200 sat: 2 paid but not served, 1 unreachable
+  1 of them by npub1… (you follow them)
+```
+
+With `--json`, `reports` (`sat`, `count`, `by_problem`, `named`).
 
 - They can only warn. The exit signs the tokens, so a good report could be
   its own; a bad one, it would not write.
-- An exit that names no token key, or sells without giving a token, could
-  not be reported. The client notes a purchase without a token in its own
-  history, and `find` says *gives no tokens* of an exit whose advert names
-  none, so that refusing them is not cheaper than serving well.
-- A false report costs a competitor the exit's cheapest package. Whether
-  reports alone can make an exit *avoid* (two *paid but not served* of
-  different tokens in 30 days, as first proposed), or only show *N
-  reports* with what they say, is open: the second costs a smear as much
-  and gains it less.
+- Whether reports alone can make an exit *avoid* (*paid but not served*
+  backed by enough sat, of more than one purchase), or only show what
+  they say, is open: the second costs a smear as much and gains it less.
 
-**Something a new user can trust before buying.** The open part. What an
-exit cannot fake about itself is little:
+### Age (phase 4)
 
-- *How long it has been there*, with timestamps a third party anchors
-  (OpenTimestamps on Bitcoin): its key's first advert, and that it went on
-  advertising. Weak: keys can be made now and used in a year.
-- *How many people bought from it*, without who: a count of tokens spent
-  in a public way would be the exit's own to inflate, as above.
-- *Others' measurements*: monitors that measure exits and publish it,
-  whom the user chooses to believe. That is trust in the monitors again,
-  but in a machine's key, not a person.
+- **Stamped.** When the exit signs a period's certificate, its script
+  sends the certificate's id to OpenTimestamps's public calendars, which
+  costs nothing; once a Bitcoin block holds it, hours later, it fetches the
+  proof and publishes it beside the certificate (NIP-03). The proof shows
+  that the certificate, signed with the exit's key, existed no later than
+  that block: nobody, the exit included, can make it older.
+- **Shown.** The first period with a proven certificate, and how many
+  periods since have one:
 
-None of these is decided.
+  ```text
+    on Nostr since 2026-03 (proven), certified 9 of the 10 periods since
+  ```
+
+- **What it stops:** an exit that sells and vanishes, and comes back under
+  a new key, starts at nothing each time.
+- **What it does not:** stamping costs nothing, so keys can be made now,
+  certified every period without ever serving anyone, and used in a year.
+  Age raises the bar from "now" to "planned a year ahead". That the exit
+  was offering service all along, in public, would need someone else to
+  have seen it: an open question. An old key can be sold or stolen, too:
+  age says nothing of who runs it now.
+
+### What the exit says of itself (phase 4)
+
+The advert may carry the exit's own figures: its uplink's speed, and the
+share of the last 30 days it was up. They are the operator's word, as its
+name and country are, and are shown as such (*it says*) beside the
+reports, which can contradict them (*advert wrong*).
+
+### Decided against
+
+- **A bond** (bitcoin locked under the exit's key): it makes many fake
+  exits cost capital, but nobody can take it for bad service without a
+  judge, the coins' history may lead to the operator, and it shuts out
+  operators without spare bitcoin, a phone's exit among them.
+- **Good reports.** Anonymous ones are the exit's to make; named ones
+  tell everyone who used which exit for the exit's benefit.
+- **The client's fips npub in anything published**, as above.
 
 ## Phases
 
@@ -264,8 +385,8 @@ None of these is decided.
 | 1 | The daemon's history, its counts split where the exit changes; `find` shows it, *worked for you* and *avoid*, sorts by it, and notes *known since* (built) | fips-exit |
 | 1b | *Served as paid*, and *avoid* for it | fips-exit |
 | 2 | The same in fips2go: its own history, the chip and the balloon | fips2go |
-| 3 | Tokens at purchase, the exit's token key in its advert; reports, and *N reports* | fips-exit, then fips2go |
-| 4 | Something a new user can trust before buying | open |
+| 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` | fips-exit, then fips2go |
+| 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word | fips-exit, then fips2go |
 
 ## Open questions
 
@@ -281,7 +402,23 @@ Each has the answer this design assumes until someone says otherwise.
 - **Speed without asking.** Measured only when the user asked for much.
   An exit used for messages only shows none. Assumed: none is shown, not a
   low number.
-- **Reports alone and *avoid*** (phase 3): see *Later*.
+- **Reports alone and *avoid*** (phase 3): see *Reports*. Assumed: they
+  only warn.
+- **Free exits** (phase 3): they sell nothing, so they give no tokens and
+  cannot be reported; a token given for using one would cost a smear
+  nothing. Assumed: a free exit has its age and the user's own history,
+  and nothing else.
+- **Few buyers** (phase 3): a report at an exit with few buyers in a period
+  narrows to few. Assumed: the client says so when the user is about to
+  send one at an exit it knows little of, and leaves it to them.
+- **Witnesses for age** (phase 4): stamping costs nothing, so age shows
+  that a key existed, not that it was offered in public. Others who stamp
+  what they see on the relays could show the second, and would have to be
+  trusted not to stamp what was never there. Assumed: none, until age is
+  seen to be gamed.
+- **Block headers** (phase 4): checking an OpenTimestamps proof needs
+  Bitcoin's block headers. Assumed: from two public sources that have to
+  agree, or the user's own node where there is one.
 - **The RSA library** (phase 3): `blind-rsa-signatures` 0.19, on `rsa`
   0.10, which moved to constant-time arithmetic. Whether that closes
   RUSTSEC-2023-0071 (Marvin) is to be checked before an exit signs with
@@ -292,6 +429,9 @@ Each has the answer this design assumes until someone says otherwise.
 
 - RFC 9474, RSA Blind Signatures; RFC 9578, Privacy Pass Issuance
   Protocols (its token type 2, publicly verifiable, blind RSA).
+- OpenTimestamps (opentimestamps.org): timestamps anchored in Bitcoin
+  blocks through public calendars; NIP-03, OpenTimestamps attestations for
+  Nostr events.
 - NUT-12 (Cashu): offline signature validation, and why it gives the
   mint the blinded message.
 - nostr-vpn's exit ratings (`mmalmi/nostr-vpn`,

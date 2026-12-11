@@ -32,6 +32,11 @@ its version, and that section becomes the release's notes
   checked as clients check one, refused where a relay has a newer one, and
   published ([The organization's
   list](docs/being-found.md#the-organizations-list)).
+- A relay on the mesh of one's own: [Running a relay on the
+  mesh](docs/relay-on-the-mesh.md), a how-to, and `relay/`, what it runs:
+  strfry in Docker at port 80 of the node's fips address alone, its write
+  policy for exits' adverts and operators' lists, the daily pruning of
+  lists, and their systemd units.
 
 ## [0.10.0] - 2026-12-11
 

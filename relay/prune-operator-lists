@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Deletes, from a relay on the fips mesh run by strfry, every operator's list
+whose author no current exit advert there names, and notes each one it
+deletes in PRUNED, which write-policy.py reads: no list of that author that
+is not newer is taken again (docs/relay-on-the-mesh.md).
+
+An advert is current when it was published in the last day and its
+expiration is still ahead: an exit publishes one every hour, valid for three,
+so a list stays while one of its exits is up, and goes a day after the last
+one stopped. fips-relay-prune.timer runs it once a day, on the relay's
+host.
+
+    STRFRY   how strfry is run here: by default in the container that
+             `start` runs, `docker exec fips-relay ./strfry`
+    PRUNED   the record write-policy.py reads, as this host sees it: by
+             default operator-lists-pruned beside this program
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+STRFRY = shlex.split(os.environ.get("STRFRY", "docker exec fips-relay ./strfry"))
+PRUNED = os.environ.get("PRUNED", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                               "operator-lists-pruned"))
+HEX64 = re.compile(r"[0-9a-f]{64}")
+DAY = 86400
+# Deleted in batches of this many ids, so that no command line grows long.
+BATCH = 500
+
+
+def scan(d):
+    """Every event of fips-exit's kind with this `d` that strfry holds."""
+    asked = json.dumps({"kinds": [30078], "#d": [d]})
+    out = subprocess.run(STRFRY + ["scan", asked], check=True, capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            yield json.loads(line)
+
+
+def value(event, name):
+    return next((tag[1] for tag in event.get("tags", [])
+                 if isinstance(tag, list) and len(tag) > 1 and tag[0] == name), None)
+
+
+def main():
+    now = int(time.time())
+    named = set()
+    for advert in scan("fips-exit"):
+        try:
+            current = int(advert["created_at"]) >= now - DAY and int(value(advert, "expiration")) > now
+        except (TypeError, ValueError, KeyError):
+            continue
+        operator = value(advert, "operator")
+        if current and operator and HEX64.fullmatch(operator):
+            named.add(operator)
+    gone = [event for event in scan("fips-exit-operator-list") if event["pubkey"] not in named]
+    if not gone:
+        return
+    # Noted before they are deleted: a run that stops between the two leaves
+    # a list noted and not deleted, which the next run deletes; never the
+    # other way round, which would let an older list in again.
+    with open(PRUNED, "a") as record:
+        for event in gone:
+            record.write(f"{event['pubkey']} {event['created_at']} {event['id']}\n")
+    for start in range(0, len(gone), BATCH):
+        ids = [event["id"] for event in gone[start:start + BATCH]]
+        subprocess.run(STRFRY + ["delete", "--filter=" + json.dumps({"ids": ids})], check=True)
+    print(f"pruned {len(gone)} operator list(s)", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

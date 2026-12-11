@@ -7,7 +7,7 @@ What the tests are, what they need, and what each checks. The
 cargo test --workspace          # the daemon's admission and routing rules, and the client's
 cargo build --release --workspace && unshare -Urnm test/netns.sh
 cargo test --manifest-path payd/Cargo.toml   # the advert's tags, the price, the payment service, find
-python3 -I -m unittest discover -s test      # the script's advert, on Nostr and on the local network
+python3 -I -m unittest discover -s test      # the script's advert, on Nostr and on the local network; the relay on the mesh
 ```
 
 The namespace test runs the payment service too, a mint for it and a
@@ -181,7 +181,13 @@ newest list is read against `operator.json`, said to name the exit or not,
 and carried to the relays that lack it or have an older one, never one
 that does not hold; a relay that cannot be reached, `advert show`, and an
 `OPERATOR` that is no npub are said; and what 0.8.0's operator setting
-left is said until it is gone.
+left is said until it is gone. Beside it, `test/test_relay.py` runs the
+relay on the mesh's write policy as strfry runs it, a line of JSON in and
+out for each event: adverts and lists taken in their form and refused out
+of it, with a reason; a list no newer than one pruned refused; anything
+else taken only from the host's own keys or from strfry itself. And the
+prune job against a stand-in for strfry: the lists no current advert
+names deleted and noted, the adverts left.
 
 The fifth, `test/machine-root.sh`, is what the namespace test cannot try
 without root, run as root in CI on a machine with systemd, cgroup v2 and

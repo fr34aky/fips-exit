@@ -1,0 +1,8 @@
+[Unit]
+Description=Prune the operators' lists no exit names from the relay on the fips mesh
+Documentation=https://github.com/fr34aky/fips-exit/blob/main/docs/relay-on-the-mesh.md
+After=fips-relay.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/fips-relay/prune-operator-lists

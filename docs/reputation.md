@@ -506,8 +506,9 @@ then has to publish again. Nothing of it goes into the mDNS record.
 
 ### The relay on the mesh
 
-Its write policy, which lives on its host and not in this repository,
-took adverts alone before phase 5 (kind 30078, `d` = `fips-exit`, an
+Its write policy, `relay/write-policy.py` here with the job that prunes
+(how to run a relay like it: [Running a relay on the
+mesh](relay-on-the-mesh.md)), took adverts alone before phase 5 (kind 30078, `d` = `fips-exit`, an
 expiration within 31 days, at most 30 tags and 8 KiB). Beside them it now
 takes lists, and its host prunes them (both in place since 2026-12-11):
 

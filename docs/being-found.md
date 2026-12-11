@@ -73,7 +73,8 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   with any connection; one on the mesh (`ws://<npub>.fips`) learns this
   node's npub, which the advert names anyway. Publish to more than one: a
   relay that is down, or that a phone's network does not reach, hides an
-  exit that is only there.
+  exit that is only there. Any fips node can run a relay on the mesh:
+  [Running a relay on the mesh](relay-on-the-mesh.md).
 - With `ACCESS=paid` and a payment service that sells nothing (it does
   not run, or no mint in `MINTS` was ever reached), the advert says
   `allow-list`, and `fips-exit advert` says so.

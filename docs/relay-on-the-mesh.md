@@ -1,0 +1,156 @@
+# Running a relay on the mesh
+
+A relay on the mesh is a Nostr relay that fips nodes reach over fips alone,
+at `ws://<its node's npub>.fips`. Exits publish their adverts to it, and
+`fips-exit-pay find` and fips2go phones find exits on it, even with no
+internet at all. This sets one up from scratch:
+[strfry](https://github.com/hoytech/strfry) in Docker, listening on the
+node's fips address alone, taking what fips exits publish and nothing else
+from strangers.
+
+## What you need
+
+- A Linux machine that runs fips all the time, with its key kept on disk
+  (`/etc/fips/fips.key`): the node's npub is the relay's address, so it must
+  stay the same. One that is always on: those who list the relay ask it
+  each time they look for exits.
+- Docker, Python 3 and git.
+- Nothing else on port 80 of the node's fips address.
+
+## 1. Get the files
+
+```sh
+git clone https://github.com/fr34aky/fips-exit
+sudo cp -r fips-exit/relay /opt/fips-relay
+```
+
+They are all in `/opt/fips-relay`, and the steps below expect them there:
+
+| | |
+|---|---|
+| `start` | runs strfry in Docker, at port 80 of the node's fips address |
+| `strfry.conf` | strfry's settings: the relay's name, and the write policy |
+| `write-policy.py` | what the relay takes, and what it refuses |
+| `prune-operator-lists` | the daily clean-up of operators' lists |
+| `fips-relay.service`, `fips-relay-prune.service`, `fips-relay-prune.timer` | the systemd units for those |
+| `fips-relay.nft` | the rule that lets the mesh in on port 80 |
+
+## 2. Let the mesh in on port 80
+
+fips's firewall drops whatever comes in over the mesh that nothing allows:
+
+```sh
+sudo cp /opt/fips-relay/fips-relay.nft /etc/fips/fips.d/
+sudo nft -f /etc/fips/fips.nft
+```
+
+If ufw filters the machine as well:
+`sudo ufw allow in on fips0 to any port 80 proto tcp`.
+
+## 3. Start it
+
+```sh
+sudo cp /opt/fips-relay/*.service /opt/fips-relay/*.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now fips-relay.service fips-relay-prune.timer
+```
+
+The first start downloads strfry's image. After a reboot it starts again on
+its own, as soon as fips has its address.
+
+## 4. Check it
+
+The relay's address is the node's npub:
+
+```sh
+cat /etc/fips/fips.pub      # npub1…
+```
+
+From another node on the mesh (on this one, the firewall is not crossed):
+
+```sh
+curl -H 'Accept: application/nostr+json' http://npub1….fips/
+```
+
+It answers with `"name":"fips relay on the mesh"`. Then
+`fips-exit-pay find --relays ws://npub1….fips` lists the exits that publish
+to it: none yet, until step 5.
+
+## 5. Tell exits and clients
+
+Its URL is `ws://npub1….fips`, the node's npub in place of `npub1…`.
+
+- **An exit** publishes to it once it is named in `ADVERT_RELAYS` in
+  `/etc/fips-exit/config`, beside the default ones:
+
+  ```sh
+  ADVERT_RELAYS="default ws://npub1….fips"
+  ```
+
+  It publishes within the hour; `sudo fips-exit advert` does it now.
+- **`fips-exit-pay find`** asks it with
+  `--relays "default ws://npub1….fips"`.
+- **fips2go:** *Settings*, *Mesh relays for finding exits*, one relay per
+  line.
+
+That is all. The sections below are for later.
+
+## What it takes
+
+Only what fips exits publish, from any key; `write-policy.py` checks each
+event as a client reads it, and refuses the rest with its reason:
+
+- **Exits' adverts:** kind 30078, `d` = `fips-exit`, an empty content, an
+  expiration within 31 days, at most 30 tags and 8 KiB. They go when they
+  expire, three hours after an exit stops.
+- **Operators' lists:** kind 30078, `d` = `fips-exit-operator-list`, an
+  empty content, at most one `name` (40 characters) and one `about` (200),
+  at most 100 exits as `p` tags, nothing else. Once a day the prune job
+  deletes the lists that no current advert names, and notes them in
+  `/opt/fips-relay/operator-lists-pruned`, so that the policy refuses an
+  older copy of one sent again. Why, in
+  [the design](reputation.md#the-relay-on-the-mesh).
+
+To have it take everything from keys of your own as well, put their hex in
+`AUTHORS` at the top of `/opt/fips-relay/write-policy.py`, and restart it:
+`sudo systemctl restart fips-relay`.
+
+## Keeping it up to date
+
+```sh
+cd fips-exit && git pull
+sudo cp relay/start relay/write-policy.py relay/prune-operator-lists /opt/fips-relay/
+sudo systemctl restart fips-relay
+```
+
+strfry's version is the image's tag in `start`.
+
+## When something is wrong
+
+`sudo journalctl -u fips-relay` shows what the relay says.
+
+- *fips0 has no fips address yet: is fips running?* fips is not up; the
+  relay tries again every ten seconds. If fips's interface has another
+  name, give it with `sudo systemctl edit fips-relay`:
+
+  ```ini
+  [Service]
+  Environment=MESH_IF=<the interface>
+  ```
+
+- *address already in use:* something else listens on port 80 of the fips
+  address.
+- Another node's `curl` waits and gives up: the firewall (step 2).
+- What strfry holds is in `/opt/fips-relay/db`. To start it empty:
+  `sudo systemctl stop fips-relay`, `sudo rm -r /opt/fips-relay/db`,
+  `sudo systemctl start fips-relay`; exits publish again within the hour.
+
+## Removing it
+
+```sh
+sudo systemctl disable --now fips-relay.service fips-relay-prune.timer
+sudo rm -r /etc/systemd/system/fips-relay* /etc/fips/fips.d/fips-relay.nft
+sudo systemctl daemon-reload
+sudo nft -f /etc/fips/fips.nft
+sudo rm -r /opt/fips-relay
+```

@@ -17,7 +17,12 @@ root:
   are made by another program over a control socket, which exists only when
   the config says `ACCESS=paid`, or `CLIENT_COUNTS=on` (then for the counts
   of the listed clients, and it takes no accounts), or the daemon is started
-  with `--control`.
+  with `--control`. And where no client goes: a network this host is on, or
+  this host (`Networks`), as the kernel says them now. It reads them when
+  it starts (the interfaces' addresses, `/proc/net/route` and
+  `/proc/net/ipv6_route`) and again whenever a netlink socket says an
+  address, a route or a link changed, and once a minute; it does not start,
+  and stops, when it cannot.
 - `fips-exit` (a Python script): everything around it. The client list, the
   TUN's routes, NAT to the uplink, an nftables table of its own, and the
   openings it makes in two firewalls it knows (fips's own, and ufw). And,
@@ -101,9 +106,10 @@ IPv4 address derived from the client's fips address.
 1. **Packets from the mesh.** Any node on a public mesh can send IP protocol
    4, 41 or 44 to this node. The kernel reassembles outer fragments; the
    daemon then reads the inner packet's version, length and source address
-   (`Clients::admits`) before anything is written to the TUN. What fips
-   guarantees is the outer source: it is the session's authenticated peer.
-   Everything inside is the sender's. With `ACCESS=paid` the firewalls in
+   (`Clients::admits`), and its destination (`Networks::holds`), before
+   anything is written to the TUN. What fips guarantees is the outer
+   source: it is the session's authenticated peer. Everything inside is the
+   sender's. With `ACCESS=paid` the firewalls in
    front of the daemon admit these packets from every node, so the daemon
    sees all of them, and the kernel reassembles fragments from anyone.
 2. **Packets from the internet**, arriving on the TUN after NAT, routed back
@@ -659,12 +665,17 @@ IPv4 address derived from the client's fips address.
   must close what it opened.
 - **Firewall leaks.** A client reaching this host, another client, or
   anything that is not the public internet — the uplink interface is usually
-  the LAN too, so the destination lists (`BLOCKED_V4`, `BLOCKED_V6` in the
-  script, the same as fips2go's container plus IPv6) are what keeps a client
-  off it, and a change that shortens them needs a reason; or the internet opening a connection to a
-  client. Also: rules left behind after `down`, and rules of someone else's
-  (fips's table, ufw's chains) changed beyond the tagged ones this script
-  adds.
+  the LAN too. Two things keep a client off it: the destination lists
+  (`BLOCKED_V4`, `BLOCKED_V6` in the script, the same as fips2go's
+  container plus IPv6), and a change that shortens them needs a reason; and
+  the daemon's refusal of every network this host is directly on and of its
+  own addresses (`Networks`), whatever the addresses are, which is what
+  keeps a client off a LAN on the ISP's global IPv6 prefix or a server's
+  public neighbours. A network of the host's left out of what the daemon
+  reads, or the daemon carrying on when it cannot read them, is a leak. Or
+  the internet opening a connection to a client. Also: rules left behind
+  after `down`, and rules of someone else's (fips's table, ufw's chains)
+  changed beyond the tagged ones this script adds.
 - **Injection into root's commands.** Anything from the list, the config or
   the command line reaching an nftables script or a command line without
   being parsed into an address or checked as an interface name first.
@@ -840,8 +851,9 @@ IPv4 address derived from the client's fips address.
   operator who wants no other relays names them instead), and the timer is
   not enabled by the installer.
 - **Parsing the inner packet.** Out-of-bounds reads and length arithmetic in
-  the two places that look inside a packet. A panic here is a remote
-  denial of service for every client.
+  the three places that look inside a packet (`Clients::admits`,
+  `Clients::route`, `Networks::holds`). A panic here is a remote denial of
+  service for every client.
 
 - **The command-line client doing more for an exit than paying it.** An
   exit, or whoever answers in its place, making `fips-exit-pay` show
@@ -961,11 +973,19 @@ IPv4 address derived from the client's fips address.
   milliseconds of computing for anyone who has opened a channel, ten times
   a second for each channel; opening one needs ecash locked at a mint, and
   an address has two.
-- **The uplink's own public address is not blocked** when the exit is
-  behind a NAT router. From inside, that address is the router: its admin
-  page and, through NAT loopback, every port it forwards. fips2go's exit
-  container looks the address up and keeps it blocked as it changes; here
-  the operator has to put it in `BLOCK_CIDRS`.
+- **The public address of a NAT router in front of the exit is not
+  blocked.** It is on no interface of this host, so the daemon does not see
+  it. From inside, that address is the router: its admin page and, through
+  NAT loopback, every port it forwards. fips2go's exit container asks
+  public services for it and keeps it blocked as it changes; here the
+  operator has to put it in `BLOCK_CIDRS`. A public address that is on the
+  uplink itself, as on a server, is refused.
+- **A network of this host's is refused from the moment the daemon has read
+  it.** The kernel says a change at once, and the daemon reads everything
+  again then: until it has (a few milliseconds), a prefix that has just
+  come is not refused yet. IPv4 routes are read from the main table only:
+  a network reached by a route without a gateway in another table, and in
+  no address's network, is not refused.
 - **No limit on clients, bandwidth or destinations** beyond the list itself.
   An account limits its members' bytes, not their rate.
 - **Two members that derive one inner IPv4 address.** 22 bits of the fips
@@ -1247,7 +1267,14 @@ IPv4 address derived from the client's fips address.
   by hand has no place in a root daemon with one dependency.
 - A member is counted before the firewall decides, so a packet to a
   destination the exit refuses is counted and then dropped. `docs/accounts.md`
-  says so.
+  says so. One to a network of this host's the daemon drops itself, before
+  it is passed on, and it is not counted.
+- A client reaches nothing on a network this host is directly on, public or
+  not: a server's neighbours in a data centre are neighbours, so a website
+  on one of them is out of reach through this exit. The daemon reads the
+  networks of every interface but its TUN, not of the uplink alone: what
+  would leave by another one the script's table drops anyway, and so the
+  daemon need not know which interface is the uplink.
 - An account's end is set, where its three numbers are only raised: it is a
   time somebody sold, and may be moved either way by whoever may write to the
   socket. The same command sent twice still changes nothing. A clock that

@@ -104,10 +104,17 @@ carried from it and to it. `status` then shows a line for each.
   the documentation ranges are refused as destinations in both families,
   whatever interface they would leave by. On a home network the uplink is
   also the LAN, so without this a client could open the router's admin page.
-  `BLOCK_CIDRS` adds to the list; nothing takes away from it. What is NOT
-  blocked yet is the uplink's own *public* address when the exit sits behind
-  a NAT router: from inside, that address is the router. If that matters,
-  put it in `BLOCK_CIDRS`.
+  `BLOCK_CIDRS` adds to the list; nothing takes away from it. And every
+  network this host is directly on, and its own addresses, whatever they
+  are: a home LAN's IPv6 is a global prefix of the ISP's, and a server
+  shares a public network with its provider's other customers. The daemon
+  has them from the kernel (the interfaces' addresses and the routes
+  without a gateway) and follows them as they change, a new prefix or a new
+  lease at once, with nothing to set; a website on the same network as the
+  exit is out of reach through it too. What is NOT blocked yet is the public
+  address of a NAT router in front of the exit: it is on no interface here,
+  and from inside it is the router. If that matters, put it in
+  `BLOCK_CIDRS`.
 
 - The exit sees its clients' internet traffic as any VPN endpoint does, and
   the internet sees the exit's address. Its operator may also count the

@@ -44,16 +44,17 @@
 //! The client list is re-read on SIGHUP.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fips_exit_net::{PROTO_IPV4, PROTO_IPV6, inner_ipv4, mesh_address, open_tun, raw_socket, sockaddr};
+use fips_exit_net::{PROTO_IPV4, PROTO_IPV6, inner_ipv4, last_error, mesh_address, open_tun, raw_socket, sockaddr};
 
 /// What an account may use and what it has used. An account is how
 /// something outside this daemon lets addresses that are not on the
@@ -617,6 +618,8 @@ struct Counters {
     to_internet: AtomicU64,
     to_clients: AtomicU64,
     refused: AtomicU64,
+    /// Packets of clients to a network this host is on ([`Networks`]).
+    to_host: AtomicU64,
     /// Packets of members whose account had no bytes left or was over,
     /// either way.
     exhausted: AtomicU64,
@@ -655,6 +658,9 @@ struct State {
     /// nothing carries nobody for an account, and answers none of their
     /// lookups.
     accounts: bool,
+    /// The networks this host is on, where no client goes: as the kernel
+    /// has them now ([`watch_networks`]).
+    networks: RwLock<Networks>,
 }
 
 impl State {
@@ -666,6 +672,10 @@ impl State {
 
     fn clients_mut(&self) -> RwLockWriteGuard<'_, Clients> {
         self.clients.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn networks(&self) -> RwLockReadGuard<'_, Networks> {
+        self.networks.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Read the client list again: what a SIGHUP asks for, which `fips-exit
@@ -686,6 +696,251 @@ impl State {
     }
 }
 
+
+// ---- The networks this host is on --------------------------------------------
+
+/// Where no client goes, whatever the script's lists say: the networks this
+/// host is directly on, and its own addresses. On a home network the uplink
+/// is the LAN, and its IPv6 prefix is the ISP's: global, so in no list, and
+/// the router, a NAS and a printer are in it. A server's uplink is often a
+/// public network it shares with the provider's other customers. A client's
+/// packet to either would leave by the uplink as this host's, a neighbour's,
+/// which the LAN's firewall, or the neighbour's, lets in.
+///
+/// Of every interface but the TUN, whose routes are the clients': what
+/// would leave by another interface than the uplink the script's table
+/// drops anyway, so the daemon need not know which one is the uplink. Of
+/// each address, the address and its network; and every route without a
+/// gateway that is not a default route (IPv4 from the main table, IPv6
+/// from all), which is how an on-link prefix is known that no address of
+/// this host's is in (DHCPv6 gives a /128, the router's advertisement the
+/// /64). Read from the kernel when the daemon starts and again whenever it
+/// says something changed ([`watch_networks`]).
+#[derive(Default, PartialEq)]
+struct Networks {
+    /// (network, mask)
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl Networks {
+    fn add_v4(&mut self, addr: u32, len: u32) {
+        let mask = if len == 0 { 0 } else { u32::MAX << (32 - len.min(32)) };
+        self.v4.push((addr & mask, mask));
+    }
+
+    fn add_v6(&mut self, addr: u128, len: u32) {
+        let mask = if len == 0 { 0 } else { u128::MAX << (128 - len.min(128)) };
+        self.v6.push((addr & mask, mask));
+    }
+
+    /// Each network once, and none that another holds.
+    fn tidy(mut self) -> Self {
+        // The widest first, so that what holds another is kept before it.
+        self.v4.sort_by_key(|&(net, mask)| (mask.count_ones(), net));
+        self.v6.sort_by_key(|&(net, mask)| (mask.count_ones(), net));
+        let mut tidy = Networks::default();
+        for (net, mask) in self.v4 {
+            if !tidy.v4.iter().any(|&(n, m)| net & m == n) {
+                tidy.v4.push((net, mask));
+            }
+        }
+        for (net, mask) in self.v6 {
+            if !tidy.v6.iter().any(|&(n, m)| net & m == n) {
+                tidy.v6.push((net, mask));
+            }
+        }
+        tidy
+    }
+
+    /// Is the destination of `inner`, an IP packet, in one of them? What is
+    /// too short to have one is, as nothing that short is a client's.
+    fn holds(&self, inner: &[u8]) -> bool {
+        match inner.first().map(|byte| byte >> 4) {
+            Some(4) if inner.len() >= 20 => {
+                let to = u32::from_be_bytes(inner[16..20].try_into().unwrap());
+                self.v4.iter().any(|&(net, mask)| to & mask == net)
+            }
+            Some(6) if inner.len() >= 40 => {
+                let to = u128::from_be_bytes(inner[24..40].try_into().unwrap());
+                self.v6.iter().any(|&(net, mask)| to & mask == net)
+            }
+            _ => true,
+        }
+    }
+}
+
+impl fmt::Display for Networks {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let v4 = self.v4.iter().map(|&(net, mask)| format!("{}/{}", std::net::Ipv4Addr::from(net), mask.count_ones()));
+        let v6 = self.v6.iter().map(|&(net, mask)| format!("{}/{}", Ipv6Addr::from(net), mask.count_ones()));
+        write!(f, "{}", v4.chain(v6).collect::<Vec<_>>().join(", "))
+    }
+}
+
+const RTF_GATEWAY: u32 = 0x0002;
+const RTF_REJECT: u32 = 0x0200;
+
+/// The routes without a gateway in `/proc/net/route` (IPv4, the main
+/// table), but default routes and those of the interface `skip`.
+fn routes_v4(text: &str, skip: &str, into: &mut Networks) -> Result<(), String> {
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.is_empty() {
+            continue;
+        }
+        let hex = |i: usize| fields.get(i).and_then(|field| u32::from_str_radix(field, 16).ok());
+        let (Some(to), Some(flags), Some(mask)) = (hex(1), hex(3), hex(7)) else {
+            return Err(format!("/proc/net/route says what is not a route: {line}"));
+        };
+        if fields[0] == skip || mask == 0 || flags & (RTF_GATEWAY | RTF_REJECT) != 0 {
+            continue;
+        }
+        // An address is written as the number its bytes make in this
+        // machine's order.
+        into.add_v4(u32::from_be_bytes(to.to_ne_bytes()), u32::from_be_bytes(mask.to_ne_bytes()).count_ones());
+    }
+    Ok(())
+}
+
+/// The same from `/proc/net/ipv6_route` (IPv6, every table).
+fn routes_v6(text: &str, skip: &str, into: &mut Networks) -> Result<(), String> {
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.is_empty() {
+            continue;
+        }
+        let parsed = (fields.len() == 10)
+            .then(|| {
+                let to = u128::from_str_radix(fields[0], 16).ok()?;
+                let len = u32::from_str_radix(fields[1], 16).ok().filter(|&len| len <= 128)?;
+                Some((to, len, u32::from_str_radix(fields[8], 16).ok()?))
+            })
+            .flatten();
+        let Some((to, len, flags)) = parsed else {
+            return Err(format!("/proc/net/ipv6_route says what is not a route: {line}"));
+        };
+        if fields[9] == skip || len == 0 || flags & (RTF_GATEWAY | RTF_REJECT) != 0 {
+            continue;
+        }
+        into.add_v6(to, len);
+    }
+    Ok(())
+}
+
+/// The addresses of every interface but `skip`, and their networks.
+fn addresses(skip: &str, into: &mut Networks) -> io::Result<()> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Err(last_error("getifaddrs"));
+    }
+    let mut at = list;
+    while !at.is_null() {
+        let entry = unsafe { &*at };
+        at = entry.ifa_next;
+        if entry.ifa_addr.is_null() || unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_bytes() == skip.as_bytes()
+        {
+            continue;
+        }
+        let mask = entry.ifa_netmask;
+        match i32::from(unsafe { (*entry.ifa_addr).sa_family }) {
+            libc::AF_INET => {
+                let addr = u32::from_be(unsafe { (*(entry.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr });
+                let len = if mask.is_null() {
+                    32
+                } else {
+                    u32::from_be(unsafe { (*(mask as *const libc::sockaddr_in)).sin_addr.s_addr }).count_ones()
+                };
+                into.add_v4(addr, 32);
+                into.add_v4(addr, len);
+            }
+            libc::AF_INET6 => {
+                let addr =
+                    u128::from_be_bytes(unsafe { (*(entry.ifa_addr as *const libc::sockaddr_in6)).sin6_addr.s6_addr });
+                let len = if mask.is_null() {
+                    128
+                } else {
+                    u128::from_be_bytes(unsafe { (*(mask as *const libc::sockaddr_in6)).sin6_addr.s6_addr })
+                        .count_ones()
+                };
+                into.add_v6(addr, 128);
+                into.add_v6(addr, len);
+            }
+            _ => {}
+        }
+    }
+    unsafe { libc::freeifaddrs(list) };
+    Ok(())
+}
+
+/// The networks this host is on now, as the kernel says them; `tun` is the
+/// daemon's own device.
+fn local_networks(tun: &str) -> Result<Networks, String> {
+    let mut networks = Networks::default();
+    addresses(tun, &mut networks).map_err(|e| e.to_string())?;
+    let read = |path: &str| std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"));
+    routes_v4(&read("/proc/net/route")?, tun, &mut networks)?;
+    routes_v6(&read("/proc/net/ipv6_route")?, tun, &mut networks)?;
+    Ok(networks.tidy())
+}
+
+/// A socket that wakes when an address, a route or a link of this host
+/// changes, in either family (netlink, as `ip monitor` listens), and after
+/// a minute without that.
+fn network_changes() -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+    if fd < 0 {
+        return Err(last_error("netlink socket"));
+    }
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    sa.nl_groups = (libc::RTMGRP_LINK
+        | libc::RTMGRP_IPV4_IFADDR
+        | libc::RTMGRP_IPV4_ROUTE
+        | libc::RTMGRP_IPV6_IFADDR
+        | libc::RTMGRP_IPV6_ROUTE) as u32;
+    let len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+    if unsafe { libc::bind(fd, (&raw const sa).cast(), len) } < 0 {
+        return Err(last_error("netlink bind"));
+    }
+    let minute = libc::timeval { tv_sec: 60, tv_usec: 0 };
+    let len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+    if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&raw const minute).cast(), len) } < 0 {
+        return Err(last_error("netlink timeout"));
+    }
+    Ok(socket)
+}
+
+/// Keeps [`State::networks`] what the kernel says: read again whenever
+/// `changes` ([`network_changes`]) wakes, whatever it says, and once a
+/// minute. Returns only when it cannot go on, and then the daemon stops:
+/// nobody could say any more where a client may go.
+fn watch_networks(state: &State, changes: RawFd, tun: &str) -> String {
+    let mut buf = vec![0u8; 8192];
+    loop {
+        if unsafe { libc::recv(changes, buf.as_mut_ptr().cast(), buf.len(), 0) } < 0 {
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                // A minute without a word, or more news than the socket
+                // could hold: read all the same.
+                Some(libc::EAGAIN | libc::ENOBUFS) => {}
+                _ => return format!("netlink: {e}"),
+            }
+        }
+        // What else has come is in the reading below.
+        while unsafe { libc::recv(changes, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) } > 0 {}
+        let networks = match local_networks(tun) {
+            Ok(networks) => networks,
+            Err(e) => return e,
+        };
+        if *state.networks() != networks {
+            eprintln!("fips-exitd: no client reaches this host's networks: {networks}");
+            *state.networks.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = networks;
+        }
+    }
+}
 
 /// Mesh → TUN, for one next-header value. Returns only on a socket error.
 fn from_mesh(state: &State, socket: RawFd, proto: i32, tun: RawFd) -> io::Error {
@@ -717,6 +972,12 @@ fn from_mesh(state: &State, socket: RawFd, proto: i32, tun: RawFd) -> io::Error 
                 continue;
             }
         };
+        // Not to a network this host is on, nor to this host: not counted,
+        // since it is not passed on.
+        if state.networks().holds(inner) {
+            state.counters.to_host.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         // A failed write is that packet's loss (the TUN's queue is full),
         // and nobody's bill: only what was passed on is counted.
         if unsafe { libc::write(tun, inner.as_ptr().cast(), inner.len()) } != inner.len() as isize {
@@ -1461,6 +1722,11 @@ fn run() -> Result<(), String> {
     let socket4 = raw_socket(PROTO_IPV4, &local).map_err(|e| e.to_string())?;
     let socket6 = raw_socket(PROTO_IPV6, &local).map_err(|e| e.to_string())?;
     let tun = open_tun(&args.tun).map_err(|e| e.to_string())?;
+    // The networks this host is on: watched first, so that nothing changes
+    // unseen between reading them and watching. Without them nobody is
+    // carried: the daemon does not start.
+    let changes = network_changes().map_err(|e| format!("cannot watch this host's networks: {e}"))?;
+    let networks = local_networks(&args.tun).map_err(|e| format!("this host's networks: {e}"))?;
 
     // Whether the clients on the list are counted: only if the config says
     // so (CLIENT_COUNTS=on). Decided before the list is read, and for as
@@ -1488,6 +1754,7 @@ fn run() -> Result<(), String> {
         Ipv6Addr::from(local),
         clients.len()
     );
+    eprintln!("fips-exitd: no client reaches this host's networks: {networks}");
     let state = Arc::new(State {
         clients_path: args.clients,
         clients: RwLock::new(clients),
@@ -1495,7 +1762,16 @@ fn run() -> Result<(), String> {
         epoch: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos() as u64),
         resolver: AtomicBool::new(false),
         accounts: sells || !args.control.is_empty(),
+        networks: RwLock::new(networks),
     });
+    {
+        let (state, tun) = (state.clone(), args.tun.clone());
+        std::thread::spawn(move || {
+            let e = watch_networks(&state, changes.as_raw_fd(), &tun);
+            eprintln!("fips-exitd: this host's networks: {e}; stopping, as nobody could say where a client may go");
+            std::process::exit(1);
+        });
+    }
 
     for (socket, proto) in [(socket4.as_raw_fd(), PROTO_IPV4), (socket6.as_raw_fd(), PROTO_IPV6)] {
         let (state, tun) = (state.clone(), tun.as_raw_fd());
@@ -1589,7 +1865,7 @@ fn run() -> Result<(), String> {
         // Once a minute, and only if something moved: a line for the journal.
         let state = state.clone();
         std::thread::spawn(move || {
-            let mut last = (0, 0, 0, 0, 0, 0, 0, 0);
+            let mut last = (0, 0, 0, 0, 0, 0, 0, 0, 0);
             loop {
                 std::thread::sleep(Duration::from_secs(60));
                         // A member that waits for its inner IPv4 address has it
@@ -1602,6 +1878,7 @@ fn run() -> Result<(), String> {
                     c.to_internet.load(Ordering::Relaxed),
                     c.to_clients.load(Ordering::Relaxed),
                     c.refused.load(Ordering::Relaxed),
+                    c.to_host.load(Ordering::Relaxed),
                     c.exhausted.load(Ordering::Relaxed),
                     c.unrouted.load(Ordering::Relaxed),
                     c.dns_answered.load(Ordering::Relaxed),
@@ -1610,9 +1887,9 @@ fn run() -> Result<(), String> {
                 );
                 if now != last {
                     eprintln!(
-                        "fips-exitd: packets to internet {}, to clients {}, refused {}, out of bytes or time {}, \
-                         unrouted {}; DNS answered {}, refused {}, failed {}",
-                        now.0, now.1, now.2, now.3, now.4, now.5, now.6, now.7
+                        "fips-exitd: packets to internet {}, to clients {}, refused {}, to this host's networks {}, \
+                         out of bytes or time {}, unrouted {}; DNS answered {}, refused {}, failed {}",
+                        now.0, now.1, now.2, now.3, now.4, now.5, now.6, now.7, now.8
                     );
                     last = now;
                 }
@@ -1668,6 +1945,84 @@ mod tests {
         p[8..24].copy_from_slice(&src);
         p[24..40].copy_from_slice(&dst);
         p
+    }
+
+    /// `/proc/net/route` as the kernel writes it: an address is the number
+    /// its bytes make in this machine's order.
+    fn route_v4(iface: &str, to: [u8; 4], via: [u8; 4], flags: u32, len: u32) -> String {
+        let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
+        format!(
+            "{iface}\t{:08X}\t{:08X}\t{flags:04X}\t0\t0\t0\t{:08X}\t0\t0\t0\n",
+            u32::from_ne_bytes(to),
+            u32::from_ne_bytes(via),
+            u32::from_ne_bytes(mask.to_be_bytes())
+        )
+    }
+
+    fn route_v6(iface: &str, to: &str, len: u32, via: &str, flags: u32) -> String {
+        let hex = |a: &str| format!("{:032x}", u128::from_be_bytes(addr(a)));
+        format!(
+            "{} {len:02x} {} 00 {} 00000400 00000001 00000000 {flags:08x} {iface:>8}\n",
+            hex(to),
+            hex("::"),
+            hex(via)
+        )
+    }
+
+    const ROUTE_HEADER: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+
+    #[test]
+    fn the_hosts_networks_are_its_routes_without_a_gateway() {
+        let mut v4 = String::from(ROUTE_HEADER);
+        v4 += &route_v4("wan", [0, 0, 0, 0], [8, 8, 8, 2], 0x3, 0); // the default route
+        v4 += &route_v4("wan", [5, 6, 7, 0], [0; 4], 0x1, 24); // the uplink's network: a public one
+        v4 += &route_v4("wan", [10, 9, 0, 0], [5, 6, 7, 9], 0x3, 16); // by a gateway
+        v4 += &route_v4("*", [203, 0, 113, 0], [0; 4], 0x201, 24); // unreachable
+        v4 += &route_v4("fipsexit0", [100, 81, 34, 51], [0; 4], 0x5, 32); // a client's
+        let mut v6 = route_v6("wan", "2a02:8100:1::", 64, "::", 0x1); // the LAN's, global
+        v6 += &route_v6("wan", "2a02:8100:3::", 64, "::", 0x1); // on-link, with a /128 address
+        v6 += &route_v6("wan", "2a02:8100:3::1", 128, "::", 0x8020_0001); // that address
+        v6 += &route_v6("wan", "::", 0, "2001:4860:1::2", 0x3); // the default route
+        v6 += &route_v6("wan", "2001:db9::", 32, "fe80::1", 0x3); // by a gateway
+        v6 += &route_v6("fipsexit0", A, 128, "::", 0x1); // a client's
+        v6 += &route_v6("lo", "::", 0, "::", 0x0020_0200); // the kernel's own unreachable
+        let mut networks = Networks::default();
+        routes_v4(&v4, "fipsexit0", &mut networks).unwrap();
+        routes_v6(&v6, "fipsexit0", &mut networks).unwrap();
+        assert_eq!(networks.tidy().to_string(), "5.6.7.0/24, 2a02:8100:1::/64, 2a02:8100:3::/64");
+        // What the kernel would not write stops the daemon, rather than
+        // leaving a network out.
+        assert!(routes_v4("Iface\nwan\tnot-hex\n", "", &mut Networks::default()).is_err());
+        let too_long = route_v6("wan", "::", 0, "::", 1).replace(" 00 ", " 81 ");
+        assert!(routes_v6(&too_long, "", &mut Networks::default()).is_err());
+        assert!(routes_v6("2a02 40\n", "", &mut Networks::default()).is_err());
+    }
+
+    #[test]
+    fn no_client_goes_to_a_network_of_the_hosts() {
+        let mut networks = Networks::default();
+        networks.add_v4(u32::from_be_bytes([5, 6, 7, 1]), 24);
+        networks.add_v4(u32::from_be_bytes([5, 6, 7, 1]), 32);
+        networks.add_v4(u32::from_be_bytes([8, 8, 8, 1]), 32);
+        networks.add_v6(u128::from_be_bytes(addr("2a02:8100:1::1")), 64);
+        networks.add_v6(u128::from_be_bytes(addr("2a02:8100:1::1")), 128);
+        networks.add_v6(u128::from_be_bytes(addr("2a02:8100:1::")), 64);
+        let networks = networks.tidy();
+        // Each once, and none that another holds.
+        assert_eq!(networks.to_string(), "5.6.7.0/24, 8.8.8.1/32, 2a02:8100:1::/64");
+        let me = addr(A);
+        for (to, held) in [([5, 6, 7, 50], true), ([8, 8, 8, 1], true), ([8, 8, 8, 2], false), ([5, 6, 8, 1], false)] {
+            assert_eq!(networks.holds(&v4([100, 81, 34, 51], to, 40)), held, "{to:?}");
+        }
+        for (to, held) in [("2a02:8100:1::50", true), ("2a02:8100:1:1::50", false), ("2001:4860::1", false)] {
+            assert_eq!(networks.holds(&v6(me, addr(to), 60)), held, "{to}");
+        }
+        // Nothing to look at is not let through.
+        assert!(networks.holds(&[]));
+        assert!(networks.holds(&[0x45; 19]));
+        assert!(networks.holds(&[0x60; 39]));
+        // With none, everything passes that has a destination.
+        assert!(!Networks::default().holds(&v4([100, 81, 34, 51], [5, 6, 7, 50], 40)));
     }
 
     #[test]
@@ -1761,6 +2116,7 @@ mod tests {
             epoch: 7,
             resolver: AtomicBool::new(true),
             accounts: true,
+            networks: RwLock::default(),
         };
         let reply = control_reply(&state, line.as_bytes(), now);
         *clients = std::mem::take(&mut *state.clients_mut());
@@ -1979,6 +2335,7 @@ mod tests {
             epoch: 1,
             resolver: AtomicBool::new(true),
             accounts: false,
+            networks: RwLock::default(),
         };
         let say = |line: &str| control_reply(&state, line.as_bytes(), Instant::now());
         for line in [format!("put pkg 1000 0 0 {C}"), "grant pkg 5".into(), "until pkg 0".into(),
@@ -2281,6 +2638,7 @@ mod tests {
             epoch: 42,
             resolver: AtomicBool::new(false),
             accounts: true,
+            networks: RwLock::default(),
         });
         std::thread::spawn(move || serve_control(state, listener));
 

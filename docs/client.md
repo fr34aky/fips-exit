@@ -734,13 +734,14 @@ A paid exit counts what all of them use against this node's package.
   in its state directory (`seen`); see [Reputation of exits](reputation.md).
   Where adverts name an operator (`["operator", <key>]`), each relay is
   asked, on the same connection, a second question for those operators'
-  lists, by author (100 at most); a list counts as an advert does, by its
-  signature and as `operator::List::read` reads it, and the newest of each
-  operator, from a relay now or kept in the state directory (`operators`),
-  decides *run by*: only where the operator's list names the exit too.
-  `--operator <npub>` keeps one operator's exits. `fips-exit-pay operator`
-  is the organization's side: its list shown, a new one printed to be
-  signed elsewhere, a signed one checked and published.
+  lists, by author, of the adverts that hold (fifty to a question, an
+  operator a full answer left out asked again); a list counts as an advert
+  does, by its signature and as `operator::List::read` reads it, its content
+  empty, and the newest of each operator, from a relay now or kept in the
+  state directory (`operators`), decides *run by*: only where the operator's
+  list names the exit too. `--operator <npub>` keeps one operator's exits.
+  `fips-exit-pay operator` is the organization's side: its list shown, a new
+  one printed to be signed elsewhere, a signed one checked and published.
 - `fips-exit-client use <npub>` (root) writes `EXIT=` into the config,
   leaving the rest of the file as it was, tells a running daemon (SIGHUP,
   its process known from the status file and checked by its command line),

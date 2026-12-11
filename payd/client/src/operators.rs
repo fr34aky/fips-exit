@@ -164,7 +164,8 @@ fn newest_on<'r>(
                 let (tls, filter) = (&tls, filter.clone());
                 let thread = scope.spawn(move || {
                     let mut socket = find::connect(relay, at, tls)?;
-                    let (events, stopped) = find::question(&mut socket, SUBSCRIPTION, filter, ASKED_LISTS);
+                    let deadline = std::time::Instant::now() + find::WAIT;
+                    let (events, stopped) = find::question(&mut socket, SUBSCRIPTION, filter, ASKED_LISTS, deadline);
                     find::leave(socket);
                     match stopped {
                         Some(why) if events.is_empty() => Err(why),
@@ -249,12 +250,20 @@ pub(crate) fn operator(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     let key = identity::npub_key(npub).ok_or_else(|| Stop::Usage(format!("{} is no npub", plain(npub, 80))))?;
     let operator = hex(&key);
     let found = newest_on(&asking, &operator, now);
-    if !said_of(&failed, &found, &relays, around) {
-        return Err(Stop::Failed("no relay answered".into()));
-    }
+    let answered = said_of(&failed, &found, &relays, around);
     let newest = newest_of(&found);
     if let Some(list) = list_asked(asked).map_err(Stop::Usage)? {
+        if !answered {
+            note!(
+                around,
+                "fips-exit-pay: no relay answered: the list is dated now, which may be before its newest; \
+                 --publish checks that"
+            );
+        }
         return make(&operator, list, newest, now, around);
+    }
+    if !answered {
+        return Err(Stop::Failed("no relay answered".into()));
     }
     let Some(newest) = newest else {
         if asked.has("--json") {
@@ -361,10 +370,16 @@ fn publish(
 ) -> Result<u8, Stop> {
     let mut text = String::new();
     let read = match file {
-        "-" => around.input.take(MOST_READ).read_to_string(&mut text),
-        file => std::fs::File::open(file).and_then(|file| file.take(MOST_READ).read_to_string(&mut text)),
+        "-" => around.input.take(MOST_READ + 1).read_to_string(&mut text),
+        file => std::fs::File::open(file).and_then(|file| file.take(MOST_READ + 1).read_to_string(&mut text)),
     };
     read.map_err(|e| Stop::Failed(format!("the list could not be read from {}: {e}", plain(file, 200))))?;
+    if text.len() as u64 > MOST_READ {
+        return Err(Stop::Failed(format!(
+            "what was given is longer than a list is ({} KiB at most)",
+            MOST_READ / 1024
+        )));
+    }
     let event: Value = serde_json::from_str(text.trim())
         .map_err(|_| Stop::Failed("what was given is no Nostr event: one JSON object, as a signer gives it".into()))?;
     let secp = secp256k1::Secp256k1::verification_only();
@@ -710,6 +725,7 @@ mod tests {
         let three_names = signed(55, NOW, &json!([["d", operator::D_TAG], ["name", "a"], ["name", "b"]]));
         for (given, said) in [
             ("not json".to_string(), "no Nostr event"),
+            (" ".repeat(MOST_READ as usize + 1), "longer than a list is"),
             (forged.to_string(), "does not hold"),
             (content.to_string(), "its content empty"),
             (three_names.to_string(), "no operator's list as clients read one"),

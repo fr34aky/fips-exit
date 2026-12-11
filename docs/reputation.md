@@ -546,15 +546,26 @@ Public relays keep lists, or drop them, by their own rules, as any event.
   other alone.
 - **Asked after the adverts.** When an advert names an operator, `find`
   asks each relay a second question, on the same connection, for the
-  lists (`d` = `fips-exit-operator-list`) of the operators the adverts
-  name, at most 100. Not every list with the adverts, which would cost no
-  second round: anyone can publish lists, and enough of them would crowd
-  adverts, or a company's list, out of a relay's answer. Asked by author,
-  a company's list cannot be crowded out, and the question says only what
-  the adverts every client gets say. Each list's signature is checked as
-  an advert's is, and its form (at most one `name` and one `about`, at
-  most 100 exits; a list that breaks it is passed over), and the newest of
-  each operator counts.
+  lists (`d` = `fips-exit-operator-list`) of the operators that its
+  adverts name, of those adverts that hold (signed, and not out of date),
+  each under a subscription of its own. Not every list with the adverts,
+  which would cost no second round: anyone can publish lists, and enough
+  of them would crowd adverts, or a company's list, out of a relay's
+  answer. Asked by author, a company's list cannot be crowded out, and the
+  question says only what the adverts every client gets say. Fifty
+  operators to a question, two lists each, for relays that keep older
+  lists too; an operator that a full answer left out is asked again, ten
+  questions at most, within the time a relay has for its adverts. Each
+  list's signature is checked as an advert's is, its content has to be
+  empty, and its form (at most one `name` and one `about`, at most 100
+  exits; a list that breaks it is passed over), and the newest of each
+  operator counts.
+- **Each relay for its own adverts.** A relay is asked for the lists of
+  the operators its own adverts name, not for those named on other relays,
+  which would cost a round across all relays after the first. A list that
+  reached a relay without the exit's advert is found there once the exit
+  carries it to the relays it publishes to, within the hour, or once the
+  organization publishes it to those.
 - **Kept.** The client keeps the newest list it has seen of each operator
   it has shown as running an exit, beside what `find` notes as *seen*: a
   relay that still serves an older list cannot undo a taking off the

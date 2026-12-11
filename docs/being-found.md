@@ -135,7 +135,8 @@ fips-exit-pay operator --publish signed.json
   list replaces the one before. It says on standard error which exits
   that adds and which it takes off, and dates the list now, or a second
   after the newest on the relays, if that is later: a list that loses to an
-  earlier one by its date would count nowhere.
+  earlier one by its date would count nowhere. Where no relay answers, it
+  is dated now, and `--publish` checks it.
 - `--publish` checks the signed list as a client will (signature, form,
   date) and refuses it if a relay has a newer one of the organization's,
   or if no relay answers; then sends it to the relays that answered (`-`

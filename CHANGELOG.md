@@ -7,6 +7,17 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- `fips-exit status`, `accounts`, `wallet`, `orders` and `packages` take
+  `--json`: what each shows, as one line of JSON, for programs such as
+  fips-ui ([Counting](docs/running-an-exit.md#counting)).
+- Each run of `fips-exit advert` keeps what it did in
+  `/var/lib/fips-exit/advert.json`, readable by anyone, as all of it is
+  public: what each relay said, the local network, why there was no
+  advert, and with `OPERATOR` whether the organization's newest list names
+  the exit and where it was carried ([Being found](docs/being-found.md)).
+
 ## [0.11.0] - 2026-12-11
 
 Run by an organization: an exit can name the organization that runs it, and

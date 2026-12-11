@@ -65,7 +65,8 @@ stat                                                          epoch=<start> acco
 ```
 
 Whoever can write to that socket decides who uses the exit and for how much.
-`sudo fips-exit accounts` shows the accounts and what each has used.
+`sudo fips-exit accounts` shows the accounts and what each has used
+(`--json`: as one line of JSON, for programs).
 
 What `ACCESS=paid` changes on the machine, beyond what the list alone does:
 

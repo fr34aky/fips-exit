@@ -13,8 +13,10 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import ipaddress
 import json
 import os
+import signal
 import socket
 import struct
 import sys
@@ -579,8 +581,9 @@ class AdvertCommand(unittest.TestCase):
         with open(self.key, "w") as f:
             f.write(bech32("nsec", KEY) + "\n")
         self.config = os.path.join(self.dir.name, "config")
-        self.saved = (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT)
+        self.saved = (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT, x.ADVERT_STATE)
         x.CONFIG = self.config
+        x.ADVERT_STATE = os.path.join(self.dir.name, "state", "advert.json")
         x.OPERATOR_LEFT = os.path.join(self.dir.name, "operator.json")
         # No payment service, unless a test stands one in.
         x.PAYD_ADMIN = os.path.join(self.dir.name, "admin.sock")
@@ -589,7 +592,11 @@ class AdvertCommand(unittest.TestCase):
         self.addCleanup(self.restore)
 
     def restore(self):
-        x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT = self.saved
+        x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT, x.ADVERT_STATE = self.saved
+
+    def advert_state(self):
+        with open(x.ADVERT_STATE) as file:
+            return json.load(file)
 
     def service(self, answers):
         """A payment service's socket for the operator: `answers` by command."""
@@ -661,6 +668,7 @@ class Command(AdvertCommand):
         self.configure(ADVERT_MDNS="on", ADVERT_NAME="Here", COUNTRY="DE")
         status, out = self.run_advert()
         self.assertEqual((status, out), (0, "local network: announced (_fips-exit._udp, through Avahi)\n"))
+        self.assertEqual((self.advert_state()["lan"], self.advert_state()["advertised"]), ("announced", True))
         with open(service) as file:
             text = file.read()
         self.assertIn("<name>Here</name>", text)
@@ -672,6 +680,12 @@ class Command(AdvertCommand):
         self.assertIn(["country", "DE"], event["tags"])
         self.assertTrue(x.schnorr_verify(bytes.fromhex(event["id"]), bytes.fromhex(event["pubkey"]),
                                          bytes.fromhex(event["sig"])))
+        # Written, but Avahi does not run: not announced, and the state says why.
+        x.subprocess.run = lambda *a, **k: unittest.mock.Mock(returncode=3)
+        self.run_advert()
+        self.assertFalse(self.advert_state()["advertised"])
+        self.assertIn("avahi-daemon is not running", self.advert_state()["lan"])
+        x.subprocess.run = lambda *a, **k: unittest.mock.Mock(returncode=0)
         # The exit stopped: taken back.
         x.tun_present = lambda config: False
         self.assertEqual(self.run_advert()[1], "fips-exit: no longer on the local network\n"
@@ -794,6 +808,115 @@ class Command(AdvertCommand):
                          ["o1123456789abcdef", "open", "invoice", "small", "-", "npub1abc"])
         self.assertEqual(rows[3].split()[:3], ["o2123456789abcdef", "ended", "invoice"])
         self.assertEqual(rows[4].split()[:3], ["o3123456789abcdef", "more", "chain"])
+
+    def test_the_wallet_orders_and_packages_say_the_same_as_json(self):
+        self.service({
+            "wallet": "mint https://mint.example.org reached 1564 0 2064 invoices 500 room onchain\n"
+                      "mint https://b.example away 0 64 0 tokens 0 full offchain\n"
+                      "mint https://old.example reached 7 0 7 invoices 0 room\nok 3 500000 me@example.org 20000\n",
+            "orders": "order o0123456789abcdef paid 1800000000 fd77::7 1gb 1500 1500 1 p0123456789abcdef "
+                      "https://mint.example.org cashu\norder o1123456789abcdef open 1800000060 npub1abc small 64 0 0 - "
+                      "https://mint.example.org bolt11\nok 2\n",
+            "packages": "package p0123456789abcdef paid 1000000000 300 200 1800086400 fd77::7,fd77::8 a gift\n"
+                        "package p1123456789abcdef given 5000 0 0 0 -\nok 2\n"})
+        status, out = self.run_command(lambda: x.cmd_wallet(as_json=True))
+        self.assertEqual(status, 0, out)
+        self.assertEqual(json.loads(out), {
+            "mints": [{"url": "https://mint.example.org", "state": "reached", "holds": 1564, "under_way": 0,
+                       "sold": 2064, "paid_out": 500, "invoices": True, "chain": True, "full": False},
+                      {"url": "https://b.example", "state": "away", "holds": 0, "under_way": 64, "sold": 0,
+                       "paid_out": 0, "invoices": False, "chain": False, "full": True},
+                      {"url": "https://old.example", "state": "reached", "holds": 7, "under_way": 0, "sold": 7,
+                       "paid_out": 0, "invoices": True, "chain": None, "full": False}],
+            "cap": 500000, "sweep_to": "me@example.org", "sweep_above": 20000})
+        status, out = self.run_command(lambda: x.cmd_orders(as_json=True))
+        self.assertEqual(status, 0, out)
+        self.assertEqual(json.loads(out), {"orders": [
+            {"order": "o0123456789abcdef", "state": "paid", "created": 1800000000, "buyer": "fd77::7", "offer": "1gb",
+             "sat": 1500, "paid_sat": 1500, "fee_sat": 1, "package": "p0123456789abcdef",
+             "mint": "https://mint.example.org", "method": "cashu"},
+            {"order": "o1123456789abcdef", "state": "open", "created": 1800000060, "buyer": "npub1abc",
+             "offer": "small", "sat": 64, "paid_sat": 0, "fee_sat": 0, "package": None,
+             "mint": "https://mint.example.org", "method": "bolt11"}]})
+        status, out = self.run_command(lambda: x.cmd_packages(as_json=True))
+        self.assertEqual(status, 0, out)
+        self.assertEqual(json.loads(out), {"packages": [
+            {"package": "p0123456789abcdef", "standing": "paid", "granted": 1000000000, "used_in": 300,
+             "used_out": 200, "until": 1800086400, "members": ["fd77::7", "fd77::8"], "label": "a gift"},
+            {"package": "p1123456789abcdef", "standing": "given", "granted": 5000, "used_in": 0, "used_out": 0,
+             "until": None, "members": [], "label": ""}]})
+        self.assertEqual(len(out.splitlines()), 1, "one line")
+
+    def test_json_is_said_only_by_the_commands_that_take_it_and_alone(self):
+        for argv in (["list", "--json"], ["wallet", "out", "--json"], ["wallet", "--json", "--json"],
+                     ["advert", "--json"], ["status", "--json", "x"]):
+            with self.assertRaises(SystemExit) as stopped:
+                x.main(["fips-exit"] + argv)
+            self.assertEqual(stopped.exception.code, x.__doc__, argv)
+        # Elsewhere --json is a word like any other: a package's label, say.
+        with unittest.mock.patch.object(x, "cmd_grant") as grant:
+            x.main(["fips-exit", "grant", "1gb", "30", "fd77::7", "--json", "label"])
+        grant.assert_called_once_with("1gb", "30", "fd77::7", "--json", "label")
+        # And what goes wrong in a command is not taken for a mistyped one.
+        with unittest.mock.patch.object(x, "cmd_wallet", side_effect=TypeError("a bug")):
+            with self.assertRaises(TypeError):
+                x.main(["fips-exit", "wallet", "--json"])
+
+    def test_a_run_stopped_by_systemd_or_anything_else_keeps_why(self):
+        self.configure(ADVERT_RELAYS="ws://127.0.0.1:9")
+        before = signal.getsignal(signal.SIGTERM)
+        with unittest.mock.patch.object(x, "advert", side_effect=lambda what, state: os.kill(os.getpid(), signal.SIGTERM)):
+            status, _ = self.run_advert()
+        self.assertEqual(status, "fips-exit: stopped: the run took too long (SIGTERM)")
+        self.assertEqual(self.advert_state()["why"], "stopped: the run took too long (SIGTERM)")
+        self.assertIs(signal.getsignal(signal.SIGTERM), before, "put back")
+        with unittest.mock.patch.object(x, "advert", side_effect=OSError("disk gone")):
+            with self.assertRaises(OSError):
+                self.run_advert()
+        self.assertEqual(self.advert_state()["why"], "stopped: OSError: disk gone")
+
+    def test_the_accounts_and_the_status_as_json(self):
+        self.configure(ACCESS="paid", CLIENT_COUNTS="on", TUN="fipsexit0", PAY_PORT="5170")
+        answers = {"usage": ["account p0123456789abcdef 1000 300 100 1800000000", "account fd77::9 50 0 0 0", "ok 2"],
+                   "clients": ["client fd77::7 1200 3400", "client fd77::8 0 0", "ok 2"]}
+        saved = (x.control, x.daemon_stat, x.run, x.load_clients, x.payd_listens)
+        self.addCleanup(lambda: setattr(x, "control", saved[0]) or setattr(x, "daemon_stat", saved[1])
+                        or setattr(x, "run", saved[2]) or setattr(x, "load_clients", saved[3])
+                        or setattr(x, "payd_listens", saved[4]))
+        x.control = lambda line, wait=0: answers[line]
+        x.daemon_stat = lambda wait=0: {"counts": "1", "accounts": "2"}
+        x.load_clients = lambda: [(ipaddress.IPv6Address("fd77::7"), "phone"), (ipaddress.IPv6Address("fd77::8"), "")]
+        x.payd_listens = lambda port, wait=0: True
+        here = x.key_address(x.schnorr_pubkey(KEY))
+        saved_pub = (x.FIPS_PUB, x.mesh_addresses)
+        self.addCleanup(lambda: (setattr(x, "FIPS_PUB", saved_pub[0]), setattr(x, "mesh_addresses", saved_pub[1])))
+        x.FIPS_PUB = os.path.join(self.dir.name, "fips.pub")
+        with open(x.FIPS_PUB, "w") as file:
+            file.write(bech32("npub", x.schnorr_pubkey(KEY)) + "\n")
+        x.mesh_addresses = lambda config: [here]
+        link = {"stats64": {"rx": {"packets": 10, "bytes": 1000}, "tx": {"packets": 20, "bytes": 3000}}}
+        x.run = lambda *argv, check=True, stdin=None: unittest.mock.Mock(
+            returncode=0, stdout=json.dumps([link]) if argv[:2] == ("ip", "-j") else "")
+        status, out = self.run_command(lambda: x.cmd_accounts(as_json=True))
+        self.assertEqual(status, 0, out)
+        self.assertEqual(json.loads(out), {"accounts": [
+            {"account": "p0123456789abcdef", "granted": 1000, "used_in": 300, "used_out": 100, "until": 1800000000},
+            {"account": "fd77::9", "granted": 50, "used_in": 0, "used_out": 0, "until": None}]})
+        status, out = self.run_command(lambda: x.cmd_status(as_json=True))
+        self.assertEqual(status, 0, out)
+        self.assertEqual(json.loads(out), {
+            "daemon": True, "table": True, "clients": 2, "counts_wanted": True, "counting": True,
+            "tun": {"device": "fipsexit0", "from_clients": {"packets": 10, "bytes": 1000},
+                    "to_clients": {"packets": 20, "bytes": 3000}},
+            "counts": [{"address": "fd77::7", "name": "phone", "from_client": 1200, "to_client": 3400},
+                       {"address": "fd77::8", "name": None, "from_client": 0, "to_client": 0}],
+            "access": "paid", "paid": {"accounts": 2, "port": 5170, "answering": True,
+                                       "page": f"http://{bech32('npub', x.schnorr_pubkey(KEY))}.fips:5170/", "why": None}})
+        # A fips.pub of another node: the service will not start, and the JSON says so.
+        x.mesh_addresses = lambda config: []
+        paid = json.loads(self.run_command(lambda: x.cmd_status(as_json=True))[1])["paid"]
+        self.assertEqual(paid["page"], None)
+        self.assertIn("is not this node: the service will not start", paid["why"])
 
     def test_the_channels_are_shown_as_the_service_says_them(self):
         channel = "ab" * 32
@@ -1177,6 +1300,41 @@ class Operator(AdvertCommand):
         self.configure(ADVERT_RELAYS=" ".join(r.url for r in relays),
                        OPERATOR=operator or bech32("npub", x.schnorr_pubkey(OPERATOR_KEY)))
 
+    def test_each_run_keeps_what_it_did_for_anyone_to_read(self):
+        relay = self.relay()
+        self.configure(ADVERT_RELAYS=relay.url)
+        status, out = self.run_advert()
+        self.assertEqual(status, 0, out)
+        state = self.advert_state()
+        advert = [e for e in relay.sent if e["tags"][0] == ["d", "fips-exit"]][0]
+        self.assertEqual(state["event"]["id"], advert["id"])
+        self.assertEqual(state["event"]["access"], "allow-list")
+        self.assertEqual(state["event"]["expires"] - state["event"]["created_at"], x.ADVERT_TTL)
+        self.assertEqual(state["relays"], {relay.url: "accepted"})
+        self.assertEqual((state["advertised"], state["why"], state["lan"], state["operator"]), (True, None, None, None))
+        self.assertLessEqual(abs(state["at"] - time.time()), 60)
+        self.assertEqual(os.stat(x.ADVERT_STATE).st_mode & 0o777, 0o644)
+        # A run that cannot advertise says why; `show` keeps nothing.
+        self.configure(COUNTRY="DE")
+        self.run_advert()
+        self.assertEqual((self.advert_state()["advertised"], self.advert_state()["why"]),
+                         (False, "neither ADVERT_RELAYS nor ADVERT_MDNS=on is set"))
+        os.unlink(x.ADVERT_STATE)
+        self.configure(ADVERT_RELAYS=relay.url)
+        self.run_advert("show")
+        self.assertFalse(os.path.exists(x.ADVERT_STATE))
+
+    def test_a_run_that_fails_keeps_why(self):
+        relay = self.relay()
+        self.configure(ADVERT_RELAYS=relay.url)
+        x.mesh_address = lambda config: ipaddress.IPv6Address("fd00::1")
+        status, _ = self.run_advert()
+        self.assertNotEqual(status, 0)
+        state = self.advert_state()
+        self.assertFalse(state["advertised"])
+        self.assertIn("is not this node's", state["why"])
+        self.assertEqual((state["event"], state["relays"]), (None, {}))
+
     def test_the_advert_names_the_operator_and_its_list_is_carried_where_it_is_not(self):
         now = int(time.time())
         newest = self.a_list(now - 60, self.EXIT)
@@ -1197,9 +1355,14 @@ class Operator(AdvertCommand):
         self.assertIn(f"{has_older.url}: the operator's list carried\n", out)
         self.assertIn(f"{has_none.url}: the operator's list carried\n", out)
         self.assertNotIn(f"{has.url}: the operator's list carried", out)
+        self.assertEqual(self.advert_state()["operator"], {
+            "npub": npub, "answered": True, "relays": {has.url: "has it", has_older.url: "carried", has_none.url: "carried"},
+            "list": {"name": "Example Networks", "about": "", "list_at": now - 60, "id": newest["id"],
+                     "exits": [x.npub_of(bytes.fromhex(self.EXIT))], "names_this_exit": True}})
         # The next run finds it everywhere, and carries nothing.
         status, out = self.run_advert()
         self.assertNotIn("carried", out)
+        self.assertEqual(set(self.advert_state()["operator"]["relays"].values()), {"has it"})
 
     def test_a_list_that_takes_the_exit_off_is_carried_too_and_said(self):
         now = int(time.time())

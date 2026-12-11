@@ -319,6 +319,9 @@ sudo fips-exit wallet    # what the wallet holds at each mint, what was sold the
 sudo fips-exit orders    # what was paid, with a token, by invoice or on the chain, by whom, for which package
 ```
 
+Both take `--json`, as `packages` does: the same, as one line of JSON, for
+programs such as fips-ui.
+
 **The wallet is money on this machine.** What is paid is ecash in a wallet
 the service keeps in `/var/lib/fips-exit-payd` (`wallet.db`), and whoever
 has its seed, 24 words in the file `seed` beside it, has all of it. Copy the

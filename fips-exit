@@ -52,6 +52,8 @@ And packages the operator gives away, without payment:
   fips-exit members <id> <who>[,<who>…]                  who shares it, in place of who did
   fips-exit revoke <id>                                  take it back
 
+status, accounts, wallet, orders and packages take --json: what they show, as
+one line of JSON, for programs (fips-ui); the mints are in wallet's.
 Needs root, iproute2, nftables, and fips-exitd (systemctl start fips-exit).
 """
 
@@ -62,6 +64,7 @@ import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import struct
@@ -82,6 +85,11 @@ OPERATOR_LEFT = os.path.join(DIR, "operator.json")
 CONTROL = os.environ.get("FIPS_EXIT_CONTROL", "/run/fips-exit/control.sock")
 # The payment service's socket for the operator.
 PAYD_ADMIN = os.environ.get("FIPS_EXIT_PAYD_ADMIN", "/run/fips-exit-payd/admin.sock")
+# This node's npub, as fips writes it beside its key.
+FIPS_PUB = "/etc/fips/fips.pub"
+# What the last `fips-exit advert` did, for programs that show it (fips-ui):
+# all of it is public, so anyone may read it.
+ADVERT_STATE = os.environ.get("FIPS_EXIT_ADVERT_STATE", "/var/lib/fips-exit/advert.json")
 
 TABLE = "fips_exit"  # nftables table (inet)
 ROUTE_TABLE = "5170"  # per-client IPv6 return routes
@@ -104,6 +112,11 @@ MSS6 = INNER_WHOLE - 60
 
 def die(message):
     sys.exit(f"fips-exit: {message}")
+
+
+def emit(value):
+    """What a command says with --json: one line of JSON, for programs."""
+    print(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
 def run(*argv, check=True, stdin=None):
@@ -1438,18 +1451,23 @@ def operators_list(operator, urls, exit_key, carry, say, started, budget=RUN_BUD
     to those of them that do not have it. Every list is checked as a client
     checks it; one a relay has that is not newest is replaced there by
     relays' own rule (NIP-01), so sending the newest cannot bring an older
-    one back."""
+    one back. Returns what it found, for the advert's state: the list, and
+    what each relay had or was given."""
     question = {"kinds": [KIND], "authors": [operator], "#d": [OPERATOR_LIST_D]}
     now = int(time.time())
     held = {}  # url -> the newest list it has that holds, or None
+    states = {}  # url -> what it had, or was given
+    found = {"npub": npub_of(bytes.fromhex(operator)), "answered": False, "list": None, "relays": states}
     for url in urls:
         if time.monotonic() - started > budget:
             say(f"{url}: the operator's list not asked for, the run took too long")
+            states[url] = "not asked: the run took too long"
             continue
         try:
             events = fetch(question, url)
         except Exception as error:  # whatever one relay does, the next is still asked
             say(f"{url}: the operator's list not asked for: {shown(error, 160)}")
+            states[url] = f"not asked: {shown(error, 160)}"
             continue
         best = None
         for event in events:
@@ -1458,36 +1476,49 @@ def operators_list(operator, urls, exit_key, carry, say, started, budget=RUN_BUD
                     and (best is None or newer((event["created_at"], event["id"]), (best["created_at"], best["id"])))):
                 best = event
         held[url] = best
-    who = f"operator {npub_of(bytes.fromhex(operator))}"
+        states[url] = "none" if best is None else "older"
+    found["answered"] = bool(held)
+    who = f"operator {found['npub']}"
     lists = [event for event in held.values() if event is not None]
     if not lists:
         say(f"{who}: no relay has a list of its: it has to sign one and publish it, with fips-exit-pay "
             "operator or any Nostr tool (docs/being-found.md, Run by an organization)" if held
             else f"{who}: no relay answered, its list not looked for")
-        return
+        return found
     newest = lists[0]
     for event in lists[1:]:
         if newer((event["created_at"], event["id"]), (newest["created_at"], newest["id"])):
             newest = event
     when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(newest["created_at"]))
-    if exit_key in operator_list_read(newest["tags"], newest["created_at"], now)["exits"]:
+    read = operator_list_read(newest["tags"], newest["created_at"], now)
+    found["list"] = {"name": read["name"], "about": read["about"], "list_at": newest["created_at"],
+                     "id": newest["id"], "exits": [npub_of(bytes.fromhex(exit)) for exit in read["exits"]],
+                     "names_this_exit": exit_key in read["exits"]}
+    for url, event in held.items():
+        if event is not None and event["id"] == newest["id"]:
+            states[url] = "has it"
+    if found["list"]["names_this_exit"]:
         say(f"{who}: its list of {when} names this exit")
     else:
         say(f"{who}: its newest list, of {when}, does not name this exit: clients show it as run by nobody "
             "until it signs one that does (fips-exit-pay operator)")
     if not carry:
-        return
+        return found
     for url, event in held.items():
         if event is not None and event["id"] == newest["id"]:
             continue
         if time.monotonic() - started > budget:
             say(f"{url}: the operator's list not carried, the run took too long")
+            states[url] = "not carried: the run took too long"
             continue
         try:
             publish(newest, url, what="list")
             say(f"{url}: the operator's list carried")
+            states[url] = "carried"
         except Exception as error:
             say(f"{url}: the operator's list not carried: {shown(error, 160)}")
+            states[url] = f"not carried: {shown(error, 160)}"
+    return found
 
 
 # --- on the local network ------------------------------------------------------
@@ -1584,14 +1615,54 @@ def mdns_withdraw():
         return False
 
 
+def write_advert_state(state):
+    """ADVERT_STATE, whole: what the run did. Readable by anyone, as all of
+    it is public: the advert, where it went, and the operator's list."""
+    try:
+        os.makedirs(os.path.dirname(ADVERT_STATE), mode=0o755, exist_ok=True)
+        part = f"{ADVERT_STATE}.{os.getpid()}.part"
+        with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), "w") as file:
+            json.dump(state, file, ensure_ascii=False, separators=(",", ":"))
+        os.chmod(part, 0o644)
+        os.replace(part, ADVERT_STATE)
+    except OSError as error:
+        print(f"fips-exit: what the advert did is not kept in {ADVERT_STATE}: {error}", file=sys.stderr)
+
+
 def cmd_advert(what="publish"):
     """Publish this exit's advert to the relays in ADVERT_RELAYS, and with
     ADVERT_MDNS=on announce it on the local network, and carry the
     operator's list where it is not; or with `show` print the event without
     sending it anywhere, and with OPERATOR set ask the relays whether the
-    operator's list names this exit (a minute at most)."""
+    operator's list names this exit (a minute at most). Each publishing run
+    keeps what it did in ADVERT_STATE, however it ends."""
     if what not in ("publish", "show"):
         raise TypeError(what)
+    if what == "show":
+        return advert(what, None)
+    state = {"at": None, "advertised": False, "why": None, "event": None, "relays": {}, "lan": None,
+             "operator": None}
+    # Stopped by systemd (the unit's time is up), the run still says so.
+    before = signal.signal(signal.SIGTERM, lambda *_: sys.exit("fips-exit: stopped: the run took too long (SIGTERM)"))
+    try:
+        advert(what, state)
+    except SystemExit as stopped:
+        said = stopped.code if isinstance(stopped.code, str) else None
+        if said is not None:
+            state["why"] = said[len("fips-exit: "):] if said.startswith("fips-exit: ") else said
+        raise
+    except BaseException as error:  # whatever stopped it, the state says what
+        state["why"] = "stopped" if isinstance(error, KeyboardInterrupt) else \
+            f"stopped: {type(error).__name__}: {shown(error, 160)}"
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, before)
+        state["at"] = int(time.time())
+        write_advert_state(state)
+
+
+def advert(what, state):
+    """`cmd_advert`'s run; `state`, for a publishing one, filled in as it goes."""
     config = load_config()
     if os.path.exists(OPERATOR_LEFT):
         print(f"fips-exit: {OPERATOR_LEFT} is left from 0.8.0, which named the operator it holds in each "
@@ -1606,6 +1677,7 @@ def cmd_advert(what="publish"):
     if what == "publish" and not relays.strip() and not lan:
         # Not an error: the timer may run on an exit that does not advertise.
         print(f"fips-exit: no advert: neither ADVERT_RELAYS nor ADVERT_MDNS=on is set in {CONFIG}")
+        state["why"] = "neither ADVERT_RELAYS nor ADVERT_MDNS=on is set"
         return
     if what == "publish" and not tun_present(config):
         # Before anything is read that a stopped exit may not have: its
@@ -1613,6 +1685,7 @@ def cmd_advert(what="publish"):
         if mdns_withdraw():
             print("fips-exit: no longer on the local network")
         print("fips-exit: no advert: the exit is not running")
+        state["why"] = "the exit is not running"
         return
     key_path = config.get("FIPS_KEY") or "/etc/fips/fips.key"
     try:
@@ -1673,8 +1746,13 @@ def cmd_advert(what="publish"):
             else:
                 print("fips-exit: no relay in ADVERT_RELAYS to look for the operator's list on", file=sys.stderr)
         return
+    state["event"] = {"id": event["id"], "created_at": event["created_at"], "expires": now + ADVERT_TTL,
+                      "access": "paid" if terms else "allow-list"}
     if lan:
         written, why = mdns_announce(config, event)
+        # Written and announced, or what keeps it from being seen there.
+        state["lan"] = why or "announced"
+        state["advertised"] = written and why is None
         print(f"fips-exit: {why}" if why else f"local network: announced ({MDNS_TYPE}, through Avahi)",
               file=sys.stderr if why else sys.stdout)
         if not written and not urls:
@@ -1686,15 +1764,19 @@ def cmd_advert(what="publish"):
     for url in urls:
         if time.monotonic() - started > RUN_BUDGET:
             print(f"{url}: not tried, the run took too long (the next one tries it again)")
+            state["relays"][url] = "not tried: the run took too long"
             continue
         try:
             remark = publish(event, url)
             accepted += 1
             print(f"{url}: accepted" + (f" ({remark})" if remark else ""))
+            state["relays"][url] = "accepted"
+            state["advertised"] = True
         except Exception as error:  # whatever one relay does, the next is still tried
             print(f"{url}: {shown(error, 160)}")
+            state["relays"][url] = shown(error, 160)
     if operator is not None:
-        operators_list(operator, urls, event["pubkey"], True, print, started)
+        state["operator"] = operators_list(operator, urls, event["pubkey"], True, print, started)
     if not accepted:
         die("no relay took the advert")
 
@@ -1750,8 +1832,62 @@ def apply():
               "(systemctl start fips-exit)")
 
 
-def cmd_status():
+def status_of(config):
+    """What `status` says, for `status --json`: whether the daemon and the
+    firewall's table are there, the TUN's counts, the clients and, where the
+    daemon counts them, what each moved; with ACCESS=paid, the accounts and
+    the payment service."""
+    tun = None
+    if tun_present(config):
+        stats = json.loads(run("ip", "-j", "-s", "link", "show", config["TUN"]).stdout)[0]["stats64"]
+        tun = {"device": config["TUN"],
+               "from_clients": {"packets": stats["rx"]["packets"], "bytes": stats["rx"]["bytes"]},
+               "to_clients": {"packets": stats["tx"]["packets"], "bytes": stats["tx"]["bytes"]}}
+    clients = load_clients()
+    wanted = config.get("CLIENT_COUNTS") == "on"
+    stat = daemon_stat(wait=1 if wanted else 0)
+    counting = bool(stat) and stat.get("counts") == "1"
+    counts = None
+    if counting:
+        names = {str(address): name for address, name in clients}
+        counts = []
+        for line in (control("clients", wait=1) or [])[:-1]:
+            try:
+                _, address, from_client, to_client = line.split()
+                counts.append({"address": address, "name": names.get(address) or None,
+                               "from_client": int(from_client), "to_client": int(to_client)})
+            except ValueError:
+                die(f"fips-exitd said something that is not a client's count: {shown(line, 200)}")
+    payd_said = None
+    if paid(config):
+        stat = daemon_stat()
+        port = pay_port(config, strict=False)
+        accounts = (stat or {}).get("accounts", "")
+        page, why = None, None
+        if port is None:
+            why = f"PAY_PORT={config.get('PAY_PORT')} is not a port from 1024 to 65535"
+        else:
+            try:
+                with open(FIPS_PUB) as file:
+                    npub = file.read().strip()
+                if key_address(bech32_key(npub, "npub")) in mesh_addresses(config):
+                    page = f"http://{npub}.fips:{port}/"
+                else:
+                    why = f"/etc/fips/fips.pub ({shown(npub, 80)}) is not this node: the service will not start"
+            except (OSError, ValueError):
+                why = "/etc/fips/fips.pub has no npub: the service will not start"
+        payd_said = {"accounts": int(accounts) if accounts.isdigit() else None, "port": port,
+                     "answering": port is not None and payd_listens(port, wait=0), "page": page, "why": why}
+    return {"daemon": run("pgrep", "-x", "fips-exitd", check=False).returncode == 0,
+            "table": run("nft", "list", "table", "inet", TABLE, check=False).returncode == 0,
+            "tun": tun, "clients": len(clients), "counts_wanted": wanted, "counting": counting, "counts": counts,
+            "access": "paid" if paid(config) else "allow-list", "paid": payd_said}
+
+
+def cmd_status(as_json=False):
     config = load_config()
+    if as_json:
+        return emit(status_of(config))
     daemon = run("pgrep", "-x", "fips-exitd", check=False).returncode == 0
     print("daemon fips-exitd: " + ("running" if daemon else "not running"))
     table = run("nft", "list", "table", "inet", TABLE, check=False)
@@ -1795,7 +1931,7 @@ def cmd_status():
             # The exit's name on the mesh, its npub, is the only way to it:
             # its address is reached only once that name was resolved.
             try:
-                with open("/etc/fips/fips.pub") as file:
+                with open(FIPS_PUB) as file:
                     npub = file.read().strip()
                 if key_address(bech32_key(npub, "npub")) in mesh_addresses(config):
                     print(f"  http://{npub}.fips:{port}/")
@@ -2037,7 +2173,28 @@ def wallet_out():
     print("begun: its end is not known yet, and it counts as gone. failed: nothing left. back: a token taken back.")
 
 
-def cmd_wallet(*args):
+def wallet_of(lines):
+    """What `wallet --json` says: each mint's state and sums in sat, and the
+    wallet's settings as the service reads them."""
+    mints = []
+    for line in lines[:-1]:
+        said = line.split()
+        try:
+            _, url, state, holds, pending, sold, invoices, paid_out, room, chain = said + ["?"] * (len(said) == 9)
+            mints.append({"url": url, "state": state, "holds": int(holds), "under_way": int(pending),
+                          "sold": int(sold), "paid_out": int(paid_out),
+                          "invoices": {"invoices": True, "tokens": False}.get(invoices),
+                          "chain": {"onchain": True, "offchain": False}.get(chain), "full": room == "full"})
+        except ValueError:
+            die(f"the payment service said something that is not a mint: {shown(line, 200)}")
+    said = lines[-1].split()
+    settings = {"cap": None, "sweep_to": None, "sweep_above": None}
+    if len(said) == 5 and said[2].isdigit() and said[4].isdigit():
+        settings = {"cap": int(said[2]), "sweep_to": None if said[3] == "-" else said[3], "sweep_above": int(said[4])}
+    return {"mints": mints, **settings}
+
+
+def cmd_wallet(*args, as_json=False):
     """What the payment service's wallet holds at each mint; and, with more
     words, what is taken out of it."""
     out = {"token": wallet_token, "tokens": wallet_tokens, "take-back": wallet_take_back, "pay": wallet_pay,
@@ -2047,6 +2204,8 @@ def cmd_wallet(*args):
             raise TypeError
         return out[args[0]](*args[1:])
     lines = payd("wallet")
+    if as_json:
+        return emit(wallet_of(lines))
     print(f"{'holds':>12} {'under way':>12} {'sold':>12} {'paid out':>12}  {'mint':<8} {'invoices':<8} "
           f"{'chain':<6} url")
     for line in lines[:-1]:
@@ -2083,9 +2242,20 @@ def cmd_wallet(*args):
           "To take out what it holds: fips-exit wallet token <sat>, or fips-exit wallet pay <invoice or offer>.")
 
 
-def cmd_orders():
+def cmd_orders(as_json=False):
     """What was paid: the newest orders."""
     lines = payd("orders")
+    if as_json:
+        orders = []
+        for line in lines[:-1]:
+            try:
+                _, order, state, created, buyer, offer, sat, paid_sat, fee, package, mint, method = line.split()
+                orders.append({"order": order, "state": state, "created": int(created), "buyer": buyer,
+                               "offer": offer, "sat": int(sat), "paid_sat": int(paid_sat), "fee_sat": int(fee),
+                               "package": None if package == "-" else package, "mint": mint, "method": method})
+            except ValueError:
+                die(f"the payment service said something that is not an order: {shown(line, 200)}")
+        return emit({"orders": orders})
     print(f"{'order':<18} {'state':<5} {'by':<7} {'when':<16} {'price':>10} {'arrived':>10} {'fee':>6}  "
           f"{'offer':<20} {'package':<18} buyer")
     for line in lines[:-1]:
@@ -2157,8 +2327,21 @@ def cmd_grant(size, days, who, *label):
     print("The key manages the package; it is shown once and not kept. The members are carried from now on.")
 
 
-def cmd_packages():
+def cmd_packages(as_json=False):
     lines = payd("packages")
+    if as_json:
+        packages = []
+        for line in lines[:-1]:
+            fields = line.split(" ", 8)
+            try:
+                _, package, standing, granted, used_in, used_out, until, members = fields[:8]
+                packages.append({"package": package, "standing": standing, "granted": int(granted),
+                                 "used_in": int(used_in), "used_out": int(used_out), "until": int(until) or None,
+                                 "members": [] if members == "-" else members.split(","),
+                                 "label": fields[8] if len(fields) > 8 else ""})
+            except ValueError:
+                die(f"the payment service said something that is not a package: {shown(line, 200)}")
+        return emit({"packages": packages})
     print(f"{'package':<18} {'standing':<9} {'left':>12} {'used':>12}  {'until':<16}  members  label")
     for line in lines[:-1]:
         fields = line.split(" ", 8)
@@ -2197,7 +2380,7 @@ def cmd_revoke(package):
     print(f"{package}: taken back; its members are no longer carried")
 
 
-def cmd_accounts():
+def cmd_accounts(as_json=False):
     """The accounts the daemon holds: what each may use and has used."""
     if not paid(load_config()):
         die(f"no accounts: ACCESS is not paid in {CONFIG}")
@@ -2205,6 +2388,14 @@ def cmd_accounts():
     if not answer or not answer[-1].startswith("ok"):
         die(f"no answer from fips-exitd on {CONTROL}" + (f": {answer[-1]}" if answer else ""))
     rows = [line.split()[1:] for line in answer[:-1] if line.startswith("account ")]
+    if as_json:
+        try:
+            return emit({"accounts": [{"account": name, "granted": int(granted), "used_in": int(used_in),
+                                       "used_out": int(used_out),
+                                       "until": int(more[0]) if more and int(more[0]) else None}
+                                      for name, granted, used_in, used_out, *more in rows]})
+        except ValueError:
+            die(f"fips-exitd said something that is not an account: {shown(' '.join(map(' '.join, rows)), 200)}")
     print(f"{'account':<32} {'granted':>15} {'from members':>15} {'to members':>15} {'left':>15}  until")
     for name, granted, used_in, used_out, *more in rows:
         left = max(0, int(granted) - int(used_in) - int(used_out))
@@ -2229,6 +2420,10 @@ def main(argv):
                 "revoke": cmd_revoke, "wallet": cmd_wallet, "orders": cmd_orders, "channels": cmd_channels}
     if len(argv) < 2 or argv[1] not in commands:
         sys.exit(__doc__)
+    if argv[1] in ("status", "accounts", "wallet", "orders", "packages") and "--json" in argv[2:]:
+        if argv[2:] != ["--json"]:
+            sys.exit(__doc__)
+        return commands[argv[1]](as_json=True)
     try:
         commands[argv[1]](*argv[2:])
     except TypeError:

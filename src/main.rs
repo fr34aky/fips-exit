@@ -53,7 +53,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fips_exit_net::{PROTO_IPV4, PROTO_IPV6, inner_ipv4, mesh_address, open_tun, raw_socket, sockaddr};
+use fips_exit_net::{
+    PROTO_IPV4, PROTO_IPV6, bind_to_device, inner_ipv4, mesh_address, open_tun, raw_socket, sockaddr,
+};
 
 /// What an account may use and what it has used. An account is how
 /// something outside this daemon lets addresses that are not on the
@@ -964,9 +966,9 @@ impl InFlight {
 /// The resolver: UDP port 53 on this node's fips address. Answers clients
 /// only — the operator's list, and members of an account that has bytes left
 /// (the source of a packet on the mesh is its sender's fips address: fips
-/// authenticates it) — so this is not an open resolver for the mesh. A
-/// query is not counted against an account. Returns only if the socket
-/// fails.
+/// authenticates it, and the socket hears the mesh alone) — so this is not
+/// an open resolver for the mesh. A query is not counted against an
+/// account. Returns only if the socket fails.
 fn serve_dns(state: Arc<State>, socket: UdpSocket, upstreams: Vec<SocketAddr>) -> io::Error {
     let socket = Arc::new(socket);
     let upstreams = Arc::new(upstreams);
@@ -1458,8 +1460,8 @@ fn run() -> Result<(), String> {
         })
         .ok_or_else(|| format!("{} has no fips address: is fips running?", args.mesh_if))?;
 
-    let socket4 = raw_socket(PROTO_IPV4, &local).map_err(|e| e.to_string())?;
-    let socket6 = raw_socket(PROTO_IPV6, &local).map_err(|e| e.to_string())?;
+    let socket4 = raw_socket(PROTO_IPV4, &local, &args.mesh_if).map_err(|e| e.to_string())?;
+    let socket6 = raw_socket(PROTO_IPV6, &local, &args.mesh_if).map_err(|e| e.to_string())?;
     let tun = open_tun(&args.tun).map_err(|e| e.to_string())?;
 
     // Whether the clients on the list are counted: only if the config says
@@ -1512,7 +1514,15 @@ fn run() -> Result<(), String> {
         Ok(None) => eprintln!("fips-exitd: DNS_UPSTREAMS=off: no DNS for clients"),
         Err(e) => eprintln!("fips-exitd: NO DNS FOR CLIENTS: {e}"),
         Ok(Some(upstreams)) => {
-            match UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(local)), DNS_PORT)) {
+            // On the fips address, and over the mesh only: a query that
+            // came in by another interface is from no client fips vouched
+            // for ([`bind_to_device`]).
+            let listening =
+                UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(local)), DNS_PORT)).and_then(|socket| {
+                    bind_to_device(socket.as_raw_fd(), &args.mesh_if)?;
+                    Ok(socket)
+                });
+            match listening {
                 Ok(socket) => {
                     let list: Vec<String> = upstreams.iter().map(|u| u.ip().to_string()).collect();
                     eprintln!("fips-exitd: DNS for clients on port {DNS_PORT}, forwarding to {}", list.join(", "));

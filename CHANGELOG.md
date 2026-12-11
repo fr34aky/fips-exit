@@ -7,6 +7,24 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Fixed
+
+- The exit took tunnel packets and DNS queries at its fips address by any
+  interface, its LAN's too: Linux takes a packet for a local address
+  wherever it arrives, and IPv6 has no reverse-path check, so a neighbour
+  on the uplink's network could send there from any client's address
+  (which fips vouches for over the mesh alone) and be carried as that
+  client, on a member's bytes too. `fips-exitd`'s two raw sockets and its
+  resolver are bound to the mesh interface (`MESH_IF`) now, and `fips-exit
+  up` adds a rule to its table that drops whatever reaches the fips address
+  by another interface than the mesh's and `lo`: the payment service's
+  port there with it. On an exit: `sudo systemctl restart fips-exit`, which
+  runs `up`.
+- The client the same, on a network of strangers: its raw sockets took a
+  packet from its LAN as the exit's. They are bound to the mesh interface
+  now. On a client: `sudo systemctl restart fips-exit-client` (on OpenWrt
+  `/etc/init.d/fips-exit-client restart`).
+
 ## [0.12.0] - 2026-12-11
 
 For fips-ui: what an exit does, said for a program to read. Each run of the

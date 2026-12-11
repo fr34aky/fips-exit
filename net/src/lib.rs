@@ -274,11 +274,59 @@ fn socket_cloexec(domain: i32, kind: i32, proto: i32) -> io::Result<OwnedFd> {
     Ok(socket)
 }
 
+/// Take only what arrives on the mesh interface `mesh_if`, and send only
+/// by it (`SO_BINDTODEVICE`), then throw away what came before.
+///
+/// A socket bound to the fips address alone is not enough: Linux takes a
+/// packet for a local address on any interface, so a neighbour on the LAN
+/// could send to that address, from any source it likes, and IPv6 has no
+/// reverse-path check to stop it. fips vouches for the source of what comes
+/// over the mesh only. What the socket had received before it was bound is
+/// read off and dropped, for the same reason.
+#[cfg(target_os = "linux")]
+pub fn bind_to_device(fd: std::os::fd::RawFd, mesh_if: &str) -> io::Result<()> {
+    if mesh_if.is_empty() || mesh_if.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "interface name too long"));
+    }
+    let set = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            mesh_if.as_ptr().cast(),
+            mesh_if.len() as libc::socklen_t,
+        )
+    };
+    if set < 0 {
+        return Err(last_error(&format!("bind the socket to {mesh_if}")));
+    }
+    // A datagram at a time; more than a new socket's buffer holds, so that
+    // traffic arriving meanwhile over the mesh cannot keep this going.
+    let mut byte = 0u8;
+    for _ in 0..4096 {
+        if unsafe { libc::recv(fd, (&raw mut byte).cast(), 1, libc::MSG_DONTWAIT) } < 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Not on this system yet: it comes with the system's phase
+/// (`docs/client.md`), with its TUN.
+#[cfg(not(target_os = "linux"))]
+pub fn bind_to_device(_fd: std::os::fd::RawFd, _mesh_if: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no socket bound to an interface on this system yet (docs/client.md, Phases)",
+    ))
+}
+
 /// A raw IPv6 socket for one next-header value, bound to this node's fips
-/// address: it receives only what the mesh delivers to that address, each
-/// datagram whole (the kernel reassembles), and what it sends is fragmented
-/// by the kernel when it exceeds the mesh's MTU.
-pub fn raw_socket(proto: i32, local: &[u8; 16]) -> io::Result<OwnedFd> {
+/// address and to the mesh interface ([`bind_to_device`]): it receives only
+/// what the mesh delivers to that address, each datagram whole (the kernel
+/// reassembles), and what it sends is fragmented by the kernel when it
+/// exceeds the mesh's MTU.
+pub fn raw_socket(proto: i32, local: &[u8; 16], mesh_if: &str) -> io::Result<OwnedFd> {
     use std::os::fd::AsRawFd;
     let socket = socket_cloexec(libc::AF_INET6, libc::SOCK_RAW, proto)
         .map_err(|e| io::Error::new(e.kind(), format!("raw {e}")))?;
@@ -288,6 +336,7 @@ pub fn raw_socket(proto: i32, local: &[u8; 16]) -> io::Result<OwnedFd> {
     if unsafe { libc::bind(fd, (&raw const sa).cast(), len) } < 0 {
         return Err(last_error("bind raw socket to the mesh address"));
     }
+    bind_to_device(fd, mesh_if)?;
     // Room for a burst: the default is a few hundred packets.
     let size: libc::c_int = 4 << 20;
     for option in [libc::SO_RCVBUF, libc::SO_SNDBUF] {

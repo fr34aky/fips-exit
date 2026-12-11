@@ -115,9 +115,9 @@ questions*). A node that does not turn the client on is not changed by it.
   comes from the holder of its key.
 - **The data plane's pieces**, now in `fips-exit-net` (`net/src/lib.rs`),
   which `fips-exitd` and the client share: `raw_socket` (bound to this
-  node's fips address; the kernel fragments what it sends and reassembles
-  what it receives), `mesh_address`, `inner_ipv4`, `open_tun` for Linux, and
-  the exit's blocked lists. A client is the exit's two loops with one peer
+  node's fips address and to the mesh interface; the kernel fragments what
+  it sends and reassembles what it receives), `mesh_address`,
+  `inner_ipv4`, `open_tun` for Linux, and the exit's blocked lists. A client is the exit's two loops with one peer
   and no accounts. The exit's TUN has no address of its own, so what the
   exit host sends itself (an ICMP error) comes from its uplink's address:
   public where the exit is on the internet itself, private where it sits
@@ -208,8 +208,11 @@ routing table and the mark are fixed by the pull requests that add them.
 The same on every system, except where said.
 
 - **Two raw sockets**, next-header 4 and 41, bound to this node's fips
-  address, as on the exit. A datagram from any address but the exit's is
-  dropped and counted. One from the exit is written to the TUN if its inner
+  address and to fips's interface, as on the exit: Linux takes a packet for
+  a local address on any interface, and fips vouches for its source only
+  over the mesh, so a neighbour on the LAN could otherwise send as the
+  exit. A datagram from any address but the exit's is dropped and
+  counted. One from the exit is written to the TUN if its inner
   packet is of the family its outer header names, whole, addressed to this
   node's inner address for that family, and from an address that the exit
   itself refuses to send to: the exit's two lists (`BLOCKED_V4`,

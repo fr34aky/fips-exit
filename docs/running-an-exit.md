@@ -123,6 +123,13 @@ carried from it and to it. `status` then shows a line for each.
   `fips-exit up` restores them). Any other host firewall that drops by
   default must allow that input on the mesh interface and forwarding for the
   TUN device itself.
+- The table also drops whatever reaches this node's fips address by an
+  interface other than the mesh's (and `lo`, the host's own). Linux takes a
+  packet for a local address on any interface, and fips vouches for the
+  sender of what comes over the mesh alone: a neighbour on the LAN could
+  otherwise send to that address as any node, as one of the clients. The
+  daemon's own sockets, the tunnel's and the resolver's, are bound to the
+  mesh interface besides.
 - `up` turns on IPv4 and IPv6 forwarding, and sets `accept_ra=2` on the
   uplink if it was 1, so an SLAAC uplink keeps its default route. `down`
   leaves forwarding as it is.

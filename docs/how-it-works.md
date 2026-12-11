@@ -14,7 +14,8 @@ address *is* the client's identity.
 Two parts run on the exit:
 
 - **`fips-exitd`**, a small daemon (Rust, one dependency): raw sockets for
-  the two next-header values on the mesh side, one TUN device
+  the two next-header values on the mesh side, bound to the mesh interface
+  so that only what came over the mesh reaches them, one TUN device
   (`fipsexit0`) on the other. It admits a packet only from a listed client,
   or in paid mode a member of an account with bytes left
   ([Accounts](accounts.md)), and only when its inner source is that

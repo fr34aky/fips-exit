@@ -720,8 +720,8 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
         return Err("EXIT is this node itself".into());
     }
 
-    let socket4 = raw_socket(PROTO_IPV4, &own6).map_err(|e| e.to_string())?;
-    let socket6 = raw_socket(PROTO_IPV6, &own6).map_err(|e| e.to_string())?;
+    let socket4 = raw_socket(PROTO_IPV4, &own6, &config.mesh_if).map_err(|e| e.to_string())?;
+    let socket6 = raw_socket(PROTO_IPV6, &own6, &config.mesh_if).map_err(|e| e.to_string())?;
     let tun = open_tun(&config.tun).map_err(|e| e.to_string())?;
     let state = Arc::new(State {
         config_path,

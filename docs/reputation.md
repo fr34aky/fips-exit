@@ -54,13 +54,18 @@ What it cannot show is whether an exit logs or changes what it carries.
   and npub where it is named by one; packets and bytes each way; when a
   packet last came from the exit and last went to it; DNS questions
   relayed to the exit's resolver and answers. They are counts of one run,
-  gone when it stops.
-- **The DNS relay** notes when each question was sent
-  (`client/src/relay.rs`), so the time to its answer can be had for
-  nothing.
+  gone when it stops; and of the run, not of the exit: `fips-exit-client
+  use` changes the exit (SIGHUP) and keeps the counts and times, so the
+  status file shows the old exit's bytes under the new one's name. Phase 1
+  splits them where the exit changes.
+- **The DNS relay**, with `DNS=exit`, sends programs' questions to the
+  exit's resolver straight over the mesh, not through the tunnel, and
+  notes when each was sent (`client/src/relay.rs`), so the time to its
+  answer can be had for nothing. With another `DNS`, there is no relay.
 - **`fips-exit-pay`'s keeping** (`payd/client/src/kept.rs`), per exit: the
   orders it made and the keys of the packages it bought, in the user's
-  state directory.
+  state directory. `fips-exit-pay package <exit>` asks the exit what is
+  left of a package, until when, and who is in it.
 - **Choosing an exit is root's** (`fips-exit-client use`), and never by
   what `fips-exit-pay` keeps for a user (`client/src/choose.rs`). The
   history below keeps to that: the daemon writes it, `find` only reads it.
@@ -70,13 +75,16 @@ What it cannot show is whether an exit logs or changes what it carries.
 `fips-exit-client`'s daemon keeps a history of sessions, by the exit's
 fips address. A session is the daemon carrying traffic to one exit: from
 its start, or from the exit being changed, to its stop, or the next
-change. A session in which this node sent nothing is not kept.
+change. What the relay sends to the exit is traffic of the session, as
+what goes through the tunnel is: with `DNS=exit`, a dead exit fails the
+names first, and programs then send almost nothing into the tunnel. A
+session in which this node sent nothing either way is not kept.
 
 | What | How |
 | --- | --- |
-| Reached | A packet came back from the exit within 30 s of the first that went to it. A session that sent and got nothing back is *not reached*. |
-| Connect time | From the first packet to the exit to the first back. |
-| Latency | The lowest tenth of the times the exit's resolver took to answer through the relay, in ms: mostly its cache, so mostly the way there and back. None when nothing was asked. |
+| Reached | A packet came back from the exit, or an answer from its resolver, within 30 s of the first that went to it. A session that sent and got nothing back is *not reached*. |
+| Connect time | From the first packet or question to the exit to the first back. |
+| Latency | The lowest tenth of the times the exit's resolver took to answer through the relay, in ms: mostly its cache, so mostly the way there and back. Only with `DNS=exit`, the relay's; none when nothing was asked. |
 | Speed | The most bytes that came from the exit in any 10 s, in Mbit/s: what it gave when much was asked of it. None when no 10 s held more than 1 MB. |
 | Drops | Times when packets went to the exit for 20 s and none came back, after some had. |
 | Length | How long the session carried traffic, and the bytes each way. |
@@ -88,23 +96,35 @@ change. A session in which this node sent nothing is not kept.
   daemon when a session ends, and every hour of a long one, whole and
   renamed into place. It is as readable as the status file, which names the
   exit of the moment already: anyone on the machine learns which exits it
-  used. On OpenWrt it goes to flash, so it is written seldom: at the end of
-  a session, and every six hours of a long one. Assumed:
-  `HISTORY=` in the client's config, empty to keep none.
+  used. On OpenWrt `/var` is in memory and gone at a reboot, so the file
+  is `/etc/fips-exit/client-history.json`, which an upgrade keeps (as
+  `keep.d` keeps `/etc/fips-exit/`); that is flash, so it is written
+  seldom, at the end of a session and every six hours of a long one, and
+  what a power cut takes is at most those hours. Assumed: `HISTORY=` in
+  the client's config, empty to keep none.
 - **How much:** the newest 50 sessions of each exit, for 200 exits, the
   exits used longest ago dropped first; nothing older than a year.
 - **Known since:** `find` notes, in `fips-exit-pay`'s state directory,
   when it first read each exit's advert (1000 exits, the newest). It says
   how long the exit has been around for this client, which for a new user
   is nothing yet.
-- **Served as paid** (phase 1b): whether an exit stopped carrying this node
-  while the package it bought had more than a tenth of its bytes left, by
-  this node's count. The daemon counts bytes as the exit bills them (the
-  inner packet's length, both ways, [What is
-  billed](paid-exit.md#what-is-billed)); `fips-exit-pay` knows the
-  package. The tenth allows for what the exit bills and drops (`BLOCKED_*`,
-  port 25), which this node counted as sent. *To be tried:* how far the two
-  counts part in use.
+- **Served as paid** (phase 1b): whether the exit stopped carrying this
+  node while the package it bought still had bytes and time, by the exit's
+  own account: the exit answering its payment service (`fips-exit-pay
+  package`: bytes left, its date not past, this node still a member), and
+  for a minute carrying nothing through the tunnel, is *not served as
+  paid*. Which program notices is phase 1b's to settle: the daemon sees
+  the tunnel stop answering, and only `fips-exit-pay` holds the package's
+  key to ask.
+  A package sold by time is a great many bytes with a date, so it is over
+  at its date with most of them left, and is not counted then; and one
+  shared by several nodes is over when the others used it, which the
+  exit's account says and this node's count cannot. Whether the exit
+  billed more than it carried is not asked: this node counts fewer bytes
+  than the exit bills, by what the mesh lost and what the daemon refused
+  (`from_exit_blocked_*`, `from_exit_not_to_us`, `from_exit_malformed`,
+  `tun_write_failed`), and the first of these it cannot know. *To be
+  tried:* how far the two counts part in use, before that is asked.
 
 ## The states
 
@@ -113,8 +133,8 @@ Decided on the last 90 days of the client's own history:
 - ***Avoid***: the newest three sessions did not reach the exit, and they
   were on two days at least; or, from phase 1b, it did not serve as paid.
 - ***Worked for you***: some session reached it, and it is not *avoid*.
-- **Nothing**: no session in 90 days. Most exits, for most users, at
-  first.
+- **Nothing**: neither, as with no session in 90 days, or one or two
+  that did not reach it. Most exits, for most users, at first.
 
 `find` lists *worked for you* first, then exits with nothing, then
 *avoid*; within each, as now.
@@ -134,7 +154,10 @@ npub1… "An exit"  DE  paid, 1.5 sat/MB
 ```
 
 With `--json`, each exit has `history` (`state`, `sessions`, `reached`,
-`last`, `latency_ms`, `mbit_s`, `drops`, `hours`) and `known_since`.
+`last`, `connect_ms`, `latency_ms`, `mbit_s`, `drops`, `hours`,
+`bytes_to`, `bytes_from`, and from phase 1b `served_as_paid`) and
+`known_since`. The line and fips2go's balloon show what is there of the
+same: one set of facts.
 `--history <file>` reads another daemon's file; none there, no lines.
 
 fips2go, in its list of exits, a chip after each exit with a state, and
@@ -175,13 +198,20 @@ another. A report says one of a few problems (*unreachable*, *paid but
 not served*, *broken*, *advert wrong*), as a Nostr event signed with that
 key; it goes out hours later, at random, and not over the mesh's relay,
 where the sending node's npub is known. The exit certifies its token key
-with its fips key, one key per 30 days, named in its adverts: a different
-key per customer would tell them apart, and two of one exit at once are
-proof that it tried. Cashu's own blind signatures do not fit: checking
+with its fips key, for one fixed period of 30 days (counted from 1970, so
+every exit's periods are the same), and names it in its adverts of that
+period: a different key per customer would tell them apart. Two keys of
+one exit certified for the same period are proof that it tried; an old
+period's key on a relay beside the new one is not, nor a report made
+later with an old period's token. Cashu's own blind signatures do not fit: checking
 one in public gives the exit what it needs to match it to the purchase.
 
 - They can only warn. The exit signs the tokens, so a good report could be
   its own; a bad one, it would not write.
+- An exit that names no token key, or sells without giving a token, could
+  not be reported. The client notes a purchase without a token in its own
+  history, and `find` says *gives no tokens* of an exit whose advert names
+  none, so that refusing them is not cheaper than serving well.
 - A false report costs a competitor the exit's cheapest package. Whether
   reports alone can make an exit *avoid* (two *paid but not served* of
   different tokens in 30 days, as first proposed), or only show *N
@@ -206,7 +236,7 @@ None of these is decided.
 
 | | What | Where |
 | --- | --- | --- |
-| 1 | The daemon's history; `find` shows it, *worked for you* and *avoid*, sorts by it, and notes *known since* | fips-exit |
+| 1 | The daemon's history, its counts split where the exit changes; `find` shows it, *worked for you* and *avoid*, sorts by it, and notes *known since* | fips-exit |
 | 1b | *Served as paid*, and *avoid* for it | fips-exit |
 | 2 | The same in fips2go: its own history, the chip and the balloon | fips2go |
 | 3 | Tokens at purchase, the exit's token key in its advert; reports, and *N reports* | fips-exit, then fips2go |

@@ -42,7 +42,12 @@ The second runs the daemon and the script against the real kernel, without
 root and without fips: network namespaces stand in for two clients, the
 exit and the internet, and a 1280-byte link stands in for the mesh. It
 checks both families, NAT, full-size packets in both directions, TCP, the
-binding of a client to its addresses, isolation, that the exit's fips
+binding of a client to its addresses, isolation (the uplink's own networks
+among it, where their addresses are public: a LAN on a global IPv6 prefix
+and another network of its /56, a public IPv4 network beside the exit, a
+prefix the link has by its route alone, and one the uplink gets and gives
+up while the exit runs; and an uplink that is a VPN, with the internet
+routed out of it without a gateway, still carries), that the exit's fips
 address hears the mesh and the host alone (a neighbour on the uplink that
 sends there as a client is neither carried, answered nor heard, with the
 exit's table and by the daemon alone, and `up` without the address leaves

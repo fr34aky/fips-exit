@@ -25,7 +25,9 @@ makes one does it over the daemon's socket, below.
 - An account has bytes granted and bytes used. Its members share them.
 - A member's packet is counted once it has been passed on: the length of the
   inner packet, in both directions. That is before the firewall decides, so
-  a packet to a destination the exit refuses is counted and then dropped.
+  a packet to a destination the exit refuses is counted and then dropped;
+  but not one to a network this host is on, which the daemon itself does
+  not pass on.
 - When the count reaches the grant, the members are not carried any
   further. The packet that crosses the line still is.
 - An account may have an end as well: a time from which its members are not

@@ -70,8 +70,8 @@ Do this before reading a single diff hunk.
    `payd/proto/vectors/advert.json` is what they are all held to, and a
    change to the tags is a change to that file first.
 5. **Untrusted input is treated as hostile.** Anything that reads a packet
-   (`Clients::admits`, `Clients::route`) handles bytes a stranger chose, and
-   `parse_command` handles bytes a peer on the control socket chose, and
+   (`Clients::admits`, `Clients::route`, `Networks::holds`) handles bytes
+   a stranger chose, and `parse_command` handles bytes a peer on the control socket chose, and
    `publish` what a relay sent. Check
    bounds and length arithmetic, and what a truncated packet or line does. A
    panic is a denial of service for every client.

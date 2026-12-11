@@ -233,19 +233,26 @@ def load_clients():
     return clients
 
 
-# Where a client may never be sent, whatever its packet says: this host's
-# and the uplink's own networks, the other clients, and everything that is
-# not the public internet. The uplink interface is usually the LAN as well,
-# so "out of the uplink" alone lets a client reach the operator's router,
-# NAS and printer. The same list as fips2go's exit container
-# (exit-node/exitctl.py, BLOCKED_V4), plus its IPv6 counterpart, since this
-# exit forwards IPv6 too. fips-exit-client refuses a packet from the exit
-# whose source is in them (net/src/lib.rs, held equal to these by a test).
+# Where a client may never be sent, whatever its packet says: the other
+# clients, and everything that is not the public internet. The uplink
+# interface is usually the LAN as well, so "out of the uplink" alone lets a
+# client reach the operator's router, NAS and printer. These lists keep it
+# off a LAN of private addresses; fips-exitd keeps it off every network
+# this host is on, whatever its addresses (a LAN's global IPv6 prefix, a
+# server's public subnet), as they change (src/main.rs, Networks). The same
+# list as fips2go's exit container (exit-node/exitctl.py, BLOCKED_V4), plus
+# its IPv6 counterpart, since this exit forwards IPv6 too. fips-exit-client
+# refuses a packet from the exit whose source is in them (net/src/lib.rs,
+# held equal to these by a test).
 BLOCKED_V4 = [
     "0.0.0.0/8",        # "this network"
     "10.0.0.0/8",       # private
     "100.64.0.0/10",    # carrier-grade NAT: the clients' own inner addresses
     "127.0.0.0/8",      # loopback
+    # Azure's WireServer, which serves the host it is asked from: Azure keeps
+    # it from the host's users by rules on what the host sends itself, which
+    # a forwarded packet never passes.
+    "168.63.129.16/32",
     "169.254.0.0/16",   # link-local
     "172.16.0.0/12",    # private
     "192.0.0.0/24",     # IETF protocol assignments
@@ -630,6 +637,8 @@ table inet {TABLE} {{
         meta nfproto ipv6 {from6}
         # The internet only: not this host's other networks, not each other,
         # and not the uplink's own LAN or anything else that is not public.
+        # (A network of the uplink's with public addresses the daemon
+        # refuses: it follows them as they change.)
         oifname != "{wan}" drop
         ip daddr @blocked4 drop
         ip6 daddr @blocked6 drop

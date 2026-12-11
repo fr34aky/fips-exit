@@ -159,7 +159,8 @@ daemon passed on.
 
 - The daemon counts before the kernel's firewall decides. A packet to a
   destination the exit refuses (`BLOCKED_V4`, `BLOCKED_V6`, port 25) is
-  billed and then dropped. The docs have to say so.
+  billed and then dropped. The docs have to say so. One to a network the
+  exit's host is on the daemon drops itself, unbilled.
 - Nothing arrives for a client that it did not ask for: `to_client` in the
   script's table carries only established and related traffic.
 - DNS through the daemon's resolver is answered for static clients and for

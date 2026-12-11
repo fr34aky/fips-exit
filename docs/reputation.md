@@ -435,8 +435,8 @@ An ordinary Nostr event, so that any signer can sign it:
 kind 30078 (NIP-78), by the operator's key
 created_at  when it is signed
 tags        ["d", "fips-exit-operator-list"]
-            ["name", <up to 40 characters>]           optional
-            ["about", <up to 200>]                    optional
+            ["name", <up to 40 characters>]           optional, at most one
+            ["about", <up to 200>]                    optional, at most one
             ["p", <an exit's key, hex>]               one for each exit, at most 100
 content     ""
 ```
@@ -456,11 +456,16 @@ content     ""
   an earlier one), and publishes a signed one to the default relays,
   checked first as a client will check it, and refused if it is not the
   newest. Any Nostr tool can do both, without that check.
-- **Published where the adverts are:** the default relays, the relay on
-  the mesh among them, so that a client without the internet gets it too.
-  That relay takes kind 30078 with `d` = `fips-exit` alone today; its
-  policy, which lives on its host, has to take the list as well, of at
-  most 110 tags and 16 KiB.
+- **Published where the adverts are,** to the default relays, from
+  wherever the operator signs. The relay on the mesh among them, which a
+  client without the internet asks, is reached only over fips:
+  `fips-exit-pay operator` sends the list there too when its machine runs
+  fips, as `find` asks it; otherwise the exits carry it there (*What the
+  exit says*). An operator that takes an exit off, from a machine without
+  fips, while none of its other exits is up, reaches clients that ask only
+  the relay on the mesh once one of them is back, or once it publishes
+  from a machine with fips; clients that kept the newer list are not
+  fooled meanwhile.
 - **The name and the note are the operator's word,** as an advert's are.
   Anyone can call a list *Example Networks*: the npub is what is checked,
   and the user judges it as any Nostr account, in their own client: what
@@ -487,6 +492,50 @@ confirmed*; every client passes a tag it does not know over.
 exit yet. fips2go's exit container and fips-ui's exit page get the same
 setting.
 
+**It carries its operator's list.** Each run of `fips-exit advert`, every
+hour, asks the advert's relays for the operator's newest list, checks it
+as a client does, and sends it, as it is, to those of them that do not
+have it yet: the relay on the mesh above all, which the operator may not
+reach. The exit cannot change the list, which the operator signed, nor
+bring an older one back: a relay keeps the newest of an author's lists
+(NIP-01), and a client the newest it has seen. A list that no longer names
+this exit is carried too, and `fips-exit advert show` says so; so it does
+when no relay has a list of the operator's at all, which the operator
+then has to publish again. Nothing of it goes into the mDNS record.
+
+### The relay on the mesh
+
+Its write policy, which lives on its host and not in this repository,
+takes adverts alone today (kind 30078, `d` = `fips-exit`, an expiration
+within 31 days, at most 30 tags and 8 KiB). Beside them it takes lists:
+
+- kind 30078, `d` = `fips-exit-operator-list`, from any key; the content
+  empty; no tags but `d`, at most one `name` (up to 40 characters) and one
+  `about` (up to 200), and `p` (64 lowercase hex digits, at most 100 of
+  them); at most 110 tags and 16 KiB in all; no expiration needed.
+- **Pruned.** An advert's expiration takes it off: three hours for an
+  exit's, at most 31 days by the policy. A list has none, and operator keys
+  cost nothing, so lists made up by the thousand would stay for good. A
+  job on the host deletes, every day, each list whose operator no current
+  advert on the relay names: one published in the last day whose
+  expiration is still ahead, as an exit's are (strfry's `scan` and
+  `delete`; strfry may hold an expired event a while). An operator whose
+  exits are all down loses its list there while they are; the first run
+  of one that is back carries it again.
+- **Not older than what was pruned.** strfry forgets a deleted event, and
+  old lists stay in archives: without more, a list taken off with an exit
+  could be sent again, by that exit, once the newer one was pruned. The job
+  keeps, for each list it deletes, its author, `created_at` and id (a line
+  each, kept for good), and the policy refuses a list of that author that
+  is not newer, by the order of *It says* above.
+- **What it does not stop.** Exit keys cost nothing either: lists of
+  made-up operators, each named by a made-up advert published every day,
+  stay. Pruning makes that a cost of sending, not of storing once; a cap
+  on lists, or on what one address may send, is the host's to add if it is
+  seen.
+
+Public relays keep lists, or drop them, by their own rules, as any event.
+
 ### Checking it, and what is shown
 
 - **Both have to say it:** the exit's advert names the operator, and the
@@ -502,7 +551,9 @@ setting.
   adverts, or a company's list, out of a relay's answer. Asked by author,
   a company's list cannot be crowded out, and the question says only what
   the adverts every client gets say. Each list's signature is checked as
-  an advert's is, and the newest of each operator counts.
+  an advert's is, and its form (at most one `name` and one `about`, at
+  most 100 exits; a list that breaks it is passed over), and the newest of
+  each operator counts.
 - **Kept.** The client keeps the newest list it has seen of each operator
   it has shown as running an exit, beside what `find` notes as *seen*: a
   relay that still serves an older list cannot undo a taking off the
@@ -537,7 +588,8 @@ setting.
 - **0.8.0's signature for each exit, with a date:** it could not be taken
   back before its date, and each exit's had to be signed again every six
   months. 0.8.0's design had decided against the list for costs this one
-  answers: the mesh relay's policy is widened for it, the second question
+  answers: the mesh relay's policy is widened for it (and its lists are
+  pruned every day), the exits carry the list there, the second question
   is asked only when an advert names an operator, and only for those
   named, the list is not added to the mDNS record (the advert's tag is),
   and a client without the internet uses the list it kept.
@@ -557,7 +609,7 @@ setting.
 | 2 | The same in fips2go: its own history, the chip and the balloon | fips2go |
 | 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` | fips-exit, then fips2go |
 | 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word | fips-exit, then fips2go |
-| 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; the relay on the mesh's policy. It does not wait for 3 or 4 | fips-exit and the mesh relay's host, then fips2go and fips-ui |
+| 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; each exit carrying its operator's list; the relay on the mesh's policy and its daily pruning. It does not wait for 3 or 4 | fips-exit and the mesh relay's host, then fips2go and fips-ui |
 
 ## Open questions
 

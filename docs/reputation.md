@@ -1,11 +1,12 @@
 # Reputation of exits: design
 
-**Status: phase 1 released in 0.10.0; phases 3 and 4 designed, proposed
+**Status: phase 1 released in 0.10.0; phases 3 to 5 designed, proposed
 (2026-12-11).** Decided with the user that day: what a client measures,
 states rather than a score, and no probing; for what is published, reports
 weighted by what was paid, anonymous unless the reporter puts their name to
 one, never the client's fips npub, the exit's age proven with
-OpenTimestamps, and no bond. Phase 1, *worked for you* from the client's
+OpenTimestamps, and no bond; an operator known by a list it signs, if it
+wants to be. Phase 1, *worked for you* from the client's
 own history, is built in fips-exit: the daemon keeps the history,
 `fips-exit-pay find` shows it. Where it differs from what was proposed,
 this says what was built. What is marked *to be tried* is what the design
@@ -19,10 +20,11 @@ paid for, a user learns by using it, and forgets. This design keeps what
 a client learns of each exit it used, and shows it where exits are found:
 `fips-exit-pay find`, and fips2go's list.
 
-It is tied to the exit's fips key and to nothing else. No person's Nostr
-identity is in it: not the operator's (the [Web of Trust](web-of-trust.md)
-was withdrawn for that), and not the user's, unless they choose to put
-their name to a report. The exit a client uses sees
+It is tied to the exit's fips key. No person's Nostr identity is in it
+unless they put it there: not the operator's (the [Web of
+Trust](web-of-trust.md) was withdrawn for that), unless an organization
+that wants to be known lists its exits (phase 5), and not the user's,
+unless they choose to put their name to a report. The exit a client uses sees
 that client's fips npub, as any fips node does whose packets it answers;
 nothing published for reputation carries it.
 
@@ -62,6 +64,12 @@ What it cannot show is whether an exit logs or changes what it carries.
 - **For a new user: age, not a bond** (phase 4). How long the exit's key has
   provably been there, by OpenTimestamps, beside what the exit says of
   itself; no bitcoin locked as a pledge (*Decided against* below).
+- **An operator known only by its choice** (phase 5): a company signs, with
+  its Nostr npub, one list of the exits it runs, and each exit names it;
+  shown as *run by* where both agree. Brought back the same day for
+  organizations, whose name is their reputation, as a list rather than
+  0.8.0's signature for each exit, and by an npub rather than a domain
+  (*Operators that want to be known* below).
 
 ## What is already there
 
@@ -403,6 +411,128 @@ reports, which can contradict them (*advert wrong*).
   tell everyone who used which exit for the exit's benefit.
 - **The client's fips npub in anything published**, as above.
 
+## Operators that want to be known (phase 5)
+
+A company that offers exits is chosen by its name, as a VPN provider is,
+more than by any one exit's history: its reputation is its business, and
+it wants its name on its exits. For that, and only by its choice, an
+exit's operator can be known by a Nostr npub: the company's, which signs
+one list of the exits it runs. Nothing here is asked of anyone else, and
+nothing in it makes an exit without an operator look lesser.
+
+What the [Web of Trust](web-of-trust.md) was withdrawn for still holds for
+a person: whoever names themselves as an exit's operator ties their own
+identity, in public and for good (old lists stay in relays' archives), to
+whatever strangers send through it. A company has an abuse desk and
+lawyers for that; a person running an exit at home does not need this,
+and the docs that set it up say so first.
+
+### The operator's list
+
+An ordinary Nostr event, so that any signer can sign it:
+
+```text
+kind 30078 (NIP-78), by the operator's key
+created_at  when it is signed
+tags        ["d", "fips-exit-operator-list"]
+            ["name", <up to 40 characters>]           optional
+            ["about", <up to 200>]                    optional
+            ["p", <an exit's key, hex>]               one for each exit, at most 100
+content     ""
+```
+
+- **It says: these are our exits.** Replaceable: the operator's newest list
+  is the only one that counts. An exit is added by signing the list again
+  with it, and taken off by signing it again without it, which counts as
+  soon as a client has the newer list. No dates and nothing to renew,
+  unlike 0.8.0's signature for each exit, which held until its date even
+  once someone else had the exit's key.
+- **Signed by the operator, never on an exit.** With whatever it signs
+  Nostr events with: `nak`, a NIP-46 bunker, Amber, a browser extension.
+  `fips-exit-pay operator` prints the list to be signed from the npubs
+  given, and publishes a signed one to the default relays, checked first
+  as a client will check it; any Nostr tool can do both.
+- **Published where the adverts are:** the default relays, the relay on
+  the mesh among them, so that a client without the internet gets it too.
+  That relay takes kind 30078 with `d` = `fips-exit` alone today; its
+  policy, which lives on its host, has to take the list as well, of at
+  most 110 tags and 16 KiB.
+- **The name and the note are the operator's word,** as an advert's are.
+  Anyone can call a list *Example Networks*: the npub is what is checked,
+  and the user judges it as any Nostr account, in their own client: what
+  it posts, who follows it, its NIP-05. `find` checks none of that: it
+  would ask a web server of the operator's choosing, or the user's follows.
+- A list dated later than the reader's clock allows an advert's to be
+  (`MAX_SKEW_SECS`, ten minutes ahead) is passed over, so that a list
+  cannot be dated ahead to outlast the ones after it.
+
+### What the exit says
+
+```text
+["operator", <the operator's key, hex>]       optional, at most one
+```
+
+Set by `OPERATOR=npub1…` in the exit's config, signed with the rest of the
+advert: some 75 bytes more, in the mDNS record too. A tag of its own name,
+not 0.8.0's `p` tag with `operator` in it: 0.8.0's clients would read that
+as an operator's signature that does not hold, and say *operator not
+confirmed*; every client passes a tag it does not know over.
+`fips-exit advert show` says whether the operator's newest list names this
+exit yet. fips2go's exit container and fips-ui's exit page get the same
+setting.
+
+### Checking it, and what is shown
+
+- **Both have to say it:** the exit's advert names the operator, and the
+  operator's newest list names the exit. An exit that names a company
+  which does not list it is shown as one that names nobody, and so is an
+  exit a company lists without the exit naming it: neither can claim the
+  other alone.
+- **Asked with the adverts.** The question `find` sends each relay gets a
+  second filter, for lists (`d` = `fips-exit-operator-list`): every
+  operator's, not only those the adverts name, so that the question says
+  nothing more of what the client looks at, and costs no second round.
+  Each list's signature is checked as an advert's is, and the newest of
+  each operator counts.
+- **Kept.** The client keeps the newest list of each operator it has seen,
+  beside what `find` notes as *seen* (the newest 100 operators): a relay
+  that still serves an older list cannot undo a taking off the client has
+  already seen, and a client that reaches no relay, on a local network
+  without the internet, still knows the link, as of the kept list's date.
+  A copy of the list in the advert was the first idea: it does not fit an
+  mDNS packet once a company has more than a few exits, and a copy kept by
+  an exit whose key someone else now holds would outlast the taking off.
+- **Shown** under the exit, the operator's name as its word, and the npub
+  in full, so that the user can look it up:
+
+  ```text
+    run by "Example Networks", npub1…
+    run by "Example Networks", npub1… (its list of 2026-12-01; no relay reached)
+  ```
+
+  With `--json`, `operator` (`npub`, `name`, `about`, `list_at`, `current`).
+  `find --operator npub1…` lists only that operator's exits. The order of
+  the list does not change for an operator: it is not a mark of quality,
+  and an exit without one is not put after those with one.
+- **Later:** what others can see, summed over an operator's exits (*12
+  exits run by "Example Networks": 3 reports in 30 days*).
+
+### Rather than
+
+- **0.8.0's signature for each exit, with a date:** it could not be taken
+  back before its date, and each exit's had to be signed again every six
+  months. 0.8.0's design had decided against the list for costs this one
+  answers: the mesh relay's policy is widened for it, the question to the
+  relays gets a second filter rather than a second round, nothing is added
+  to the mDNS record, and a client without the internet uses the list it
+  kept.
+- **A domain** (a file served by the operator's web site, as NIP-05 proves
+  a name): how a public domain is bound to a Nostr key is not settled
+  practice yet. Decided with the user on 2026-12-11.
+- **Follow distance** (the withdrawn Web of Trust's phase 2): it would
+  send the user's npub and their follows to public relays. Not needed:
+  the user judges the operator's npub themselves.
+
 ## Phases
 
 | | What | Where |
@@ -412,6 +542,7 @@ reports, which can contradict them (*advert wrong*).
 | 2 | The same in fips2go: its own history, the chip and the balloon | fips2go |
 | 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` | fips-exit, then fips2go |
 | 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word | fips-exit, then fips2go |
+| 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second filter, the kept lists, *run by* in `find`; the relay on the mesh's policy. It does not wait for 3 or 4 | fips-exit and the mesh relay's host, then fips2go and fips-ui |
 
 ## Open questions
 
@@ -444,6 +575,14 @@ Each has the answer this design assumes until someone says otherwise.
 - **Block headers** (phase 4): checking an OpenTimestamps proof needs
   Bitcoin's block headers. Assumed: from two public sources that have to
   agree, or the user's own node where there is one.
+- **Larger operators** (phase 5): a list holds 100 exits. Assumed: an
+  operator with more waits until one does; more lists of one operator, by
+  their `d`, would be the way.
+- **Many lists** (phase 5): every operator's list comes with every
+  question. Assumed: fine while operators are few; past a few hundred, a
+  second question for the operators the adverts name.
+- **The default public relays** (phase 5): *to be tried*, that they take a
+  list of 100 `p` tags.
 - **The RSA library** (phase 3): `blind-rsa-signatures` 0.19, on `rsa`
   0.10, which moved to constant-time arithmetic. Whether that closes
   RUSTSEC-2023-0071 (Marvin) is to be checked before an exit signs with
@@ -457,6 +596,8 @@ Each has the answer this design assumes until someone says otherwise.
 - OpenTimestamps (opentimestamps.org): timestamps anchored in Bitcoin
   blocks through public calendars; NIP-03, OpenTimestamps attestations for
   Nostr events.
+- NIP-01's addressable events (replaceable by author and `d`), NIP-78
+  (application data, the advert's and the list's kind).
 - NUT-12 (Cashu): offline signature validation, and why it gives the
   mint the blinded message.
 - nostr-vpn's exit ratings (`mmalmi/nostr-vpn`,

@@ -1461,8 +1461,8 @@ def operators_list(operator, urls, exit_key, carry, say, started, budget=RUN_BUD
     who = f"operator {npub_of(bytes.fromhex(operator))}"
     lists = [event for event in held.values() if event is not None]
     if not lists:
-        say(f"{who}: no relay has a list of its: it has to sign one and publish it, with any Nostr tool "
-            "(docs/being-found.md, Run by an organization)" if held
+        say(f"{who}: no relay has a list of its: it has to sign one and publish it, with fips-exit-pay "
+            "operator or any Nostr tool (docs/being-found.md, Run by an organization)" if held
             else f"{who}: no relay answered, its list not looked for")
         return
     newest = lists[0]
@@ -1473,7 +1473,8 @@ def operators_list(operator, urls, exit_key, carry, say, started, budget=RUN_BUD
     if exit_key in operator_list_read(newest["tags"], newest["created_at"], now)["exits"]:
         say(f"{who}: its list of {when} names this exit")
     else:
-        say(f"{who}: its newest list, of {when}, does not name this exit: clients show it as run by nobody")
+        say(f"{who}: its newest list, of {when}, does not name this exit: clients show it as run by nobody "
+            "until it signs one that does (fips-exit-pay operator)")
     if not carry:
         return
     for url, event in held.items():

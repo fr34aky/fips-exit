@@ -342,7 +342,9 @@ answered, how soon, how fast, its drops, and how long and how much each
 session carried, nothing of what went through it. `fips-exit-pay find`
 shows it under each exit it lists, *worked for you* first and *avoid* (its
 last three sessions did not reach it, on two days at least) last
-([Reputation of exits](reputation.md)). It is written when a session ends
+([Reputation of exits](reputation.md)), and, where an organization runs
+the exit and says so on both sides, *run by* it ([Buying from
+Linux](buying-from-linux.md)). It is written when a session ends
 (another exit, the daemon stopped, ten minutes without an answer from the
 exit, or a day without one) and every hour of a long one, and is
 as readable as the status file, which names the exit of the moment

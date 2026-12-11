@@ -1,7 +1,8 @@
 # Reputation of exits: design
 
 **Status: phase 1 released in 0.10.0; phases 3 to 5 designed, proposed
-(2026-12-11); phase 5's exit side built, not released.** Decided with the
+(2026-12-11); phase 5 built in fips-exit (the exit, `find` and
+`fips-exit-pay operator`), not released.** Decided with the
 user that day: what a client measures, states rather than a score, and no
 probing; for what is published, reports weighted by what was paid,
 anonymous unless the reporter puts their name to one, never the client's

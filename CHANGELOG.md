@@ -16,9 +16,22 @@ its version, and that section becomes the release's notes
   all; `fips-exit advert show` says whether that list names the exit. For
   organizations that want to be known ([Being
   found](docs/being-found.md#run-by-an-organization), phase 5 of the
-  [reputation of exits](docs/reputation.md)); clients show *run by* from a
-  later release. `fips-exit-proto` 0.5.0: `Advert::operator`, and the
-  `operator` module, the list's rules, held to `vectors/operator.json`.
+  [reputation of exits](docs/reputation.md)). `fips-exit-proto` 0.5.0:
+  `Advert::operator`, and the `operator` module, the list's rules, held to
+  `vectors/operator.json`.
+- `fips-exit-pay find` shows who runs an exit, `run by "<name>", npub1…`,
+  where its advert names the organization and the organization's newest
+  list names the exit too; it asks each relay for those lists on the same
+  connection, by author, and keeps the newest of each organization it has
+  shown (`operators` in its state directory). `--operator <npub>` lists one
+  organization's exits; `--json` has `operator`. fips2go does not show it
+  yet.
+- `fips-exit-pay operator`, for the organization, on any machine: its
+  newest list on the relays; with `--exits`, a new list to be signed in any
+  Nostr signer, dated after the newest; with `--publish`, a signed list
+  checked as clients check one, refused where a relay has a newer one, and
+  published ([The organization's
+  list](docs/being-found.md#the-organizations-list)).
 
 ## [0.10.0] - 2026-12-11
 

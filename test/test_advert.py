@@ -1220,8 +1220,8 @@ class Operator(AdvertCommand):
         self.configure_with(has, has_none)
         out = self.run_advert()[1]
         npub = x.npub_of(bytes.fromhex(self.OPERATOR))
-        self.assertIn(f"operator {npub}: no relay has a list of its: it has to sign one and publish it, with any "
-                      "Nostr tool (docs/being-found.md, Run by an organization)\n", out)
+        self.assertIn(f"operator {npub}: no relay has a list of its: it has to sign one and publish it, with "
+                      "fips-exit-pay operator or any Nostr tool (docs/being-found.md, Run by an organization)\n", out)
         self.assertEqual(self.lists(has_none), [])
 
     def test_an_event_that_was_never_signed_does_not_stop_the_run(self):

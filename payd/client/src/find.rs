@@ -374,7 +374,7 @@ pub fn select(
 }
 
 /// The connection to a relay: plain on the mesh, TLS anywhere else.
-enum Stream {
+pub(crate) enum Stream {
     Plain(TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
 }
@@ -413,7 +413,7 @@ impl Write for Stream {
     }
 }
 
-fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
@@ -425,10 +425,10 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
 
 /// Ask `relay`, at one of `at`, for adverts: the events it gave, as given.
 /// What came before a relay stopped short counts.
-type Socket = tungstenite::WebSocket<Stream>;
+pub(crate) type Socket = tungstenite::WebSocket<Stream>;
 
 /// A WebSocket to `relay`, at the first of `at` that answers.
-fn connect(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::ClientConfig>) -> Result<Socket, String> {
+pub(crate) fn connect(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::ClientConfig>) -> Result<Socket, String> {
     let mut last = String::from("no address");
     let tcp = at
         .iter()
@@ -457,7 +457,12 @@ fn connect(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::ClientConfig>) ->
 /// it says it has sent all (EOSE), `most` of them, or `WAIT` is over; then
 /// take the question back. The events, not yet checked, and why it
 /// stopped short, if it did.
-fn question(socket: &mut Socket, subscription: &str, filter: Value, most: usize) -> (Vec<Value>, Option<String>) {
+pub(crate) fn question(
+    socket: &mut Socket,
+    subscription: &str,
+    filter: Value,
+    most: usize,
+) -> (Vec<Value>, Option<String>) {
     let deadline = Instant::now() + WAIT;
     let asked = json!(["REQ", subscription, filter]);
     if let Err(e) = socket.send(Message::text(asked.to_string())) {
@@ -500,6 +505,49 @@ fn question(socket: &mut Socket, subscription: &str, filter: Value, most: usize)
     };
     let _ = socket.send(Message::text(json!(["CLOSE", subscription]).to_string()));
     (events, stopped)
+}
+
+/// Send `event` to the relay, and read what it says of it (NIP-01's `OK`):
+/// what it says, if it took it, or why not.
+pub(crate) fn send(socket: &mut Socket, event: &Value) -> Result<String, String> {
+    let id = event["id"].as_str().unwrap_or_default();
+    socket.send(Message::text(json!(["EVENT", event]).to_string())).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or("no answer in time")?;
+        let _ = socket.get_ref().tcp().set_read_timeout(Some(left));
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                let Ok(Value::Array(message)) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                if message.first().and_then(Value::as_str) == Some("OK")
+                    && message.get(1).and_then(Value::as_str) == Some(id)
+                {
+                    let said = plain(message.get(3).and_then(Value::as_str).unwrap_or_default(), 120);
+                    return match message.get(2) {
+                        Some(Value::Bool(true)) => Ok(said),
+                        _ => Err(format!("it refused: {said}")),
+                    };
+                }
+            }
+            Ok(Message::Close(_)) => return Err("it closed the connection".into()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+            {
+                return Err("no answer in time".into());
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// The connection closed, as a relay is to be left.
+pub(crate) fn leave(mut socket: Socket) {
+    let _ = socket.close(None);
+    let _ = socket.flush();
 }
 
 /// The operators (keys, hex) that the adverts among `events` name, each
@@ -553,8 +601,7 @@ fn ask(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::ClientConfig>) -> Res
     } else {
         Vec::new()
     };
-    let _ = socket.close(None);
-    let _ = socket.flush();
+    leave(socket);
     match stopped {
         Some(why) if adverts.is_empty() => Err(why),
         _ => Ok(Answered { adverts, lists }),
@@ -679,9 +726,8 @@ fn history_json(summary: &Summary) -> Value {
     })
 }
 
-/// `find [--country CC] [--free | --paid] [--operator <npub>] [--relays "<url> ..."] [--no-lan]
-/// [--history <file>] [--state <dir>] [--json]`.
-pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
+/// The relays `--relays` names (`default` where it does not), each once.
+pub(crate) fn relays_asked(asked: &Asked) -> Result<Vec<Relay>, Stop> {
     let mut relays: Vec<Relay> = Vec::new();
     for url in named_relays(asked.value("--relays").unwrap_or("default")) {
         let named = relay(url).map_err(Stop::Usage)?;
@@ -695,14 +741,15 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
             DEFAULT_RELAYS.len()
         )));
     }
-    let country = asked.value("--country").map(str::to_ascii_uppercase);
-    let access = match (asked.has("--free"), asked.has("--paid")) {
-        (true, _) => Some(Access::Open),
-        (_, true) => Some(Access::Paid),
-        _ => None,
-    };
-    // Where each is, looked up here and one after the other; then all of
-    // them asked at once.
+    Ok(relays)
+}
+
+/// Relays, or the local network, that gave nothing, and why: by URL.
+pub(crate) type Missed = Vec<(String, String)>;
+
+/// Where each relay is, looked up one after the other: those that can be
+/// asked, at their addresses, and why the others cannot.
+pub(crate) fn reachable<'r>(relays: &'r [Relay], around: &Around) -> (Vec<(&'r Relay, Vec<SocketAddr>)>, Missed) {
     let mut failed: Vec<(String, String)> = Vec::new();
     let mut asking = Vec::new();
     for relay in relays.iter() {
@@ -727,6 +774,20 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
             Err(e) => failed.push((relay.url.clone(), e.to_string())),
         }
     }
+    (asking, failed)
+}
+
+/// `find [--country CC] [--free | --paid] [--operator <npub>] [--relays "<url> ..."] [--no-lan]
+/// [--history <file>] [--state <dir>] [--json]`.
+pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
+    let relays = relays_asked(asked)?;
+    let country = asked.value("--country").map(str::to_ascii_uppercase);
+    let access = match (asked.has("--free"), asked.has("--paid")) {
+        (true, _) => Some(Access::Open),
+        (_, true) => Some(Access::Paid),
+        _ => None,
+    };
+    let (asking, mut failed) = reachable(&relays, around);
     let tls = tls_config().map_err(Stop::Failed)?;
     // The local network listened to meanwhile.
     let listen = !asked.has("--no-lan");
@@ -751,7 +812,7 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
                     failed.push((relay.url.clone(), why));
                 }
                 events.extend(given.adverts.iter().filter_map(|event| verified(&secp, event)));
-                list_events.extend(given.lists.iter().filter_map(|event| verified(&secp, event)));
+                list_events.extend(given.lists.iter().filter_map(|event| operators::held(&secp, event)));
             }
             Err(why) => failed.push((relay.url.clone(), why)),
         }
@@ -917,10 +978,11 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
                 format!("\"{}\", ", plain(&known.list.name, 40))
             };
             let npub = operators::key_of(&known.operator).map(|key| npub_of(&key)).unwrap_or_default();
-            let kept = if *current {
-                String::new()
-            } else {
-                format!(" (its list of {}, kept from before)", day(known.created_at))
+            // Kept here: no relay reached, or none has a list as new.
+            let kept = match (*current, answered) {
+                (true, _) => String::new(),
+                (false, 0) => format!(" (its list of {}; no relay reached)", day(known.created_at)),
+                (false, _) => format!(" (its list of {}, kept here)", day(known.created_at)),
             };
             say!(around, "  run by {name}{npub}{kept}");
         }
@@ -975,14 +1037,18 @@ pub(crate) mod tests {
 
     /// An event signed here, with secret key `secret` repeated.
     pub fn signed(secret: u8, created_at: u64, tags: &Value) -> Value {
+        signed_saying(secret, created_at, tags, "")
+    }
+
+    pub fn signed_saying(secret: u8, created_at: u64, tags: &Value, content: &str) -> Value {
         let secp = secp256k1::Secp256k1::new();
         let keypair = secp256k1::Keypair::from_seckey_slice(&secp, &[secret; 32]).unwrap();
         let pubkey = hex(&keypair.x_only_public_key().0.serialize());
-        let said = serde_json::to_string(&json!([0, pubkey, created_at, KIND, tags, ""])).unwrap();
+        let said = serde_json::to_string(&json!([0, pubkey, created_at, KIND, tags, content])).unwrap();
         let id: [u8; 32] = Sha256::digest(said.as_bytes()).into();
         let sig = secp.sign_schnorr_no_aux_rand(&secp256k1::Message::from_digest(id), &keypair);
         json!({ "id": hex(&id), "pubkey": pubkey, "created_at": created_at, "kind": KIND, "tags": tags,
-                "content": "", "sig": hex(&sig.serialize()) })
+                "content": content, "sig": hex(&sig.serialize()) })
     }
 
     pub fn advert_tags(name: &str, access: &str, country: &str, expires: u64) -> Value {
@@ -1498,8 +1564,8 @@ pub(crate) mod tests {
         let npub = |event: &Value| npub_of(&unhex::<32>(&event["pubkey"]).unwrap());
         assert!(
             out.contains(&format!(
-                "  {} (announced on this network)\n  run by \"Example Networks\", {operator_npub} (its list of {}, kept \
-                 from before)\n",
+                "  {} (announced on this network)\n  run by \"Example Networks\", {operator_npub} (its list of {}; no relay \
+                 reached)\n",
                 npub(&heard[0]),
                 day_of(list_at)
             )),

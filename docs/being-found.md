@@ -103,9 +103,10 @@ OPERATOR=npub1…        # the organization's npub, in /etc/fips-exit/config
   of its exits, signed with its key, names the exit too.
 - The organization signs that list itself, with its own Nostr signer,
   never on an exit; the format is in [the
-  design](reputation.md#the-operators-list), and any Nostr tool can sign
-  and publish it. An exit is taken off by signing the list again without
-  it.
+  design](reputation.md#the-operators-list). `fips-exit-pay operator`,
+  on any machine, prints the list to be signed and publishes the signed
+  one (below); any Nostr tool can do both, without its checks. An exit is
+  taken off by signing the list again without it.
 - Each run of `fips-exit advert` asks the advert's relays for the
   organization's newest list, checks it as a client does, and sends it, as
   it is, to those of them that lack it: the relay on the mesh above all,
@@ -115,6 +116,34 @@ OPERATOR=npub1…        # the organization's npub, in /etc/fips-exit/config
 - `sudo fips-exit advert show` says it too, on standard error, after the
   advert: whether the newest list names this exit, or that no relay has one
   yet. It sends nothing.
+
+### The organization's list
+
+With `fips-exit-pay` (`./install.sh client`; [Buying from
+Linux](buying-from-linux.md)), on any machine: it holds no key.
+
+```sh
+fips-exit-pay operator npub1…org          # its newest list, and which relays have it
+fips-exit-pay operator npub1…org --exits "npub1…exit1 npub1…exit2" \
+    --name "Example Networks" --about "Exits in DE and IE" > list.json
+# sign list.json with the organization's key, in any Nostr signer (nak, a
+# NIP-46 bunker, Amber, ...), keeping its date, to signed.json; then
+fips-exit-pay operator --publish signed.json
+```
+
+- `--exits` names every exit the list is to name, not only new ones: the
+  list replaces the one before. It says on standard error which exits
+  that adds and which it takes off, and dates the list now, or a second
+  after the newest on the relays, if that is later: a list that loses to an
+  earlier one by its date would count nowhere.
+- `--publish` checks the signed list as a client will (signature, form,
+  date) and refuses it if a relay has a newer one of the organization's,
+  or if no relay answers; then sends it to the relays that answered (`-`
+  reads it from standard input).
+- The relays are those exits publish to (`--relays` names others,
+  `default` among them standing for those). The relay on the mesh among
+  them is reached only from a machine on fips; from one without, the
+  organization's exits carry the list there, each hour.
 
 ## On the local network
 

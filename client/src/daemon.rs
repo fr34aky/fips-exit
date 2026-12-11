@@ -212,10 +212,15 @@ pub(crate) struct Counters {
     last_from_exit: AtomicU64,
     /// When a program last sent anything to the exit (unix seconds).
     last_to_exit: AtomicU64,
-    // The session under way (`history.rs`): all of the above are its, and
-    // start again from nothing when the exit changes.
+    // The session under way (`history.rs`). All of the above start again
+    // from nothing when the exit changes; a session that ends with the exit
+    // unchanged (`Counters::split`) leaves them, for the status, and counts
+    // its bytes from where they stood then.
     /// When it started (unix seconds).
     session_start: AtomicU64,
+    /// The bytes to and from the exit when it started.
+    base_to_bytes: AtomicU64,
+    base_from_bytes: AtomicU64,
     /// The first packet or question to the exit, and the first anything
     /// back from it (unix milliseconds; 0 for none yet).
     pub(crate) first_to_ms: AtomicU64,
@@ -233,9 +238,9 @@ pub(crate) struct Counters {
 }
 
 impl Counters {
-    /// Everything back to nothing, for the session that starts at `now`.
-    /// The epoch first: a look of the sampler's under way when this begins
-    /// then adds nothing of the old session to the new one.
+    /// Everything back to nothing, for the session with another exit that
+    /// starts at `now`. The epoch first: a look of the sampler's under way
+    /// when this begins then adds nothing of the old session to the new one.
     fn reset(&self, now: u64) {
         self.epoch.fetch_add(1, Ordering::Relaxed);
         for counter in [
@@ -259,14 +264,28 @@ impl Counters {
             &self.relay_dropped,
             &self.last_from_exit,
             &self.last_to_exit,
-            &self.first_to_ms,
-            &self.first_from_ms,
-            &self.peak_bps,
-            &self.drops,
-            &self.active_secs,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
+        self.new_session(now, 0, 0);
+    }
+
+    /// A new session with the same exit, from `now`: the status's counts
+    /// stay as they are.
+    fn split(&self, now: u64) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+        let (to, from) = (self.to_exit_bytes.load(Ordering::Relaxed), self.from_exit_bytes.load(Ordering::Relaxed));
+        self.new_session(now, to, from);
+    }
+
+    /// The session's own counts back to nothing, its bytes counted from
+    /// `to` and `from`.
+    fn new_session(&self, now: u64, to: u64, from: u64) {
+        for counter in [&self.first_to_ms, &self.first_from_ms, &self.peak_bps, &self.drops, &self.active_secs] {
+            counter.store(0, Ordering::Relaxed);
+        }
+        self.base_to_bytes.store(to, Ordering::Relaxed);
+        self.base_from_bytes.store(from, Ordering::Relaxed);
         self.latency.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.session_start.store(now, Ordering::Relaxed);
     }
@@ -390,9 +409,40 @@ impl State {
             peak_bps: Some(n(&c.peak_bps)).filter(|&bps| bps > 0),
             drops: n(&c.drops),
             seconds: n(&c.active_secs),
-            bytes_to: n(&c.to_exit_bytes),
-            bytes_from: n(&c.from_exit_bytes),
+            bytes_to: n(&c.to_exit_bytes).saturating_sub(n(&c.base_to_bytes)),
+            bytes_from: n(&c.from_exit_bytes).saturating_sub(n(&c.base_from_bytes)),
         })
+    }
+
+    /// Whether the session under way is to end at `now` with the exit
+    /// unchanged: the exit has not answered for long (`long_drop`, the
+    /// sampler's), or nothing came back from it by the end of the day (UTC)
+    /// this node first sent to it, ten minutes after that at least. A daemon
+    /// that runs for months then has sessions that did not reach an exit
+    /// which still advertises and no longer carries, as *avoid* needs
+    /// (history.rs).
+    fn session_over(&self, now: u64, long_drop: bool) -> bool {
+        let c = &self.counters;
+        let (to, from) = (c.first_to_ms.load(Ordering::Relaxed) / 1000, c.first_from_ms.load(Ordering::Relaxed));
+        let day = crate::history::DAY;
+        long_drop
+            || (to != 0
+                && from == 0
+                && to / day < now / day
+                && now.saturating_sub(to) >= crate::history::UNREACHED_ENDS)
+    }
+
+    /// The session under way ended, the exit unchanged: into the history,
+    /// and the next begins.
+    fn split(&self, now: u64) {
+        let ended = self.history.end_with(now, || {
+            let ended = self.session(now);
+            self.counters.split(now);
+            ended
+        });
+        if let Err(e) = ended {
+            eprintln!("fips-exit-client: the history: {e}");
+        }
     }
 
     /// The daemon stops: the session under way ends, into the history.
@@ -784,7 +834,11 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
             let mut sampler = crate::history::Sampler::default();
             let mut written = Instant::now();
             loop {
-                sampler.tick(&state.counters, Instant::now(), unix_now());
+                let long_drop = sampler.tick(&state.counters, Instant::now(), unix_now());
+                let now = unix_now();
+                if state.session_over(now, long_drop) {
+                    state.split(now);
+                }
                 if written.elapsed() >= state.history.every {
                     state.checkpoint();
                     written = Instant::now();
@@ -874,6 +928,37 @@ mod tests {
         state.reload();
         assert_eq!(state.exit_npub().as_deref(), Some(npub));
         assert_eq!(c.epoch.load(Ordering::Relaxed), 2, "the same exit by its npub is the same session");
+        // The session ends with the exit unchanged: the status's counts stay,
+        // the next session's bytes count from there.
+        c.first_to_ms.store(1_800_000_200_000, Ordering::Relaxed);
+        c.first_from_ms.store(1_800_000_200_050, Ordering::Relaxed);
+        c.to_exit_bytes.store(5000, Ordering::Relaxed);
+        c.from_exit_bytes.store(7000, Ordering::Relaxed);
+        assert!(!state.session_over(1_800_000_300, false));
+        assert!(state.session_over(1_800_000_300, true), "a long drop");
+        state.split(1_800_000_300);
+        assert_eq!(c.epoch.load(Ordering::Relaxed), 3);
+        assert_eq!((c.to_exit_bytes.load(Ordering::Relaxed), c.first_to_ms.load(Ordering::Relaxed)), (5000, 0));
+        let text = std::fs::read_to_string(dir.join("history")).unwrap();
+        assert!(text.contains("end=1800000300 exit=fd14:"), "{text}");
+        assert!(text.contains("reached=1 connect_ms=50 drops=0 seconds=0 bytes_to=5000 bytes_from=7000"), "{text}");
+        c.to_exit_bytes.store(5100, Ordering::Relaxed);
+        c.first_to_ms.store(1_800_000_400_000, Ordering::Relaxed);
+        let next = state.session(1_800_000_500).unwrap();
+        assert_eq!((next.start, next.reached, next.bytes_to, next.bytes_from), (1_800_000_300, false, 100, 0));
+        // Not reached: over with the day it first sent, ten minutes on.
+        let day = crate::history::DAY;
+        let midnight = (1_800_000_400 / day + 1) * day;
+        assert!(!state.session_over(midnight - 1, false), "the same day");
+        assert!(state.session_over(midnight + 1, false), "the next");
+        c.first_to_ms.store((midnight - 30) * 1000, Ordering::Relaxed);
+        assert!(!state.session_over(midnight + 60, false), "sent just before midnight: not yet");
+        assert!(state.session_over(midnight - 30 + 600, false));
+        c.first_from_ms.store((midnight - 29) * 1000, Ordering::Relaxed);
+        assert!(!state.session_over(midnight + day, false), "reached: not over with the day");
+        c.first_from_ms.store(0, Ordering::Relaxed);
+        c.first_to_ms.store(0, Ordering::Relaxed);
+
         // Stopped twice (a signal, and a socket failing meanwhile): one line.
         c.first_to_ms.store(1_800_000_100_000, Ordering::Relaxed);
         state.checkpoint();
@@ -883,7 +968,7 @@ mod tests {
         state.checkpoint();
         let text = std::fs::read_to_string(dir.join("history")).unwrap();
         assert_eq!(text.lines().count(), written, "the session under way, ended once: {text}");
-        assert_eq!(text.lines().filter(|line| line.contains(&format!("npub={npub}"))).count(), 1, "{text}");
+        assert_eq!(text.lines().filter(|line| line.contains(&format!("npub={npub} reached=0"))).count(), 1, "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

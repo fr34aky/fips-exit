@@ -19,8 +19,10 @@ its version, and that section becomes the release's notes
   Nothing of it is published: it is the first phase of the reputation of
   exits (docs/reputation.md).
 - `fips-exit-client`'s daemon keeps that history: a line for each session
-  with an exit, written when the exit changes or the daemon stops, and every
-  hour of a long session (six on OpenWrt), in
+  with an exit, written when the session ends (the exit changes, the daemon
+  stops, the exit has not answered for ten minutes, or a day ends in which
+  nothing came back from it) and every hour of a long session (six on
+  OpenWrt), in
   `/var/lib/fips-exit-client/history` (on OpenWrt
   `/etc/fips-exit/client-history`, which an upgrade keeps). `HISTORY=` in
   the client's config moves it, or empty keeps none; `HISTORY_EVERY=` says

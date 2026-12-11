@@ -343,7 +343,8 @@ session carried, nothing of what went through it. `fips-exit-pay find`
 shows it under each exit it lists, *worked for you* first and *avoid* (its
 last three sessions did not reach it, on two days at least) last
 ([Reputation of exits](reputation.md)). It is written when a session ends
-(another exit, or the daemon stopped) and every hour of a long one, and is
+(another exit, the daemon stopped, ten minutes without an answer from the
+exit, or a day without one) and every hour of a long one, and is
 as readable as the status file, which names the exit of the moment
 already: anyone on the machine can see which exits it used. `HISTORY=` in
 the config, empty, keeps none.

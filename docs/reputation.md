@@ -77,7 +77,16 @@ What it cannot show is whether an exit logs or changes what it carries.
 `fips-exit-client`'s daemon keeps a history of sessions, by the exit's
 fips address. A session is the daemon carrying traffic to one exit: from
 its start, or from the exit being changed, to its stop, or the next
-change. What the relay sends to the exit is traffic of the session, as
+change. It ends too, the exit unchanged, when the exit has not answered
+for ten minutes while this node sent to it (a drop that long), and when
+nothing came back from it by the end of the day (UTC) this node first sent
+to it, ten minutes after that at least; the next session begins there, and
+the status's counts go on. A router's daemon that runs for months then
+has sessions that did not reach an exit which still advertises and no
+longer carries (its own uplink down, the mesh's way from this node to it
+broken), as *avoid* needs. An exit that stops altogether leaves `find`'s
+list by itself within three hours: its advert is valid for three
+([Being found](being-found.md)). What the relay sends to the exit is traffic of the session, as
 what goes through the tunnel is: with `DNS=exit`, a dead exit fails the
 names first, and programs then send almost nothing into the tunnel. A
 session in which this node sent nothing either way is not kept.
@@ -269,13 +278,6 @@ Each has the answer this design assumes until someone says otherwise.
   days at least, so that a machine whose own connection was down for an
   afternoon does not blame the exit for it. The daemon cannot tell that
   from an exit that is down. Assumed.
-- **A session that lasts months.** A session ends only where the exit
-  changes or the daemon stops, so a router's daemon that runs for months
-  has one session with its exit, reached at its start. Were the exit to
-  stop answering after that, its drops would count up, but it would stay
-  *worked for you* until the daemon is started again: *avoid* needs three
-  sessions. Assumed for now; a session could end after a long drop, so
-  that the next one is not reached, if it is seen to matter.
 - **Speed without asking.** Measured only when the user asked for much.
   An exit used for messages only shows none. Assumed: none is shown, not a
   low number.

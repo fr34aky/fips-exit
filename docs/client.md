@@ -264,7 +264,9 @@ The same on every system, except where said.
 - **The history** of this node's sessions through exits, which `fips-exit-pay
   find` shows ([Reputation of exits](reputation.md)): a session is the
   daemon carrying traffic to one exit, from its start or a change of exit
-  to its stop or the next change, and is written, one line of `key=value`
+  to its stop or the next change, or, the exit unchanged, to ten minutes
+  without an answer from it or the end of a day (UTC) in which nothing came
+  back, and is written, one line of `key=value`
   words, when it ends, and every `HISTORY_EVERY` of a long one meanwhile
   (`client/src/history.rs`; the line is held to
   `payd/proto/vectors/history.json`, whose reader is `fips-exit-pay`'s).

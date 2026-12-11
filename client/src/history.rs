@@ -35,7 +35,10 @@ pub const EVERY: u64 = 3600;
 pub const OPENWRT_EVERY: u64 = 6 * 3600;
 const PER_EXIT: usize = 50;
 const EXITS: usize = 200;
-const YEAR: u64 = 365 * 86_400;
+/// A day, in seconds: the states count days in UTC, and a session that did
+/// not reach its exit ends with the day.
+pub(crate) const DAY: u64 = 86_400;
+const YEAR: u64 = 365 * DAY;
 const HEADER: &str = "# fips-exit-client: the sessions this node had through exits (docs/reputation.md)\n";
 
 /// Of the times the exit's resolver took to answer, which is said: the
@@ -56,6 +59,13 @@ const PEAK_LEAST: u64 = 1_000_000;
 /// the exit's.
 const DROP_AFTER: Duration = Duration::from_secs(20);
 const DROP_PACKETS: u64 = 20;
+/// A drop this long ends the session, the exit unchanged: the next one,
+/// with nothing back, did not reach it.
+const LONG_DROP: Duration = Duration::from_secs(600);
+/// A session that did not reach its exit ends with the day it first sent
+/// to it, once this many seconds have passed since: an answer to what was
+/// sent just before midnight is not taken for none.
+pub(crate) const UNREACHED_ENDS: u64 = 600;
 /// Between two looks, more than this by the wall clock is a sleep (the
 /// monotonic clock stops while the machine is suspended): no drop is
 /// counted across it, as the mesh comes back after one.
@@ -278,11 +288,15 @@ pub(crate) struct Sampler {
     /// packets and questions went meanwhile.
     stalled: Option<(Instant, u64, u64)>,
     in_drop: bool,
+    /// The session was said to end, for a long drop.
+    ended: bool,
 }
 
 impl Sampler {
-    /// A look, at `now` (monotonic) and `wall` (unix seconds).
-    pub fn tick(&mut self, c: &Counters, now: Instant, wall: u64) {
+    /// A look, at `now` (monotonic) and `wall` (unix seconds). Whether the
+    /// session is to end: a drop has lasted [`LONG_DROP`] (said once of a
+    /// session).
+    pub fn tick(&mut self, c: &Counters, now: Instant, wall: u64) -> bool {
         let epoch = c.epoch.load(Ordering::Relaxed);
         if epoch != self.epoch {
             *self = Sampler { epoch, ..Sampler::default() };
@@ -301,6 +315,7 @@ impl Sampler {
             load(&c.relay_answers),
         ];
         let from_bytes = load(&c.from_exit_bytes);
+        let mut ends = false;
         if let Some((then, then_wall, before)) = self.last {
             let packets = counts[0].saturating_sub(before[0]);
             let questions = counts[2].saturating_sub(before[2]);
@@ -316,9 +331,15 @@ impl Sampler {
                 *stalled_questions += questions;
                 let reached = load(&c.first_from_ms) != 0;
                 let telling = *stalled_questions > 0 || *stalled_packets >= DROP_PACKETS;
-                if reached && telling && !self.in_drop && now.duration_since(*since) >= DROP_AFTER && ours() {
-                    c.drops.fetch_add(1, Ordering::Relaxed);
-                    self.in_drop = true;
+                let lasted = now.duration_since(*since);
+                if reached && telling && lasted >= DROP_AFTER && ours() {
+                    if !self.in_drop {
+                        c.drops.fetch_add(1, Ordering::Relaxed);
+                        self.in_drop = true;
+                    }
+                    if lasted >= LONG_DROP && !self.ended {
+                        (ends, self.ended) = (true, true);
+                    }
                 }
             }
         }
@@ -335,6 +356,7 @@ impl Sampler {
                 c.peak_bps.fetch_max(bps, Ordering::Relaxed);
             }
         }
+        ends
     }
 }
 
@@ -511,6 +533,32 @@ mod tests {
         let time = c.active_secs.load(Ordering::Relaxed);
         tick(129);
         assert_eq!(c.active_secs.load(Ordering::Relaxed), time);
+    }
+
+    #[test]
+    fn a_long_drop_ends_the_session_once() {
+        let c = Counters::default();
+        let mut sampler = Sampler::default();
+        let t0 = Instant::now();
+        let mut tick = |s: u64| sampler.tick(&c, t0 + Duration::from_secs(s), WALL + s);
+        c.first_from_ms.store(1, Ordering::Relaxed);
+        assert!(!tick(0));
+        let mut ended = Vec::new();
+        for s in (3..=900).step_by(3) {
+            c.to_exit_packets.fetch_add(5, Ordering::Relaxed);
+            if tick(s) {
+                ended.push(s);
+            }
+        }
+        assert_eq!(ended, [600], "ten minutes after the drop began, and once");
+        assert_eq!(c.drops.load(Ordering::Relaxed), 1, "one drop, however long");
+        // Not reached: the end of the day ends it, not this.
+        let c = Counters::default();
+        let mut sampler = Sampler::default();
+        for s in (0..=900).step_by(3) {
+            c.to_exit_packets.fetch_add(5, Ordering::Relaxed);
+            assert!(!sampler.tick(&c, t0 + Duration::from_secs(s), WALL + s));
+        }
     }
 
     #[test]

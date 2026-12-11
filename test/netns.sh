@@ -666,6 +666,44 @@ ip -n inet link del c4lan
 [ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "the client after its LAN was gone"
 ok "the client hears the exit over the mesh alone: what its LAN sends as the exit reaches nothing"
 
+# fips makes its interface again when it starts again (a crash; procd, or
+# systemd, starting fips again without the daemons), with a new index, and
+# the daemons' sockets are bound to an index: they follow the name. First
+# the exit's interface, then the client's node's; after each, the
+# tunnel and names go through again.
+ports=$(ip -o link show master fips0 | awk -F': ' '{print $2}' | cut -d@ -f1)
+old=$(ip -o link show fips0 | cut -d: -f1)
+ip link del fips0
+ip link add fips0 type bridge
+ip link set fips0 address 02:00:00:00:0e:01
+ip link set fips0 mtu 1280 up
+ip -6 addr add $E/128 dev fips0 nodad
+ip -6 route add fd00::/8 dev fips0
+for p in $ports; do ip link set "$p" master fips0; done
+[ "$(ip -o link show fips0 | cut -d: -f1)" != "$old" ] || fail "test setup: the exit's fips0 has the index it had"
+sleep 2
+[ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "IPv4 after the exit's fips0 was made again: $(cat "$FIPS_EXIT_DIR/daemon.log")"
+[ "$(ask c4apps 6 2001:4860:1::2 100)" = 100 ] || fail "IPv6 after the exit's fips0 was made again"
+r=$("$client" run --config "$cconf" --user root -- getent hosts example.com 2>&1) || fail "a name after the exit's fips0 was made again: $r"
+[ "$(echo "$r" | awk '{print $1}')" = 1.2.3.4 ] || fail "a name after the exit's fips0 was made again: $r"
+grep -q "fips0 was made again" "$FIPS_EXIT_DIR/daemon.log" || fail "the exit's daemon did not say: $(cat "$FIPS_EXIT_DIR/daemon.log")"
+old=$(ip -n c4 -o link show fips0 | cut -d: -f1)
+ip link del vc4
+ip link add vc4 type veth peer name fips0 netns c4
+ip link set vc4 mtu 1280 master fips0 up
+ip -n c4 link set fips0 mtu 1280 up
+ip -n c4 -6 addr add $C4/128 dev fips0 nodad
+ip -n c4 -6 route add fd00::/8 dev fips0
+no_offload c4 fips0
+[ "$(ip -n c4 -o link show fips0 | cut -d: -f1)" != "$old" ] || fail "test setup: the node's fips0 has the index it had"
+sleep 2
+[ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "IPv4 after the node's fips0 was made again: $(cat "$FIPS_EXIT_DIR/client.log")"
+[ "$(ask c4apps 6 2001:4860:1::2 100)" = 100 ] || fail "IPv6 after the node's fips0 was made again"
+r=$("$client" run --config "$cconf" --user root -- getent hosts example.com 2>&1) || fail "a name after the node's fips0 was made again: $r"
+[ "$(echo "$r" | awk '{print $1}')" = 1.2.3.4 ] || fail "a name after the node's fips0 was made again: $r"
+grep -q "fips0 was made again" "$FIPS_EXIT_DIR/client.log" || fail "the client's daemon did not say: $(cat "$FIPS_EXIT_DIR/client.log")"
+ok "fips0 made again, at the exit and at the client's node: the daemons' sockets follow it, and the tunnel and names work again"
+
 # SIGHUP: another exit from the config, without taking the TUN down.
 sed -i "s/^EXIT=.*/EXIT=$C1/" "$cconf"
 kill -HUP $client_pid; sleep 0.3

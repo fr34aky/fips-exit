@@ -15,20 +15,20 @@ its version, and that section becomes the release's notes
   on the uplink's network could send there from any client's address
   (which fips vouches for over the mesh alone) and be carried as that
   client, on a member's bytes too. `fips-exitd`'s two raw sockets and its
-  resolver are bound to the mesh interface (`MESH_IF`) now, and `fips-exit
-  up` adds a rule to its table that drops whatever reaches the fips address
-  by another interface than the mesh's and `lo`: the payment service's
-  port there with it. On an exit: `sudo systemctl restart fips-exit`, which
-  runs `up`.
+  resolver are bound to the mesh interface (`MESH_IF`) now, and to the new
+  one when fips makes it again, and `fips-exit up` adds a rule to its table
+  that drops whatever reaches the fips address by another interface than
+  the mesh's and `lo`: the payment service's port there with it. On an
+  exit: `sudo systemctl restart fips-exit`, which runs `up`.
 - The client the same, on a network of strangers: its raw sockets took a
   packet from its LAN as the exit's, and its DNS relay took an answer from
   there for whichever query waited with its ID, which it counted up from
   one, on one port for the daemon's life. The raw sockets are bound to the
-  mesh interface; the relay asks each question from a socket of its own,
-  bound to the fips address and the mesh interface, on a port the kernel
-  picks, with a random ID, and takes only the exit's answer to that
-  question. On a client: `sudo systemctl restart fips-exit-client` (on
-  OpenWrt `/etc/init.d/fips-exit-client restart`).
+  mesh interface, as the exit's are; the relay asks each question from a
+  socket of its own, bound to the fips address and the mesh interface, on
+  a port the kernel picks, with a random ID, and takes only the exit's
+  answer to that question. On a client: `sudo systemctl restart
+  fips-exit-client` (on OpenWrt `/etc/init.d/fips-exit-client restart`).
 
 ## [0.12.0] - 2026-12-11
 

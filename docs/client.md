@@ -211,8 +211,9 @@ The same on every system, except where said.
   address and to fips's interface, as on the exit: Linux takes a packet for
   a local address on any interface, and fips vouches for its source only
   over the mesh, so a neighbour on the LAN could otherwise send as the
-  exit. A datagram from any address but the exit's is dropped and
-  counted. One from the exit is written to the TUN if its inner
+  exit. When fips makes its interface again they are bound to the new one
+  within a second. A datagram from any address but the exit's is dropped
+  and counted. One from the exit is written to the TUN if its inner
   packet is of the family its outer header names, whole, addressed to this
   node's inner address for that family, and from an address that the exit
   itself refuses to send to: the exit's two lists (`BLOCKED_V4`,

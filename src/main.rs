@@ -46,7 +46,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -54,7 +54,8 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fips_exit_net::{
-    PROTO_IPV4, PROTO_IPV6, bind_to_device, inner_ipv4, mesh_address, open_tun, raw_socket, sockaddr,
+    PROTO_IPV4, PROTO_IPV6, bind_to_device, follow_interface, inner_ipv4, mesh_address, open_tun, raw_socket,
+    sockaddr,
 };
 
 /// What an account may use and what it has used. An account is how
@@ -1462,6 +1463,13 @@ fn run() -> Result<(), String> {
 
     let socket4 = raw_socket(PROTO_IPV4, &local, &args.mesh_if).map_err(|e| e.to_string())?;
     let socket6 = raw_socket(PROTO_IPV6, &local, &args.mesh_if).map_err(|e| e.to_string())?;
+    // The sockets bound to the mesh interface, to be bound to it again when
+    // fips makes it again (`follow_interface`): these two, and the
+    // resolver's.
+    let mut on_mesh = vec![
+        socket4.try_clone().map_err(|e| e.to_string())?,
+        socket6.try_clone().map_err(|e| e.to_string())?,
+    ];
     let tun = open_tun(&args.tun).map_err(|e| e.to_string())?;
 
     // Whether the clients on the list are counted: only if the config says
@@ -1524,6 +1532,7 @@ fn run() -> Result<(), String> {
                 });
             match listening {
                 Ok(socket) => {
+                    on_mesh.push(OwnedFd::from(socket.try_clone().map_err(|e| e.to_string())?));
                     let list: Vec<String> = upstreams.iter().map(|u| u.ip().to_string()).collect();
                     eprintln!("fips-exitd: DNS for clients on port {DNS_PORT}, forwarding to {}", list.join(", "));
                     let state = state.clone();
@@ -1541,6 +1550,7 @@ fn run() -> Result<(), String> {
             }
         }
     }
+    follow_interface(on_mesh, args.mesh_if.clone(), "fips-exitd").map_err(|e| e.to_string())?;
     // Accounts, for whatever sells access: with `--control`, or at the usual
     // place when the config says `ACCESS=paid`. With `CLIENT_COUNTS=on` the
     // socket is there for the counts, and takes no accounts unless one of

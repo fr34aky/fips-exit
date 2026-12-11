@@ -53,7 +53,8 @@ client among them, which `ip6tnl` cannot send), that nothing goes from
 another address or fips's port, names through the relay for a program
 started with `run`, that packets made by the exit to pass for a LAN host or
 a mesh node are refused and that nothing unasked reaches a program, that
-the node's LAN cannot send as the exit, SIGHUP,
+the node's LAN cannot send as the exit, that the tunnel and names work
+again when fips0 is made again at the exit and at the node, SIGHUP,
 `status`, `use` (by address and by npub, and refusing this node itself),
 `check` at the exit and at a node that carries nothing, that a change of
 exit ends a session in the history, reached or not, and that the session

@@ -129,7 +129,8 @@ carried from it and to it. `status` then shows a line for each.
   sender of what comes over the mesh alone: a neighbour on the LAN could
   otherwise send to that address as any node, as one of the clients. The
   daemon's own sockets, the tunnel's and the resolver's, are bound to the
-  mesh interface besides.
+  mesh interface besides, and to the new one within a second when fips
+  makes it again.
 - `up` turns on IPv4 and IPv6 forwarding, and sets `accept_ra=2` on the
   uplink if it was 1, so an SLAAC uplink keeps its default route. `down`
   leaves forwarding as it is.

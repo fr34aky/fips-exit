@@ -110,11 +110,13 @@ IPv4 address derived from the client's fips address.
    and IPv6 has no reverse-path check, so a neighbour on the uplink's LAN
    can send to the fips address from any source, a client's among them: the
    daemon's sockets (the two raw ones and the resolver's) are bound to the
-   mesh interface as well as to that address (`bind_to_device`), and the
-   exit's table drops what arrives at the address by any interface but the
-   mesh's and `lo`. With `ACCESS=paid` the firewalls in front of the daemon
-   admit these packets from every node, so the daemon sees all of them, and
-   the kernel reassembles fragments from anyone.
+   mesh interface as well as to that address (`bind_to_device`), and to the
+   new one within a second when fips makes it again (`follow_interface`:
+   the binding is to an index), and the exit's table drops what arrives at
+   the address by any interface but the mesh's and `lo`. With
+   `ACCESS=paid` the firewalls in front of the daemon admit these packets
+   from every node, so the daemon sees all of them, and the kernel
+   reassembles fragments from anyone.
 2. **Packets from the internet**, arriving on the TUN after NAT, routed back
    to a client by their destination (`Clients::route`).
 3. **DNS queries from clients, and answers from the upstream resolvers.**
@@ -332,11 +334,11 @@ IPv4 address derived from the client's fips address.
     protocol 4, 41 or 44 to a client's fips address, and the exit can send
     anything inside. The daemon carries a datagram only from the exit's
     address, which fips vouches for over the mesh: the raw sockets are bound
-    to the mesh interface, so that a neighbour on the node's LAN (a Wi-Fi
-    of strangers) cannot send as the exit. It carries one only if its inner
-    packet is of the family the outer header names, whole, addressed to the
-    node's inner address, and from an address outside the exit's own blocked
-    lists
+    to the mesh interface (and to the new one when fips makes it again), so
+    that a neighbour on the node's LAN (a Wi-Fi of strangers) cannot send as
+    the exit. It carries one only if its inner packet is of the family the
+    outer header names, whole, addressed to the node's inner address, and
+    from an address outside the exit's own blocked lists
     (`fips_exit_net::BLOCKED_V4`, `_V6`, held equal to the script's by a
     test). No reply of the internet's has such a source; one that does is a
     packet made to pass for a mesh node or a LAN host, which connection

@@ -489,12 +489,16 @@ ok "the exit's fips address is reached by the mesh and the host alone: from the 
 # Without the fips address there is no such rule to make: `up` refuses,
 # and leaves the table it had, rather than put one in that keeps nothing
 # from the LAN.
-mesh_only='iifname != { "fips0", "lo" } drop'
-nft list chain inet fips_exit input | grep -qF "$mesh_only" || fail "test setup: no rule for the fips address"
+# The rule as nft lists it: the words, not their spacing or the order of
+# the set, which differ between nft versions.
+mesh_only() {
+  nft list chain inet fips_exit input | grep -F 'ip6 daddr' | grep -F '"fips0"' | grep -F '"lo"' | grep -qw drop
+}
+mesh_only || fail "test setup: no rule for the fips address: $(nft list chain inet fips_exit input)"
 ip -6 addr del $E/128 dev fips0
 r=$("$here/fips-exit" up 2>&1) && fail "up without a fips address put its table in"
 echo "$r" | grep -q "fips0 has no fips address" || fail "up without a fips address said: $r"
-nft list chain inet fips_exit input | grep -qF "$mesh_only" || fail "UP WITHOUT A FIPS ADDRESS TOOK AWAY THE RULE THAT KEEPS IT FROM THE LAN"
+mesh_only || fail "UP WITHOUT A FIPS ADDRESS TOOK AWAY THE RULE THAT KEEPS IT FROM THE LAN: $(nft list chain inet fips_exit input)"
 ip -6 addr add $E/128 dev fips0 nodad
 "$here/fips-exit" up >/dev/null || fail "up with the fips address back"
 ok "up refuses to put in a table without the fips address, and leaves the one that keeps it from the LAN"

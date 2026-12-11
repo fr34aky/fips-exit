@@ -1,7 +1,7 @@
 # Reputation of exits: design
 
 **Status: phase 1 released in 0.10.0; phases 3 to 5 designed, proposed
-(2026-12-11).** Decided with the user that day: what a client measures,
+(2026-12-11); phase 5's exit side built, not released.** Decided with the user that day: what a client measures,
 states rather than a score, and no probing; for what is published, reports
 weighted by what was paid, anonymous unless the reporter puts their name to
 one, never the client's fips npub, the exit's age proven with

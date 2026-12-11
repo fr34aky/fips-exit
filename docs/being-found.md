@@ -84,6 +84,38 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
 - What the tags are is specified in `payd/proto`; the script and that crate
   are held to the same file of cases.
 
+## Run by an organization
+
+For a company, or another organization, that offers exits and wants its
+name on them, as a VPN provider has its name on its servers ([Reputation
+of exits](reputation.md#operators-that-want-to-be-known-phase-5)). A
+person running an exit at home does not need it, and should not put their
+own npub there: it would tie them, in public and for good, to whatever
+strangers send through the exit. An exit without it is listed as before.
+
+```sh
+OPERATOR=npub1…        # the organization's npub, in /etc/fips-exit/config
+```
+
+- The advert then names the organization (`["operator", <its key, hex>]`).
+  That alone proves nothing: any exit can name any npub. A client shows an
+  exit as run by the organization only where the organization's own list
+  of its exits, signed with its key, names the exit too.
+- The organization signs that list itself, with its own Nostr signer,
+  never on an exit; the format is in [the
+  design](reputation.md#the-operators-list), and any Nostr tool can sign
+  and publish it. An exit is taken off by signing the list again without
+  it.
+- Each run of `fips-exit advert` asks the advert's relays for the
+  organization's newest list, checks it as a client does, and sends it, as
+  it is, to those of them that lack it: the relay on the mesh above all,
+  which only fips reaches and the organization may not. It cannot change
+  the list, nor bring an older one back. Its journal says whether the
+  newest list names this exit, and where it was carried.
+- `sudo fips-exit advert show` says it too, on standard error, after the
+  advert: whether the newest list names this exit, or that no relay has one
+  yet. It sends nothing.
+
 ## On the local network
 
 An exit can also announce itself by mDNS, to the network it is on: a

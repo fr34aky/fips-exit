@@ -19,6 +19,11 @@
 //! ["name", <up to 40 characters>]        optional
 //! ["about", <up to 200 characters>]      optional
 //! ["country", "DE"]                      optional: ISO 3166-1 alpha-2
+//! ["operator", <hex>]                    optional: the organization that
+//!                                        runs it, if it wants to be known;
+//!                                        shown only where the operator's
+//!                                        own list names the exit too
+//!                                        ([`operator`])
 //! ["price", "2000000"]                   paid: millisatoshi per gigabyte
 //! ["pay", "bolt11", "cashu", …]          paid: the ways of paying on offer
 //! ["port", "5170"]                       paid: the payment service, a TCP
@@ -47,6 +52,10 @@ use std::fmt;
 
 /// What a client learnt of each exit it used, and what is shown of it.
 pub mod history;
+
+/// An operator's list of its exits, which the advert's `operator` tag
+/// points to.
+pub mod operator;
 
 /// NIP-78 application data: addressable, one per author and `d` tag.
 pub const KIND: u16 = 30078;
@@ -304,6 +313,10 @@ pub struct Advert {
     pub about: String,
     /// Where the operator says the exit is: an ISO 3166-1 alpha-2 code.
     pub country: Option<String>,
+    /// The key (hex) of the organization the exit says runs it: a claim,
+    /// until that operator's own list names the exit too
+    /// ([`operator::List::names`]).
+    pub operator: Option<String>,
     /// Unix seconds until which the advert is valid.
     pub expires: u64,
     /// What it costs: there if and only if `access` is [`Access::Paid`].
@@ -325,6 +338,8 @@ pub enum Invalid {
     AccessAndTerms,
     /// The terms are out of their bounds: see [`Terms`] and the limits.
     Terms,
+    /// The operator is not a key ([`operator::is_key`]).
+    Operator,
 }
 
 impl fmt::Display for Invalid {
@@ -335,6 +350,7 @@ impl fmt::Display for Invalid {
             Invalid::Expires => "the advert is over already, or valid for more than 31 days",
             Invalid::AccessAndTerms => "terms go with access paid, and only with it",
             Invalid::Terms => "the terms are out of bounds",
+            Invalid::Operator => "the operator is not a key: 64 lowercase hex digits",
         })
     }
 }
@@ -449,6 +465,9 @@ impl Advert {
         if self.terms.as_ref().is_some_and(|terms| !terms.valid()) {
             return Err(Invalid::Terms);
         }
+        if self.operator.as_deref().is_some_and(|key| !operator::is_key(key)) {
+            return Err(Invalid::Operator);
+        }
         let tag = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<String>>();
         let mut tags = vec![tag(&["d", D_TAG]), tag(&["v", VERSION]), tag(&["access", self.access.word()])];
         if !self.name.is_empty() {
@@ -459,6 +478,9 @@ impl Advert {
         }
         if let Some(country) = &self.country {
             tags.push(tag(&["country", country]));
+        }
+        if let Some(operator) = &self.operator {
+            tags.push(tag(&["operator", operator]));
         }
         if let Some(terms) = &self.terms {
             tags.push(tag(&["price", &terms.price_msat_per_gb.to_string()]));
@@ -516,11 +538,15 @@ impl Advert {
             Some(_) => return None,
         };
         let terms = if access == Access::Paid { Some(Terms::read(tags)?) } else { None };
+        // An operator that is not a key names nobody: the exit is listed,
+        // as one without an operator.
+        let operator = value(tags, "operator").flatten().filter(|key| operator::is_key(key)).map(str::to_string);
         Some(Advert {
             access,
             name: tidy(value(tags, "name").flatten().unwrap_or(""), MAX_NAME),
             about: tidy(value(tags, "about").flatten().unwrap_or(""), MAX_ABOUT),
             country,
+            operator,
             expires,
             terms,
         })
@@ -575,6 +601,7 @@ mod tests {
             name: text(&value["name"]),
             about: text(&value["about"]),
             country: value.get("country").and_then(Value::as_str).map(str::to_string),
+            operator: value.get("operator").and_then(Value::as_str).map(str::to_string),
             expires: number(&value["expires"]),
             terms,
         }

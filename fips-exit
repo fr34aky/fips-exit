@@ -851,6 +851,14 @@ def cmd_down():
 KIND = 30078
 D_TAG = "fips-exit"
 VERSION = "1"
+# An operator's list of its exits (payd/proto/src/operator.rs, held to
+# payd/proto/vectors/operator.json): the organization an exit names in
+# OPERATOR signs it with its own key, and each run of `fips-exit advert`
+# carries its newest one to this exit's relays that lack it, the relay on
+# the mesh above all, which the operator may not reach.
+OPERATOR_LIST_D = "fips-exit-operator-list"
+MAX_EXITS = 100
+HEX_KEY = re.compile(r"[0-9a-f]{64}")
 ACCESS_WORDS = ("open", "allow-list", "paid")
 PAY_WORDS = ("bolt11", "onchain", "cashu", "channel")
 MAX_NAME, MAX_ABOUT = 40, 200
@@ -875,6 +883,8 @@ DEFAULT_RELAYS = [
     "wss://relay.primal.net",
 ]
 MAX_LIFETIME = 31 * 86400
+# An event may be dated this far ahead of this clock: clocks differ.
+MAX_SKEW = 600
 # The timer publishes every hour; an advert is valid for three, so one missed
 # hour does not drop the exit from the lists, and an exit that is gone drops
 # out by itself.
@@ -1064,8 +1074,8 @@ def advert_tags(advert, now):
     """The tags of an advert as written at `now`, in the one order every
     publisher writes them, or AdvertError for an advert no client would
     list. `advert` is as payd/proto/vectors/advert.json writes one: access,
-    name, about, optionally country, expires, and terms, which is None
-    unless the access is paid."""
+    name, about, optionally country and operator (a key, hex), expires, and
+    terms, which is None unless the access is paid."""
     access, terms = advert["access"], advert.get("terms")
     if access not in ACCESS_WORDS:
         raise AdvertError(f"access is one of {', '.join(ACCESS_WORDS)}")
@@ -1080,6 +1090,9 @@ def advert_tags(advert, now):
         raise AdvertError(f"{country!r} is not a country: two capital letters, ISO 3166-1 (DE, IS, US, …)")
     if (terms is not None) != (access == "paid"):
         raise AdvertError("terms go with access paid, and only with it")
+    operator = advert.get("operator")
+    if operator is not None and not (isinstance(operator, str) and HEX_KEY.fullmatch(operator)):
+        raise AdvertError("the operator is not a key: 64 lowercase hex digits")
     tags = [["d", D_TAG], ["v", VERSION], ["access", access]]
     if advert["name"]:
         tags.append(["name", advert["name"]])
@@ -1087,6 +1100,8 @@ def advert_tags(advert, now):
         tags.append(["about", advert["about"]])
     if country is not None:
         tags.append(["country", country])
+    if operator is not None:
+        tags.append(["operator", operator])
     if terms is not None:
         methods, mints, packages = terms["methods"], terms["mints"], terms["packages"]
         ids = [package["id"] for package in packages]
@@ -1242,10 +1257,17 @@ def shown(text, limit):
     return "".join(c if c.isprintable() else "?" for c in str(text)[:limit])
 
 
-def publish(event, url, timeout=RELAY_TIMEOUT):
-    """Send `event` to one relay and return what it said ("" for accepted
-    with no remark). AdvertError when it was not accepted. The relay has
-    `timeout` seconds to be reached and as long again for everything else.
+def _close(sock):
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def _connect(url, timeout):
+    """A WebSocket to one relay, upgraded, and the deadline for everything
+    after: the relay has `timeout` seconds to be reached and as long again
+    for the rest. The caller closes it.
 
     A relay on the mesh is reached by its name, through the host's own
     resolver: asking fips for `<npub>.fips` is also what tells fips whose
@@ -1255,7 +1277,7 @@ def publish(event, url, timeout=RELAY_TIMEOUT):
         # Plain ws, so only to the address that follows from the npub, which
         # fips carries to that key's holder and to nobody else: a resolver
         # that says it is elsewhere (fips not answering, a search domain)
-        # does not get the advert in clear.
+        # does not get what is sent in clear.
         its = key_address(bech32_key(host[: -len(".fips")], "npub"))
         try:
             said = {ipaddress.ip_address(info[4][0].split("%")[0])
@@ -1285,22 +1307,176 @@ def publish(event, url, timeout=RELAY_TIMEOUT):
         status = head.split(b"\r\n", 1)[0].decode("latin-1")
         if " 101" not in status:
             raise AdvertError(f"the relay refused the WebSocket: {shown(status, 80)}")
+    except BaseException:
+        _close(sock)
+        raise
+    return sock, deadline
+
+
+def _answers(sock, deadline):
+    """The relay's messages, each a JSON list, until the deadline (which
+    _receive keeps)."""
+    while True:
+        try:
+            answer = json.loads(_receive_message(sock, deadline))
+        except (ValueError, RecursionError):
+            continue  # not JSON, or JSON nested deeper than Python will follow
+        if isinstance(answer, list) and answer:
+            yield answer
+
+
+def publish(event, url, timeout=RELAY_TIMEOUT, what="advert"):
+    """Send `event` to one relay and return what it said ("" for accepted
+    with no remark). AdvertError when it was not accepted, which names it
+    as `what`."""
+    sock, deadline = _connect(url, timeout)
+    try:
         _send_frame(sock, 0x1, json.dumps(["EVENT", event], separators=(",", ":"), ensure_ascii=False).encode())
-        while True:  # until the deadline, which _receive keeps
-            try:
-                answer = json.loads(_receive_message(sock, deadline))
-            except (ValueError, RecursionError):
-                continue  # not JSON, or JSON nested deeper than Python will follow
-            if isinstance(answer, list) and len(answer) >= 3 and answer[0] == "OK" and answer[1] == event["id"]:
+        for answer in _answers(sock, deadline):
+            if len(answer) >= 3 and answer[0] == "OK" and answer[1] == event["id"]:
                 remark = shown(answer[3], 120) if len(answer) > 3 else ""
                 if answer[2] is True:
                     return remark
-                raise AdvertError(f"the relay rejected the advert: {remark}")
+                raise AdvertError(f"the relay rejected the {what}: {remark}")
     finally:
+        _close(sock)
+
+
+def fetch(question, url, timeout=RELAY_TIMEOUT, most=20):
+    """The events one relay has for one filter (`question`), at most
+    `most`, until it says it has sent all it has (EOSE). Nothing in them is
+    checked: they are a stranger's."""
+    sock, deadline = _connect(url, timeout)
+    try:
+        sub = "fips-exit"
+        _send_frame(sock, 0x1, json.dumps(["REQ", sub, question], separators=(",", ":")).encode())
+        events = []
+        for answer in _answers(sock, deadline):
+            if len(answer) < 2 or answer[1] != sub:
+                continue
+            if answer[0] == "EVENT" and len(answer) >= 3 and isinstance(answer[2], dict):
+                events.append(answer[2])
+                if len(events) >= most:
+                    break
+            elif answer[0] == "EOSE":
+                break
+            elif answer[0] == "CLOSED":
+                raise AdvertError(f"the relay would not say: {shown(answer[2] if len(answer) > 2 else '', 120)}")
+        with contextlib.suppress(OSError):
+            _send_frame(sock, 0x1, json.dumps(["CLOSE", sub]).encode())
+        return events
+    finally:
+        _close(sock)
+
+
+def event_holds(event):
+    """Does `event` hold: its id the hash of what it says (NIP-01, written
+    as fips-exit-pay writes it), its signature its author's?"""
+    try:
+        fields = (event["id"], event["pubkey"], event["created_at"], event["kind"],
+                  event["tags"], event["content"], event["sig"])
+    except (KeyError, TypeError):
+        return False
+    id_, pub, created_at, kind, tags, content, sig = fields
+    if not (isinstance(id_, str) and HEX_KEY.fullmatch(id_) and isinstance(pub, str) and HEX_KEY.fullmatch(pub)
+            and isinstance(sig, str) and re.fullmatch(r"[0-9a-f]{128}", sig)
+            and _whole(created_at, 0, 2**63) and _whole(kind, 0, 65535) and isinstance(content, str)
+            and isinstance(tags, list) and all(isinstance(tag, list) and all(isinstance(w, str) for w in tag)
+                                               for tag in tags)):
+        return False
+    body = json.dumps([0, pub, created_at, kind, tags, content], separators=(",", ":"), ensure_ascii=False)
+    if hashlib.sha256(body.encode()).hexdigest() != id_:
+        return False
+    try:
+        return schnorr_verify(bytes.fromhex(id_), bytes.fromhex(pub), bytes.fromhex(sig))
+    except (ValueError, ArithmeticError):
+        return False
+
+
+def operator_list_read(tags, created_at, now):
+    """The list in a list event's tags, as payd/proto's List::read reads it:
+    {"name", "about", "exits"}, or None for one not in its form or dated
+    later than this clock allows."""
+    if created_at > now + MAX_SKEW:
+        return None
+    if not all(isinstance(tag, list) and len(tag) == 2 and tag[0] in ("d", "name", "about", "p") for tag in tags):
+        return None
+    count = lambda name: sum(1 for tag in tags if tag[0] == name)
+    if count("d") != 1 or count("name") > 1 or count("about") > 1 or count("p") > MAX_EXITS:
+        return None
+    if next(tag[1] for tag in tags if tag[0] == "d") != OPERATOR_LIST_D:
+        return None
+    exits = []
+    for tag in tags:
+        if tag[0] == "p":
+            if not HEX_KEY.fullmatch(tag[1]):
+                return None
+            if tag[1] not in exits:
+                exits.append(tag[1])
+    first = lambda name: next((tag[1] for tag in tags if tag[0] == name), "")
+    return {"name": tidy(first("name"), MAX_NAME), "about": tidy(first("about"), MAX_ABOUT), "exits": exits}
+
+
+def newer(lst, than):
+    """Does the list `(created_at, id)` replace `than`, of the same author:
+    later, or of the same second with a lower id (NIP-01)?"""
+    return lst[0] > than[0] or (lst[0] == than[0] and lst[1] < than[1])
+
+
+def operators_list(operator, urls, exit_key, carry, say, started):
+    """Ask `urls` for the newest list of `operator` (hex), say whether it
+    names this exit (`exit_key`, hex), and with `carry` send it, as it is,
+    to those of them that do not have it. Every list is checked as a client
+    checks it; one a relay has that is not newest is replaced there by
+    relays' own rule (NIP-01), so sending the newest cannot bring an older
+    one back."""
+    question = {"kinds": [KIND], "authors": [operator], "#d": [OPERATOR_LIST_D]}
+    now = int(time.time())
+    held = {}  # url -> the newest list it has that holds, or None
+    for url in urls:
+        if time.monotonic() - started > RUN_BUDGET:
+            say(f"{url}: the operator's list not asked for, the run took too long")
+            continue
         try:
-            sock.close()
-        except OSError:
-            pass
+            events = fetch(question, url)
+        except Exception as error:  # whatever one relay does, the next is still asked
+            say(f"{url}: the operator's list not asked for: {shown(error, 160)}")
+            continue
+        best = None
+        for event in events:
+            if (event_holds(event) and event["pubkey"] == operator and event["kind"] == KIND
+                    and event["content"] == "" and operator_list_read(event["tags"], event["created_at"], now)
+                    and (best is None or newer((event["created_at"], event["id"]), (best["created_at"], best["id"])))):
+                best = event
+        held[url] = best
+    who = f"operator {npub_of(bytes.fromhex(operator))}"
+    lists = [event for event in held.values() if event is not None]
+    if not lists:
+        say(f"{who}: no relay has a list of its: it has to publish one (fips-exit-pay operator)" if held
+            else f"{who}: no relay answered, its list not looked for")
+        return
+    newest = lists[0]
+    for event in lists[1:]:
+        if newer((event["created_at"], event["id"]), (newest["created_at"], newest["id"])):
+            newest = event
+    when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(newest["created_at"]))
+    if exit_key in operator_list_read(newest["tags"], newest["created_at"], now)["exits"]:
+        say(f"{who}: its list of {when} names this exit")
+    else:
+        say(f"{who}: its newest list, of {when}, does not name this exit: clients show it as run by nobody")
+    if not carry:
+        return
+    for url, event in held.items():
+        if event is not None and event["id"] == newest["id"]:
+            continue
+        if time.monotonic() - started > RUN_BUDGET:
+            say(f"{url}: the operator's list not carried, the run took too long")
+            continue
+        try:
+            publish(newest, url, what="list")
+            say(f"{url}: the operator's list carried")
+        except Exception as error:
+            say(f"{url}: the operator's list not carried: {shown(error, 160)}")
 
 
 # --- on the local network ------------------------------------------------------
@@ -1427,7 +1603,14 @@ def cmd_advert(what="publish"):
         return
     key_path = config.get("FIPS_KEY") or "/etc/fips/fips.key"
     try:
-        urls = parse_relays(relays) if what == "publish" and relays.strip() else []
+        # `show` asks the relays too, for the operator's list, and sends nothing.
+        urls = parse_relays(relays) if relays.strip() else []
+        operator = config.get("OPERATOR", "").strip() or None
+        if operator is not None:
+            try:
+                operator = bech32_key(operator, "npub").hex()
+            except ValueError as error:
+                raise AdvertError(f"OPERATOR is the npub of the organization that runs this exit: {error}") from None
         key = read_key(key_path)
         # The advert's author is the exit. A key that is not this node's
         # (fips was given another identity since, or keeps none on disk)
@@ -1452,6 +1635,7 @@ def cmd_advert(what="publish"):
             "name": " ".join(config.get("ADVERT_NAME", "").split()),
             "about": " ".join(config.get("ADVERT_ABOUT", "").split()),
             "country": config.get("COUNTRY") or None,
+            "operator": operator,
             "expires": now + ADVERT_TTL,
             "terms": terms,
         }, now)
@@ -1463,6 +1647,12 @@ def cmd_advert(what="publish"):
         die(str(error))
     if what == "show":
         print(json.dumps(event, ensure_ascii=False))
+        if operator is not None:
+            if urls:
+                operators_list(operator, urls, event["pubkey"], False,
+                               lambda line: print(f"fips-exit: {line}", file=sys.stderr), time.monotonic())
+            else:
+                print("fips-exit: no relay in ADVERT_RELAYS to look for the operator's list on", file=sys.stderr)
         return
     if lan:
         written, why = mdns_announce(config, event)
@@ -1484,6 +1674,8 @@ def cmd_advert(what="publish"):
             print(f"{url}: accepted" + (f" ({remark})" if remark else ""))
         except Exception as error:  # whatever one relay does, the next is still tried
             print(f"{url}: {shown(error, 160)}")
+    if operator is not None:
+        operators_list(operator, urls, event["pubkey"], True, print, started)
     if not accepted:
         die("no relay took the advert")
 

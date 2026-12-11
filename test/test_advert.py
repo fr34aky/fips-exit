@@ -32,7 +32,11 @@ _loader.exec_module(x)
 
 with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "advert.json")) as _file:
     VECTORS = json.load(_file)
+with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "operator.json")) as _file:
+    OPERATOR_VECTORS = json.load(_file)
 KEY = bytes(31) + b"\x03"
+# An organization's key, which signs its list of exits.
+OPERATOR_KEY = bytes(31) + b"\x07"
 ZERO = bytes(32)
 
 
@@ -155,6 +159,15 @@ class Tags(unittest.TestCase):
                     with self.assertRaises(x.AdvertError):
                         x.advert_tags(case["advert"], case["now"])
 
+    def test_an_exit_names_its_operator_as_a_key(self):
+        advert = {"access": "allow-list", "name": "", "about": "", "expires": 1_800_010_800, "terms": None}
+        self.assertNotIn("operator", [tag[0] for tag in x.advert_tags(advert, 1_800_000_000)])
+        named = x.advert_tags(dict(advert, operator="0a" * 32), 1_800_000_000)
+        self.assertEqual(named[-2:], [["operator", "0a" * 32], ["expiration", "1800010800"]])
+        for wrong in ("0A" * 32, "0a" * 31, 42, "npub1" + "q" * 58):
+            with self.assertRaises(x.AdvertError):
+                x.advert_tags(dict(advert, operator=wrong), 1_800_000_000)
+
     def test_the_countries_are_the_vectors(self):
         self.assertEqual(x.COUNTRIES, VECTORS["countries"].split())
         self.assertEqual(len(x.COUNTRIES), 249)
@@ -182,6 +195,34 @@ class Tags(unittest.TestCase):
                 for number, line in enumerate(file, 1):
                     unseen = [hex(ord(c)) for c in line.rstrip("\n") if x._among(c, x.HIDDEN)]
                     self.assertEqual(unseen, [], f"{name}:{number}")
+
+
+class OperatorList(unittest.TestCase):
+    """An operator's list as the exit checks it before it carries one,
+    against the cases the Rust crate is held to."""
+
+    def test_a_list_is_read_as_the_vectors_say(self):
+        self.assertGreaterEqual(len(OPERATOR_VECTORS["read"]), 20)
+        for case in OPERATOR_VECTORS["read"]:
+            with self.subTest(case["case"]):
+                self.assertEqual(x.operator_list_read(case["tags"], case["created_at"], case["now"]), case["list"])
+
+    def test_the_newer_list_is_the_one_the_vectors_say(self):
+        for case in OPERATOR_VECTORS["order"]:
+            with self.subTest(case["case"]):
+                at = lambda side: (case[side]["created_at"], case[side]["id"])
+                self.assertEqual(x.newer(at("list"), at("than")), case["newer"])
+
+    def test_an_event_holds_only_as_it_was_signed(self):
+        event = x.build_event(OPERATOR_KEY, [["d", x.OPERATOR_LIST_D], ["name", "Ex\u00e4mple"]], 1_800_000_000)
+        self.assertTrue(x.event_holds(event))
+        for field, value in (("tags", [["d", x.OPERATOR_LIST_D]]), ("created_at", 1_800_000_001), ("content", "x"),
+                             ("pubkey", x.schnorr_pubkey(KEY).hex()), ("sig", "00" * 64), ("id", "00" * 32),
+                             ("kind", "30078"), ("tags", [["d", 1]]), ("created_at", -1)):
+            with self.subTest(field=field, value=value):
+                self.assertFalse(x.event_holds(dict(event, **{field: value})))
+        self.assertFalse(x.event_holds({}))
+        self.assertFalse(x.event_holds([]))
 
 
 class PayPort(unittest.TestCase):
@@ -509,9 +550,10 @@ class Publish(unittest.TestCase):
         self.assertIn("404", str(refused.exception))
 
 
-class Command(unittest.TestCase):
+class AdvertCommand(unittest.TestCase):
     """`fips-exit advert`, with the node's address and the daemon's device
-    stood in for: everything else is the command as it runs."""
+    stood in for: everything else is the command as it runs. The tests are
+    its subclasses'."""
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -566,6 +608,8 @@ class Command(unittest.TestCase):
                 status = stopped.code
         return status, out.getvalue()
 
+
+class Command(AdvertCommand):
     def test_nothing_is_said_without_a_relay(self):
         self.configure(COUNTRY="DE")
         self.assertEqual(
@@ -1034,6 +1078,176 @@ class Command(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("ws://first.example: something nobody expected?[2J\n", out)
         self.assertIn(f"{relay.url}: accepted", out)
+
+
+class StoreRelay:
+    """A Nostr relay that keeps what it is sent, as far as a list goes: it
+    answers REQ with what it holds of the filter's authors, kinds and `d`,
+    takes EVENT and keeps the newest of each author and `d` (NIP-01), on
+    loopback, for one test. `sent` is every event it was sent."""
+
+    def __init__(self, held=()):
+        self.held, self.sent = list(held), []
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.url = "ws://127.0.0.1:%d/" % self.listener.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                peer, _ = self.listener.accept()
+            except OSError:
+                return
+            with peer:
+                try:
+                    self.talk(peer)
+                except (OSError, ValueError, x.AdvertError):
+                    pass
+
+    def talk(self, peer):
+        peer.settimeout(5)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += peer.recv(1)
+        key = [line.split(b": ", 1)[1] for line in head.split(b"\r\n")
+               if line.lower().startswith(b"sec-websocket-key")][0]
+        accept = base64.b64encode(hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+        peer.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        while True:
+            message = json.loads(x._receive_message(peer, time.monotonic() + 5))
+            if message[0] == "REQ":
+                question = message[2]
+                for event in self.held:
+                    d = next((tag[1] for tag in event.get("tags", []) if tag[:1] == ["d"]), None)
+                    if (event.get("pubkey") in question.get("authors", [event.get("pubkey")])
+                            and event.get("kind") in question["kinds"] and d in question.get("#d", [d])):
+                        peer.sendall(frame(0x1, json.dumps(["EVENT", message[1], event]).encode()))
+                peer.sendall(frame(0x1, json.dumps(["EOSE", message[1]]).encode()))
+            elif message[0] == "EVENT":
+                event = message[1]
+                self.sent.append(event)
+                d = lambda e: next((tag[1] for tag in e["tags"] if tag[:1] == ["d"]), None)
+                same = [e for e in self.held if e["pubkey"] == event["pubkey"] and d(e) == d(event)]
+                if all(x.newer((event["created_at"], event["id"]), (e["created_at"], e["id"])) for e in same):
+                    self.held = [e for e in self.held if e not in same] + [event]
+                peer.sendall(frame(0x1, json.dumps(["OK", event["id"], True, ""]).encode()))
+
+    def close(self):
+        self.listener.close()
+
+
+class Operator(AdvertCommand):
+    """`fips-exit advert` for an exit that names the organization that runs
+    it: the tag, and the organization's list carried to the relays that lack
+    it."""
+
+    EXIT = x.schnorr_pubkey(KEY).hex()
+    OPERATOR = x.schnorr_pubkey(OPERATOR_KEY).hex()
+
+    def relay(self, *held):
+        relay = StoreRelay(held)
+        self.addCleanup(relay.close)
+        return relay
+
+    def a_list(self, created_at, *exits, key=OPERATOR_KEY, d=x.OPERATOR_LIST_D):
+        return x.build_event(key, [["d", d], ["name", "Example Networks"]] + [["p", e] for e in exits], created_at)
+
+    def lists(self, relay):
+        return [e for e in relay.held if e["tags"][0] == ["d", x.OPERATOR_LIST_D]]
+
+    def configure_with(self, *relays, operator=None):
+        self.configure(ADVERT_RELAYS=" ".join(r.url for r in relays),
+                       OPERATOR=operator or bech32("npub", x.schnorr_pubkey(OPERATOR_KEY)))
+
+    def test_the_advert_names_the_operator_and_its_list_is_carried_where_it_is_not(self):
+        now = int(time.time())
+        newest = self.a_list(now - 60, self.EXIT)
+        older = self.a_list(now - 3600, self.EXIT, "0c" * 32)
+        has, has_older, has_none = self.relay(newest), self.relay(older), self.relay()
+        self.configure_with(has, has_older, has_none)
+        status, out = self.run_advert()
+        self.assertEqual(status, 0, out)
+        adverts = [e for e in has_none.sent if e["tags"][0] == ["d", "fips-exit"]]
+        self.assertIn(["operator", self.OPERATOR], adverts[0]["tags"])
+        # The newest list, as the operator signed it, where it was not.
+        self.assertEqual(self.lists(has_older), [newest])
+        self.assertEqual(self.lists(has_none), [newest])
+        self.assertEqual([e for e in has.sent if e["id"] == newest["id"]], [])
+        npub = x.npub_of(bytes.fromhex(self.OPERATOR))
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now - 60))
+        self.assertIn(f"operator {npub}: its list of {when} names this exit\n", out)
+        self.assertIn(f"{has_older.url}: the operator's list carried\n", out)
+        self.assertIn(f"{has_none.url}: the operator's list carried\n", out)
+        self.assertNotIn(f"{has.url}: the operator's list carried", out)
+        # The next run finds it everywhere, and carries nothing.
+        status, out = self.run_advert()
+        self.assertNotIn("carried", out)
+
+    def test_a_list_that_takes_the_exit_off_is_carried_too_and_said(self):
+        now = int(time.time())
+        off = self.a_list(now - 60, "0c" * 32)
+        has, has_none = self.relay(off, self.a_list(now - 7200, self.EXIT)), self.relay(self.a_list(now - 7200, self.EXIT))
+        self.configure_with(has, has_none)
+        out = self.run_advert()[1]
+        self.assertIn("does not name this exit: clients show it as run by nobody", out)
+        self.assertEqual(self.lists(has_none), [off])
+
+    def test_what_does_not_hold_is_not_carried(self):
+        now = int(time.time())
+        forged = dict(self.a_list(now - 60, self.EXIT), sig="00" * 64)
+        ahead = self.a_list(now + 3600, self.EXIT)
+        someone_elses = self.a_list(now - 60, self.EXIT, key=KEY)
+        out_of_form = x.build_event(OPERATOR_KEY, [["d", x.OPERATOR_LIST_D], ["p", self.EXIT], ["t", "x"]], now - 60)
+        has, has_none = self.relay(forged, ahead, someone_elses, out_of_form), self.relay()
+        self.configure_with(has, has_none)
+        out = self.run_advert()[1]
+        npub = x.npub_of(bytes.fromhex(self.OPERATOR))
+        self.assertIn(f"operator {npub}: no relay has a list of its: it has to publish one (fips-exit-pay operator)\n",
+                      out)
+        self.assertEqual(self.lists(has_none), [])
+
+    def test_a_relay_that_cannot_be_asked_does_not_stop_the_others(self):
+        now = int(time.time())
+        newest = self.a_list(now - 60, self.EXIT)
+        listener = socket.create_server(("127.0.0.1", 0))
+        gone = "ws://127.0.0.1:%d/" % listener.getsockname()[1]
+        listener.close()
+        has, has_none = self.relay(newest), self.relay()
+        self.configure(ADVERT_RELAYS=f"{gone} {has.url} {has_none.url}",
+                       OPERATOR=bech32("npub", x.schnorr_pubkey(OPERATOR_KEY)))
+        status, out = self.run_advert()
+        self.assertEqual(status, 0, out)
+        self.assertIn(f"{gone}: the operator's list not asked for: ", out)
+        self.assertEqual(self.lists(has_none), [newest])
+
+    def test_show_says_whether_the_list_names_the_exit_and_sends_nothing(self):
+        now = int(time.time())
+        has, has_none = self.relay(self.a_list(now - 60, self.EXIT)), self.relay()
+        self.configure_with(has, has_none)
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            status, out = self.run_advert("show")
+        self.assertEqual(status, 0)
+        self.assertIn(["operator", self.OPERATOR], json.loads(out)["tags"])
+        self.assertIn("names this exit", said.getvalue())
+        self.assertEqual((has.sent, has_none.sent), ([], []))
+        # Without a relay to look on, it says so.
+        self.configure(OPERATOR=bech32("npub", x.schnorr_pubkey(OPERATOR_KEY)))
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.run_advert("show")
+        self.assertIn("no relay in ADVERT_RELAYS to look for the operator's list on", said.getvalue())
+
+    def test_an_operator_that_is_not_an_npub_is_said(self):
+        relay = self.relay()
+        for wrong in ("npub1notreally", bech32("nsec", OPERATOR_KEY), self.OPERATOR):
+            with self.subTest(wrong):
+                self.configure_with(relay, operator=wrong)
+                status, _ = self.run_advert()
+                self.assertTrue(str(status).startswith(
+                    "fips-exit: OPERATOR is the npub of the organization that runs this exit"), status)
+        self.assertEqual(relay.sent, [])
 
 
 if __name__ == "__main__":

@@ -18,8 +18,9 @@ its version, and that section becomes the release's notes
   resolver are bound to the mesh interface (`MESH_IF`) now, and to the new
   one when fips makes it again, and `fips-exit up` adds a rule to its table
   that drops whatever reaches the fips address by another interface than
-  the mesh's and `lo`: the payment service's port there with it. On an
-  exit: `sudo systemctl restart fips-exit`, which runs `up`.
+  the mesh's and `lo`: the payment service's port there with it. `up`
+  refuses while the mesh interface has no fips address. On an exit: `sudo
+  systemctl restart fips-exit`, which runs `up`.
 - The client the same, on a network of strangers: its raw sockets took a
   packet from its LAN as the exit's, and its DNS relay took an answer from
   there for whichever query waited with its ID, which it counted up from

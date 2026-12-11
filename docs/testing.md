@@ -45,7 +45,8 @@ checks both families, NAT, full-size packets in both directions, TCP, the
 binding of a client to its addresses, isolation, that the exit's fips
 address hears the mesh and the host alone (a neighbour on the uplink that
 sends there as a client is neither carried, answered nor heard, with the
-exit's table and by the daemon alone), removal and teardown. A
+exit's table and by the daemon alone, and `up` without the address leaves
+the table as it was), removal and teardown. A
 third client is `fips-exit-client`: its daemon in the node's namespace and
 `up` making the namespace its programs run in. It checks that only the
 tunnel is there, both families, full-size packets both ways (IPv6 from the

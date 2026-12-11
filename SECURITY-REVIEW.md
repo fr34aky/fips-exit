@@ -113,10 +113,10 @@ IPv4 address derived from the client's fips address.
    mesh interface as well as to that address (`bind_to_device`), and to the
    new one within a second when fips makes it again (`follow_interface`:
    the binding is to an index), and the exit's table drops what arrives at
-   the address by any interface but the mesh's and `lo`. With
-   `ACCESS=paid` the firewalls in front of the daemon admit these packets
-   from every node, so the daemon sees all of them, and the kernel
-   reassembles fragments from anyone.
+   the address by any interface but the mesh's and `lo` (`up` puts in no
+   table without that rule). With `ACCESS=paid` the firewalls in front of
+   the daemon admit these packets from every node, so the daemon sees all
+   of them, and the kernel reassembles fragments from anyone.
 2. **Packets from the internet**, arriving on the TUN after NAT, routed back
    to a client by their destination (`Clients::route`).
 3. **DNS queries from clients, and answers from the upstream resolvers.**

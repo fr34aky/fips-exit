@@ -486,6 +486,18 @@ lan_round bare
 grep -q "^lan $C2$" "$FIPS_EXIT_DIR/bare.heard" || fail "test setup: without the table's rule the LAN does not reach the fips address"
 ip -n inet -6 route del $E/128 via 2001:4860:1::1
 ok "the exit's fips address is reached by the mesh and the host alone: from the LAN, as a client, nothing is carried, answered or heard"
+# Without the fips address there is no such rule to make: `up` refuses,
+# and leaves the table it had, rather than put one in that keeps nothing
+# from the LAN.
+mesh_only='iifname != { "fips0", "lo" } drop'
+nft list chain inet fips_exit input | grep -qF "$mesh_only" || fail "test setup: no rule for the fips address"
+ip -6 addr del $E/128 dev fips0
+r=$("$here/fips-exit" up 2>&1) && fail "up without a fips address put its table in"
+echo "$r" | grep -q "fips0 has no fips address" || fail "up without a fips address said: $r"
+nft list chain inet fips_exit input | grep -qF "$mesh_only" || fail "UP WITHOUT A FIPS ADDRESS TOOK AWAY THE RULE THAT KEEPS IT FROM THE LAN"
+ip -6 addr add $E/128 dev fips0 nodad
+"$here/fips-exit" up >/dev/null || fail "up with the fips address back"
+ok "up refuses to put in a table without the fips address, and leaves the one that keeps it from the LAN"
 
 # --- no upstream answers: the client is told at once ---------------------------
 kill $dns_pid

@@ -53,7 +53,8 @@ And packages the operator gives away, without payment:
   fips-exit revoke <id>                                  take it back
 
 status, accounts, wallet, orders and packages take --json: what they show, as
-one line of JSON, for programs (fips-ui); the mints are in wallet's.
+one line of JSON, for programs (fips-ui); the mints are in wallet's, and the
+payment channels in none.
 Needs root, iproute2, nftables, and fips-exitd (systemctl start fips-exit).
 """
 
@@ -1619,7 +1620,12 @@ def write_advert_state(state):
     """ADVERT_STATE, whole: what the run did. Readable by anyone, as all of
     it is public: the advert, where it went, and the operator's list."""
     try:
-        os.makedirs(os.path.dirname(ADVERT_STATE), mode=0o755, exist_ok=True)
+        directory = os.path.dirname(ADVERT_STATE)
+        if not os.path.isdir(directory):
+            os.makedirs(directory, exist_ok=True)
+            # makedirs' mode is masked by the umask (077 on a hardened host): the
+            # file in it is for anyone to read, fips-ui's unprivileged server too.
+            os.chmod(directory, 0o755)
         part = f"{ADVERT_STATE}.{os.getpid()}.part"
         with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), "w") as file:
             json.dump(state, file, ensure_ascii=False, separators=(",", ":"))

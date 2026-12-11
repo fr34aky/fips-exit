@@ -7,16 +7,39 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-11
+
+For fips-ui: what an exit does, said for a program to read. Each run of the
+advert keeps what it did in a file anyone can read: where the advert went,
+and with `OPERATOR` whether the organization's list names the exit. The
+read commands say what they show as one line of JSON: `status` for any
+exit, `accounts`, `wallet`, `orders` and `packages` for one that sells
+access. fips-ui does not show either yet: its exit page reads the file from
+its next release on, and a view of an exit's sales, from the JSON, is to
+follow.
+
+Only the `fips-exit` script changed. The exit's and the client's daemons
+(`fips-exitd`, `fips-exit-client`) do what they did, and their versions move
+with the release; the payment service, `fips-exit-pay` (0.8.0) and
+`fips-exit-proto` (0.5.0) are as they were, so a client need not update. On
+an exit: install 0.12.0, or update it from fips-ui (an exit whose payment
+service takes channels runs `./install.sh channels` from a checkout of
+`v0.12.0` instead, as an archive's is built without them).
+
 ### Added
 
 - `fips-exit status`, `accounts`, `wallet`, `orders` and `packages` take
   `--json`: what each shows, as one line of JSON, for programs such as
-  fips-ui ([Counting](docs/running-an-exit.md#counting)).
+  fips-ui; the payment channels `status` lists are in none of them
+  ([Counting](https://github.com/fr34aky/fips-exit/blob/v0.12.0/docs/running-an-exit.md#counting)).
 - Each run of `fips-exit advert` keeps what it did in
   `/var/lib/fips-exit/advert.json`, readable by anyone, as all of it is
-  public: what each relay said, the local network, why there was no
-  advert, and with `OPERATOR` whether the organization's newest list names
-  the exit and where it was carried ([Being found](docs/being-found.md)).
+  public: the advert and the exit's npub, what each relay said, the local
+  network, why there was no advert, and with `OPERATOR` whether the
+  organization's newest list names the exit and where it was carried
+  ([Being found](https://github.com/fr34aky/fips-exit/blob/v0.12.0/docs/being-found.md)).
+  The directory it makes for it, `/var/lib/fips-exit`, is 0755 whatever
+  root's umask.
 
 ## [0.11.0] - 2026-12-11
 
@@ -514,7 +537,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.12.0
 [0.11.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.11.0
 [0.10.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.10.0
 [0.9.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.9.0

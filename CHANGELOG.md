@@ -7,6 +7,35 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-11
+
+Run by an organization: an exit can name the organization that runs it, and
+`fips-exit-pay find` (0.8.0) shows the exit as *run by* it where the
+organization's own signed list of its exits names the exit too. Phase 5 of
+the [reputation of
+exits](https://github.com/fr34aky/fips-exit/blob/v0.11.0/docs/reputation.md),
+for organizations that want to be known: an exit that names nobody is
+listed as before. fips2go does not show it yet.
+
+To name one, on the exit: install 0.11.0, or update it from fips-ui (an
+exit whose payment service takes channels runs `./install.sh channels` from
+a checkout of `v0.11.0` instead, as an archive's is built without them); set
+`OPERATOR=npub1…` in `/etc/fips-exit/config`, and have the organization
+publish its list of exits with `fips-exit-pay operator`, from any machine
+([Run by an
+organization](https://github.com/fr34aky/fips-exit/blob/v0.11.0/docs/being-found.md#run-by-an-organization)).
+To see it, on a client: install 0.11.0 (a node installed with payment
+channels runs `./install.sh client channels` from a checkout of `v0.11.0`),
+or its OpenWrt package; `find` asks for the lists each time it runs.
+
+The exit's daemon (`fips-exitd`), the client's (`fips-exit-client`) and the
+payment service (`fips-exit-payd`) do what they did; the exit's and the
+client's daemons' versions move with the release. What changed is the
+`fips-exit` script, `fips-exit-pay` and `fips-exit-proto` (0.5.0, with the
+operator's list and its vectors). New beside them, and not in the release's
+archives: `relay/`, what a relay on the mesh runs, and [how to run
+one](https://github.com/fr34aky/fips-exit/blob/v0.11.0/docs/relay-on-the-mesh.md).
+
 ### Added
 
 - An exit can name the organization that runs it: `OPERATOR=npub1…` in
@@ -15,10 +44,11 @@ its version, and that section becomes the release's notes
   exits to the advert's relays that lack it, the relay on the mesh above
   all; `fips-exit advert show` says whether that list names the exit. For
   organizations that want to be known ([Being
-  found](docs/being-found.md#run-by-an-organization), phase 5 of the
-  [reputation of exits](docs/reputation.md)). `fips-exit-proto` 0.5.0:
-  `Advert::operator`, and the `operator` module, the list's rules, held to
-  `vectors/operator.json`.
+  found](https://github.com/fr34aky/fips-exit/blob/v0.11.0/docs/being-found.md#run-by-an-organization),
+  phase 5 of the [reputation of
+  exits](https://github.com/fr34aky/fips-exit/blob/v0.11.0/docs/reputation.md)).
+  `fips-exit-proto` 0.5.0: `Advert::operator`, and the `operator` module,
+  the list's rules, held to `vectors/operator.json`.
 - `fips-exit-pay find` shows who runs an exit, `run by "<name>", npub1…`,
   where its advert names the organization and the organization's newest
   list names the exit too; it asks each relay for those lists on the same
@@ -32,9 +62,9 @@ its version, and that section becomes the release's notes
   checked as clients check one, refused where its name or note is longer
   than clients show (40 and 200 characters) or a relay has a newer one, and
   published ([The organization's
-  list](docs/being-found.md#the-organizations-list)).
+  list](https://github.com/fr34aky/fips-exit/blob/v0.11.0/docs/being-found.md#the-organizations-list)).
 - A relay on the mesh of one's own: [Running a relay on the
-  mesh](docs/relay-on-the-mesh.md), a how-to, and `relay/`, what it runs:
+  mesh](https://github.com/fr34aky/fips-exit/blob/v0.11.0/docs/relay-on-the-mesh.md), a how-to, and `relay/`, what it runs:
   strfry in Docker at port 80 of the node's fips address alone, its write
   policy for exits' adverts and operators' lists, the daily pruning of
   lists, and their systemd units.
@@ -473,7 +503,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.11.0
 [0.10.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.10.0
 [0.9.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.9.0
 [0.8.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.8.0

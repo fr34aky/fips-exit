@@ -1,6 +1,6 @@
 [package]
 name = "fips-exit-client"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 license = "MIT"
 description = "The client's side of a fips exit: a program's, a node's or a network's internet traffic through an exit on the mesh"

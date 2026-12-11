@@ -1,6 +1,6 @@
 [package]
 name = "fips-exitd"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 description = "Exit-node daemon for fips: carries clients' IP packets between the mesh and a TUN device"

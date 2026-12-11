@@ -33,7 +33,8 @@
 //! again on SIGHUP, for another exit.
 
 use fips_exit_net::{
-    PROTO_IPV4, PROTO_IPV6, blocked_v4, blocked_v6, inner_ipv4, mesh_address, open_tun, raw_socket, sockaddr,
+    PROTO_IPV4, PROTO_IPV6, blocked_v4, blocked_v6, follow_interface, inner_ipv4, mesh_address, open_tun, raw_socket,
+    sockaddr,
 };
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -720,8 +721,13 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
         return Err("EXIT is this node itself".into());
     }
 
-    let socket4 = raw_socket(PROTO_IPV4, &own6).map_err(|e| e.to_string())?;
-    let socket6 = raw_socket(PROTO_IPV6, &own6).map_err(|e| e.to_string())?;
+    let socket4 = raw_socket(PROTO_IPV4, &own6, &config.mesh_if).map_err(|e| e.to_string())?;
+    let socket6 = raw_socket(PROTO_IPV6, &own6, &config.mesh_if).map_err(|e| e.to_string())?;
+    // fips makes its interface again when it starts again, which the
+    // daemon is not told of: the sockets go with it.
+    let on_mesh =
+        vec![socket4.try_clone().map_err(|e| e.to_string())?, socket6.try_clone().map_err(|e| e.to_string())?];
+    follow_interface(on_mesh, config.mesh_if.clone(), "fips-exit-client").map_err(|e| e.to_string())?;
     let tun = open_tun(&config.tun).map_err(|e| e.to_string())?;
     let state = Arc::new(State {
         config_path,
@@ -778,7 +784,8 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
             ],
         };
         for listen in listen {
-            crate::relay::spawn(state.clone(), listen).map_err(|e| format!("the DNS relay: {e}"))?;
+            crate::relay::spawn(state.clone(), listen, config.mesh_if.clone())
+                .map_err(|e| format!("the DNS relay: {e}"))?;
         }
     }
     if config.mode == crate::config::Mode::Machine {

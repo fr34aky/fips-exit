@@ -104,10 +104,26 @@ carried from it and to it. `status` then shows a line for each.
   the documentation ranges are refused as destinations in both families,
   whatever interface they would leave by. On a home network the uplink is
   also the LAN, so without this a client could open the router's admin page.
-  `BLOCK_CIDRS` adds to the list; nothing takes away from it. What is NOT
-  blocked yet is the uplink's own *public* address when the exit sits behind
-  a NAT router: from inside, that address is the router. If that matters,
-  put it in `BLOCK_CIDRS`.
+  `BLOCK_CIDRS` adds to the list; nothing takes away from it. And every
+  network this host is directly on, and its own addresses, whatever they
+  are: a home LAN's IPv6 is a global prefix of the ISP's, and a server
+  shares a public network with its provider's other customers. The daemon
+  has them from the kernel (the interfaces' addresses, and the routes the
+  kernel or a router's advertisement made without a gateway) and follows
+  them as they change, a new prefix or a new lease at once, with nothing to
+  set; a website on the same network as the exit is out of reach through it
+  too. Of a global IPv6 network (a /64, not an address alone) it also
+  refuses the /56 around it, which is what a home router is usually
+  delegated and splits among its networks: a guest Wi-Fi or a cameras'
+  network beside the LAN is refused too. A site delegated a /48 needs it
+  in `BLOCK_CIDRS`, and so does a network on the uplink that only a route
+  added by hand says is there. What is NOT blocked yet is the public
+  address of a NAT router in front of the exit, nor a home router's own
+  IPv6 address on the ISP's side: they are on no link of the exit's, and
+  from inside they are the router. If that matters, put them in
+  `BLOCK_CIDRS`. An uplink that is a VPN, which sends the whole internet
+  out of its interface without a gateway, is no network of the host's: its
+  clients are carried as before.
 
 - The exit sees its clients' internet traffic as any VPN endpoint does, and
   the internet sees the exit's address. Its operator may also count the
@@ -123,6 +139,15 @@ carried from it and to it. `status` then shows a line for each.
   `fips-exit up` restores them). Any other host firewall that drops by
   default must allow that input on the mesh interface and forwarding for the
   TUN device itself.
+- The table also drops whatever reaches this node's fips address by an
+  interface other than the mesh's (and `lo`, the host's own). Linux takes a
+  packet for a local address on any interface, and fips vouches for the
+  sender of what comes over the mesh alone: a neighbour on the LAN could
+  otherwise send to that address as any node, as one of the clients. The
+  daemon's own sockets, the tunnel's and the resolver's, are bound to the
+  mesh interface besides, and to the new one within a second when fips
+  makes it again. `up` refuses while the mesh interface has no fips
+  address, rather than put in a table without the rule.
 - `up` turns on IPv4 and IPv6 forwarding, and sets `accept_ra=2` on the
   uplink if it was 1, so an SLAAC uplink keeps its default route. `down`
   leaves forwarding as it is.

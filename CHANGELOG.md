@@ -9,6 +9,48 @@ its version, and that section becomes the release's notes
 
 ### Fixed
 
+- A client reached the hosts on the exit's own networks whose addresses
+  are public, which no list holds: at home the LAN's IPv6, a global prefix
+  of the ISP's (the router, a NAS, a printer, which take the exit for one
+  of theirs), and on a server the provider's other customers on its
+  network. The exit's daemon (`fips-exitd`) now refuses every network its
+  host is directly on, and the host's own addresses, as the kernel has
+  them: the interfaces' addresses and the routes the kernel or a router
+  made without a gateway, read again whenever the kernel says something
+  changed, so that a new prefix or a new lease is refused at once, with
+  nothing to set. Of a global IPv6 network it refuses the /56 around it,
+  a home's other networks (guest Wi-Fi, cameras) with it. It does not
+  start, and stops, when it cannot read them. A website on the exit's own
+  network is out of reach through it now. The public address of a NAT
+  router in front of the exit, and a router's own IPv6 address on the
+  ISP's side, are still not blocked, nor a site's beyond its /56
+  (`BLOCK_CIDRS`, docs/running-an-exit.md). After installing, `sudo
+  systemctl restart fips-exit`.
+- Azure's WireServer, `168.63.129.16`, is refused as a destination: Azure
+  keeps it from a host's own users by rules on what the host sends itself,
+  which what the exit forwards never passes. `fips-exit-client` refuses
+  what comes from it, as from everything in the lists.
+- The exit took tunnel packets and DNS queries at its fips address by any
+  interface, its LAN's too: Linux takes a packet for a local address
+  wherever it arrives, and IPv6 has no reverse-path check, so a neighbour
+  on the uplink's network could send there from any client's address
+  (which fips vouches for over the mesh alone) and be carried as that
+  client, on a member's bytes too. `fips-exitd`'s two raw sockets and its
+  resolver are bound to the mesh interface (`MESH_IF`) now, and to the new
+  one when fips makes it again, and `fips-exit up` adds a rule to its table
+  that drops whatever reaches the fips address by another interface than
+  the mesh's and `lo`: the payment service's port there with it. `up`
+  refuses while the mesh interface has no fips address. On an exit: `sudo
+  systemctl restart fips-exit`, which runs `up`.
+- The client the same, on a network of strangers: its raw sockets took a
+  packet from its LAN as the exit's, and its DNS relay took an answer from
+  there for whichever query waited with its ID, which it counted up from
+  one, on one port for the daemon's life. The raw sockets are bound to the
+  mesh interface, as the exit's are; the relay asks each question from a
+  socket of its own, bound to the fips address and the mesh interface, on
+  a port the kernel picks, with a random ID, and takes only the exit's
+  answer to that question. On a client: `sudo systemctl restart
+  fips-exit-client` (on OpenWrt `/etc/init.d/fips-exit-client restart`).
 - The whole machine's mode took any process called `fips` outside fips's
   unit for a fips whose sockets are not marked: any user of the machine
   could start one (`cp /bin/sleep ~/fips; ~/fips 1d`), and after two

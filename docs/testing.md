@@ -42,14 +42,25 @@ The second runs the daemon and the script against the real kernel, without
 root and without fips: network namespaces stand in for two clients, the
 exit and the internet, and a 1280-byte link stands in for the mesh. It
 checks both families, NAT, full-size packets in both directions, TCP, the
-binding of a client to its addresses, isolation, removal and teardown. A
+binding of a client to its addresses, isolation (the uplink's own networks
+among it, where their addresses are public: a LAN on a global IPv6 prefix
+and another network of its /56, a public IPv4 network beside the exit, a
+prefix the link has by its route alone, and one the uplink gets and gives
+up while the exit runs; and an uplink that is a VPN, with the internet
+routed out of it without a gateway, still carries), that the exit's fips
+address hears the mesh and the host alone (a neighbour on the uplink that
+sends there as a client is neither carried, answered nor heard, with the
+exit's table and by the daemon alone, and `up` without the address leaves
+the table as it was), removal and teardown. A
 third client is `fips-exit-client`: its daemon in the node's namespace and
 `up` making the namespace its programs run in. It checks that only the
 tunnel is there, both families, full-size packets both ways (IPv6 from the
 client among them, which `ip6tnl` cannot send), that nothing goes from
 another address or fips's port, names through the relay for a program
 started with `run`, that packets made by the exit to pass for a LAN host or
-a mesh node are refused and that nothing unasked reaches a program, SIGHUP,
+a mesh node are refused and that nothing unasked reaches a program, that
+the node's LAN cannot send as the exit, that the tunnel and names work
+again when fips0 is made again at the exit and at the node, SIGHUP,
 `status`, `use` (by address and by npub, and refusing this node itself),
 `check` at the exit and at a node that carries nothing, that a change of
 exit ends a session in the history, reached or not, and that the session

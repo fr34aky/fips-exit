@@ -1344,24 +1344,31 @@ def publish(event, url, timeout=RELAY_TIMEOUT, what="advert"):
 
 def fetch(question, url, timeout=RELAY_TIMEOUT, most=20):
     """The events one relay has for one filter (`question`), at most
-    `most`, until it says it has sent all it has (EOSE). Nothing in them is
-    checked: they are a stranger's."""
+    `most`, until it says it has sent all it has (EOSE); what it sent before
+    it stopped answering, if it sent anything. Nothing in them is checked:
+    they are a stranger's."""
     sock, deadline = _connect(url, timeout)
     try:
         sub = "fips-exit"
+        question = dict(question, limit=most)
         _send_frame(sock, 0x1, json.dumps(["REQ", sub, question], separators=(",", ":")).encode())
         events = []
-        for answer in _answers(sock, deadline):
-            if len(answer) < 2 or answer[1] != sub:
-                continue
-            if answer[0] == "EVENT" and len(answer) >= 3 and isinstance(answer[2], dict):
-                events.append(answer[2])
-                if len(events) >= most:
+        try:
+            for answer in _answers(sock, deadline):
+                if len(answer) < 2 or answer[1] != sub:
+                    continue
+                if answer[0] == "EVENT" and len(answer) >= 3 and isinstance(answer[2], dict):
+                    events.append(answer[2])
+                    if len(events) >= most:
+                        break
+                elif answer[0] == "EOSE":
                     break
-            elif answer[0] == "EOSE":
-                break
-            elif answer[0] == "CLOSED":
-                raise AdvertError(f"the relay would not say: {shown(answer[2] if len(answer) > 2 else '', 120)}")
+                elif answer[0] == "CLOSED":
+                    raise AdvertError(f"the relay would not say: {shown(answer[2] if len(answer) > 2 else '', 120)}")
+        except AdvertError:
+            if not events:
+                raise
+            return events
         with contextlib.suppress(OSError):
             _send_frame(sock, 0x1, json.dumps(["CLOSE", sub]).encode())
         return events
@@ -1384,10 +1391,12 @@ def event_holds(event):
             and isinstance(tags, list) and all(isinstance(tag, list) and all(isinstance(w, str) for w in tag)
                                                for tag in tags)):
         return False
-    body = json.dumps([0, pub, created_at, kind, tags, content], separators=(",", ":"), ensure_ascii=False)
-    if hashlib.sha256(body.encode()).hexdigest() != id_:
-        return False
     try:
+        # A string with half a surrogate pair in it (JSON lets "\ud800"
+        # through) cannot be written as UTF-8: it was never signed.
+        body = json.dumps([0, pub, created_at, kind, tags, content], separators=(",", ":"), ensure_ascii=False)
+        if hashlib.sha256(body.encode()).hexdigest() != id_:
+            return False
         return schnorr_verify(bytes.fromhex(id_), bytes.fromhex(pub), bytes.fromhex(sig))
     except (ValueError, ArithmeticError):
         return False
@@ -1423,7 +1432,7 @@ def newer(lst, than):
     return lst[0] > than[0] or (lst[0] == than[0] and lst[1] < than[1])
 
 
-def operators_list(operator, urls, exit_key, carry, say, started):
+def operators_list(operator, urls, exit_key, carry, say, started, budget=RUN_BUDGET):
     """Ask `urls` for the newest list of `operator` (hex), say whether it
     names this exit (`exit_key`, hex), and with `carry` send it, as it is,
     to those of them that do not have it. Every list is checked as a client
@@ -1434,7 +1443,7 @@ def operators_list(operator, urls, exit_key, carry, say, started):
     now = int(time.time())
     held = {}  # url -> the newest list it has that holds, or None
     for url in urls:
-        if time.monotonic() - started > RUN_BUDGET:
+        if time.monotonic() - started > budget:
             say(f"{url}: the operator's list not asked for, the run took too long")
             continue
         try:
@@ -1452,7 +1461,8 @@ def operators_list(operator, urls, exit_key, carry, say, started):
     who = f"operator {npub_of(bytes.fromhex(operator))}"
     lists = [event for event in held.values() if event is not None]
     if not lists:
-        say(f"{who}: no relay has a list of its: it has to publish one (fips-exit-pay operator)" if held
+        say(f"{who}: no relay has a list of its: it has to sign one and publish it, with any Nostr tool "
+            "(docs/being-found.md, Run by an organization)" if held
             else f"{who}: no relay answered, its list not looked for")
         return
     newest = lists[0]
@@ -1469,7 +1479,7 @@ def operators_list(operator, urls, exit_key, carry, say, started):
     for url, event in held.items():
         if event is not None and event["id"] == newest["id"]:
             continue
-        if time.monotonic() - started > RUN_BUDGET:
+        if time.monotonic() - started > budget:
             say(f"{url}: the operator's list not carried, the run took too long")
             continue
         try:
@@ -1575,8 +1585,10 @@ def mdns_withdraw():
 
 def cmd_advert(what="publish"):
     """Publish this exit's advert to the relays in ADVERT_RELAYS, and with
-    ADVERT_MDNS=on announce it on the local network; or with `show` print
-    the event without sending it anywhere."""
+    ADVERT_MDNS=on announce it on the local network, and carry the
+    operator's list where it is not; or with `show` print the event without
+    sending it anywhere, and with OPERATOR set ask the relays whether the
+    operator's list names this exit (a minute at most)."""
     if what not in ("publish", "show"):
         raise TypeError(what)
     config = load_config()
@@ -1603,8 +1615,7 @@ def cmd_advert(what="publish"):
         return
     key_path = config.get("FIPS_KEY") or "/etc/fips/fips.key"
     try:
-        # `show` asks the relays too, for the operator's list, and sends nothing.
-        urls = parse_relays(relays) if relays.strip() else []
+        urls = parse_relays(relays) if what == "publish" and relays.strip() else []
         operator = config.get("OPERATOR", "").strip() or None
         if operator is not None:
             try:
@@ -1648,9 +1659,16 @@ def cmd_advert(what="publish"):
     if what == "show":
         print(json.dumps(event, ensure_ascii=False))
         if operator is not None:
+            # Asked, not sent to: the relays are read only for this, and a
+            # mistake in them is said after the advert, not instead of it.
+            try:
+                urls = parse_relays(relays) if relays.strip() else []
+            except AdvertError as error:
+                print(f"fips-exit: the operator's list not looked for: {error}", file=sys.stderr)
+                return
             if urls:
                 operators_list(operator, urls, event["pubkey"], False,
-                               lambda line: print(f"fips-exit: {line}", file=sys.stderr), time.monotonic())
+                               lambda line: print(f"fips-exit: {line}", file=sys.stderr), time.monotonic(), 60)
             else:
                 print("fips-exit: no relay in ADVERT_RELAYS to look for the operator's list on", file=sys.stderr)
         return

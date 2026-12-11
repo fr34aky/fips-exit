@@ -1,16 +1,16 @@
 # Reputation of exits: design
 
 **Status: phase 1 released in 0.10.0; phases 3 to 5 designed, proposed
-(2026-12-11); phase 5's exit side built, not released.** Decided with the user that day: what a client measures,
-states rather than a score, and no probing; for what is published, reports
-weighted by what was paid, anonymous unless the reporter puts their name to
-one, never the client's fips npub, the exit's age proven with
-OpenTimestamps, and no bond; an operator known by a list it signs, if it
-wants to be. Phase 1, *worked for you* from the client's
-own history, is built in fips-exit: the daemon keeps the history,
-`fips-exit-pay find` shows it. Where it differs from what was proposed,
-this says what was built. What is marked *to be tried* is what the design
-rests on and nobody has run yet.
+(2026-12-11); phase 5's exit side built, not released.** Decided with the
+user that day: what a client measures, states rather than a score, and no
+probing; for what is published, reports weighted by what was paid,
+anonymous unless the reporter puts their name to one, never the client's
+fips npub, the exit's age proven with OpenTimestamps, and no bond; an
+operator known by a list it signs, if it wants to be. Phase 1, *worked for
+you* from the client's own history, is built in fips-exit: the daemon
+keeps the history, `fips-exit-pay find` shows it. Where it differs from
+what was proposed, this says what was built. What is marked *to be tried*
+is what the design rests on and nobody has run yet.
 
 ## What this is for
 

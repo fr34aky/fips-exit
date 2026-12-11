@@ -223,6 +223,23 @@ class OperatorList(unittest.TestCase):
                 self.assertFalse(x.event_holds(dict(event, **{field: value})))
         self.assertFalse(x.event_holds({}))
         self.assertFalse(x.event_holds([]))
+        # Half a surrogate pair, which JSON lets through and UTF-8 cannot
+        # write: never signed, and no reason to stop.
+        self.assertFalse(x.event_holds(dict(event, tags=[["d", "\ud800"]])))
+        self.assertFalse(x.event_holds(dict(event, content="\udfff")))
+
+    def test_what_a_relay_sent_before_it_stopped_answering_is_kept(self):
+        event = x.build_event(OPERATOR_KEY, [["d", x.OPERATOR_LIST_D]], 1_800_000_000)
+        asked = []
+        relay = Relay(lambda sub: asked.append(sub) or [["EVENT", sub, event]])  # and no EOSE
+        self.addCleanup(relay.close)
+        self.assertEqual(x.fetch({"kinds": [x.KIND]}, relay.url, timeout=1), [event])
+        (req, sub, question), = relay.seen
+        self.assertEqual((req, question), ("REQ", {"kinds": [x.KIND], "limit": 20}))
+        silent = Relay(lambda sub: [])
+        self.addCleanup(silent.close)
+        with self.assertRaises(x.AdvertError):
+            x.fetch({"kinds": [x.KIND]}, silent.url, timeout=1)
 
 
 class PayPort(unittest.TestCase):
@@ -1203,9 +1220,19 @@ class Operator(AdvertCommand):
         self.configure_with(has, has_none)
         out = self.run_advert()[1]
         npub = x.npub_of(bytes.fromhex(self.OPERATOR))
-        self.assertIn(f"operator {npub}: no relay has a list of its: it has to publish one (fips-exit-pay operator)\n",
-                      out)
+        self.assertIn(f"operator {npub}: no relay has a list of its: it has to sign one and publish it, with any "
+                      "Nostr tool (docs/being-found.md, Run by an organization)\n", out)
         self.assertEqual(self.lists(has_none), [])
+
+    def test_an_event_that_was_never_signed_does_not_stop_the_run(self):
+        now = int(time.time())
+        newest = self.a_list(now - 60, self.EXIT)
+        broken = dict(self.a_list(now - 30, self.EXIT), tags=[["d", "\ud800"]])
+        has, has_none = self.relay(broken, newest), self.relay()
+        self.configure_with(has, has_none)
+        status, out = self.run_advert()
+        self.assertEqual(status, 0, out)
+        self.assertEqual(self.lists(has_none), [newest])
 
     def test_a_relay_that_cannot_be_asked_does_not_stop_the_others(self):
         now = int(time.time())
@@ -1238,6 +1265,20 @@ class Operator(AdvertCommand):
         with contextlib.redirect_stderr(said):
             self.run_advert("show")
         self.assertIn("no relay in ADVERT_RELAYS to look for the operator's list on", said.getvalue())
+
+    def test_show_prints_the_advert_whatever_the_relays_are(self):
+        for operator in ({}, {"OPERATOR": bech32("npub", x.schnorr_pubkey(OPERATOR_KEY))}):
+            with self.subTest(operator=bool(operator)):
+                self.configure(ADVERT_RELAYS="not-a-relay", **operator)
+                said = io.StringIO()
+                with contextlib.redirect_stderr(said):
+                    status, out = self.run_advert("show")
+                self.assertEqual(status, 0)
+                self.assertEqual(json.loads(out)["pubkey"], self.EXIT)
+                if operator:
+                    self.assertIn("fips-exit: the operator's list not looked for: ", said.getvalue())
+                else:
+                    self.assertEqual(said.getvalue(), "")
 
     def test_an_operator_that_is_not_an_npub_is_said(self):
         relay = self.relay()

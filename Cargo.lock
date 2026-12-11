@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "fips-exit-client"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "fips-exit-net",
  "libc",
@@ -12,14 +12,14 @@ dependencies = [
 
 [[package]]
 name = "fips-exit-net"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "fips-exitd"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "fips-exit-net",
  "libc",

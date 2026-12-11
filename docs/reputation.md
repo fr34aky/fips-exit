@@ -1,8 +1,8 @@
 # Reputation of exits: design
 
-**Status: phase 1 released in 0.10.0; phase 5 built in fips-exit (the
-exit, `find` and `fips-exit-pay operator`) and on the relay on the mesh,
-not released; phases 1b, 2, 3 and 4 designed, proposed (2026-12-11).**
+**Status: phase 1 released in 0.10.0; phase 5 released in 0.11.0 (the
+exit, `find` and `fips-exit-pay operator`) and in place on the relay on the
+mesh; phases 1b, 2, 3 and 4 designed, proposed (2026-12-11).**
 Decided with the user that day: what a client measures, states rather than a
 score, and no probing; for what is published, reports weighted by what was
 paid, anonymous unless the reporter puts their name to one, never the
@@ -626,12 +626,12 @@ Public relays keep lists, or drop them, by their own rules, as any event.
 
 | | What | Where |
 | --- | --- | --- |
-| 1 | The daemon's history, its counts split where the exit changes; `find` shows it, *worked for you* and *avoid*, sorts by it, and notes *known since* (built) | fips-exit |
+| 1 | The daemon's history, its counts split where the exit changes; `find` shows it, *worked for you* and *avoid*, sorts by it, and notes *known since* (released in 0.10.0) | fips-exit |
 | 1b | *Served as paid*, and *avoid* for it | fips-exit |
 | 2 | The same in fips2go: its own history, the chip and the balloon | fips2go |
 | 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` | fips-exit, then fips2go |
 | 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word | fips-exit, then fips2go |
-| 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; each exit carrying its operator's list; the relay on the mesh's policy and its daily pruning. It does not wait for 3 or 4 (built in fips-exit and on the mesh relay's host) | fips-exit and the mesh relay's host, then fips2go and fips-ui |
+| 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; each exit carrying its operator's list; the relay on the mesh's policy and its daily pruning. It does not wait for 3 or 4 (released in fips-exit 0.11.0, and in place on the mesh relay's host) | fips-exit and the mesh relay's host, then fips2go and fips-ui |
 
 ## Open questions
 

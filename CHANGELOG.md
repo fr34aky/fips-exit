@@ -23,6 +23,13 @@ its version, and that section becomes the release's notes
   `operator_confirmed`. Older clients pass over the tag. Phase 1 of the
   [Web of Trust](docs/web-of-trust.md). [Who runs
   it](docs/being-found.md#who-runs-it).
+- **Signing it with Amber.** `fips-exit-pay sign <file>` draws the event
+  `fips-exit operator` printed as a `nostrconnect://` QR code: Amber, or
+  another signer on a phone that reads such links (NIP-46), scans it,
+  names its key and signs; the signed event is written out, checked, for
+  `sudo fips-exit operator <file>`. The two meet at relay.primal.net and
+  relay.snort.social (`--relays` names others), encrypted to each other
+  (NIP-44).
 
 ## [0.7.0] - 2026-11-30
 

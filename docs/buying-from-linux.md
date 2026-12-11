@@ -127,6 +127,13 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   command that goes beyond the mesh, to relays over TLS and to the local
   network; a build without it (`--no-default-features`) names exits by
   their npubs alone.
+- **Signing as an exit's operator:** `fips-exit-pay sign <file | ->
+  [--relays "<url> ..."]` signs the event `sudo fips-exit operator`
+  prints with Amber, or another signer on a phone that reads
+  `nostrconnect://` links (NIP-46): it draws the link as a QR code, meets
+  the signer at two public relays (or those named), and writes the signed
+  event out, checked, for `sudo fips-exit operator <file>`. It asks for
+  that one event and nothing else ([Who runs it](being-found.md#who-runs-it)).
 - Not in it: the tunnel itself, which is `fips-exit-client`'s.
 
 ### Paying by channel

@@ -409,26 +409,40 @@ pub(crate) struct Timed {
     until: Instant,
 }
 
+/// What a read or a write of a relay's connection says once its time is up.
+const TIME_UP: &str = "the relay's time is up";
+
+fn time_up() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, TIME_UP)
+}
+
 impl Timed {
     fn left(&self) -> io::Result<Duration> {
-        self.until
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "the relay's time is up"))
+        self.until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()).ok_or_else(time_up)
+    }
+
+    /// The socket's own timeout, which is the deadline's: said as such.
+    /// (Unix says it as WouldBlock, which tungstenite would take for a
+    /// socket that is not blocking, and its handshake for one to resume.)
+    fn timed<T>(done: io::Result<T>) -> io::Result<T> {
+        done.map_err(|e| match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => time_up(),
+            _ => e,
+        })
     }
 }
 
 impl Read for Timed {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.tcp.set_read_timeout(Some(self.left()?))?;
-        self.tcp.read(buf)
+        Timed::timed(self.tcp.read(buf))
     }
 }
 
 impl Write for Timed {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.tcp.set_write_timeout(Some(self.left()?))?;
-        self.tcp.write(buf)
+        Timed::timed(self.tcp.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -497,7 +511,9 @@ pub(crate) fn connect(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::Client
     let (socket, _) =
         tungstenite::client::client_with_config(relay.url.as_str(), stream, Some(config)).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(e) => e.to_string(),
-            tungstenite::HandshakeError::Interrupted(_) => "interrupted".to_string(),
+            // Only a stream that would block is interrupted: this one's
+            // time is up then.
+            tungstenite::HandshakeError::Interrupted(_) => TIME_UP.to_string(),
         })?;
     Ok(socket)
 }
@@ -1879,12 +1895,14 @@ pub(crate) mod tests {
             Sec-WebSocket-Accept: {accept}\r\nX-Pad: "
             .to_vec();
         let rest = [vec![b'a'; 13], b"\r\n\r\n".to_vec()].concat();
-        let at = trickling(head, rest, Duration::from_secs(2));
+        // A byte every three seconds: none comes as the ten are up, so the
+        // time runs out in a read, as the socket's own timeout.
+        let at = trickling(head, rest, Duration::from_secs(3));
         let relay = relay(&format!("ws://{NODE}.fips")).unwrap();
         let started = Instant::now();
         let answer = ask(&relay, &[at], &tls_config().unwrap(), NOW);
         assert!(started.elapsed() < WAIT + Duration::from_secs(2), "{:?} {answer:?}", started.elapsed());
-        assert!(answer.unwrap_err().contains("the relay's time is up"));
+        assert_eq!(answer, Err(format!("IO error: {TIME_UP}")));
     }
 
     #[test]
@@ -1894,7 +1912,7 @@ pub(crate) mod tests {
             .to_vec();
         // A text frame, unmasked as a server's are, of 14 bytes.
         let rest = [vec![0x81, 14], br#"["NOTICE","x"]"#.to_vec()].concat();
-        let at = trickling(head, rest, Duration::from_secs(2));
+        let at = trickling(head, rest, Duration::from_secs(3));
         let relay = relay(&format!("ws://{NODE}.fips")).unwrap();
         let started = Instant::now();
         let answer = ask(&relay, &[at], &tls_config().unwrap(), NOW);

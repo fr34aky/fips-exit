@@ -119,6 +119,11 @@ IPv4 address derived from the client's fips address.
 4. **The client list**, `/etc/fips-exit/clients`. Root-owned, but written by
    hand as well as by `add`: the daemon skips a line it cannot use rather
    than stopping, and must not be led by one into admitting someone else.
+   The script reads it as the daemon does (a line ends at a newline only)
+   and skips such a line too, but will not write the list back over one
+   (`add`, `remove`); `add` takes no name that could end a line or begin a
+   comment in it (`#`, a control character, a space other than the plain
+   one), which would make a client of an address nobody added.
 5. **Lines on the control socket**, when there is one. It is a Unix socket
    with mode 0600, so its peer is root today; it is meant for a payment
    service that is not. `parse_command` reads each line as bytes: one of

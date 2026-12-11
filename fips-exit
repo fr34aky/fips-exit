@@ -219,17 +219,35 @@ def inner_ipv4(address):
 # --- state -------------------------------------------------------------------
 
 
-def load_clients():
-    """[(address, name)] from the client list."""
+def load_clients(to_rewrite=False):
+    """[(address, name)] from the client list. Read as the daemon reads it
+    (parse_list in src/main.rs): a line ends at a newline only, words are
+    split where Rust splits them (Python would split at \\x1c to \\x1f
+    too), and a line whose first word is not a fips address is skipped and
+    said, not fatal: the list is written by hand too. Read `to_rewrite`
+    (add, remove), such a line stops the script instead, since what is
+    written back would no longer have it."""
     clients = []
     try:
-        lines = open(CLIENTS).read().splitlines()
+        with open(CLIENTS) as file:
+            lines = file.read().split("\n")
     except FileNotFoundError:
         return clients
     for line in lines:
-        fields = line.split("#")[0].split()
-        if fields:
-            clients.append((ipaddress.IPv6Address(fields[0]), " ".join(fields[1:])))
+        fields = [field for field in re.split(r"[^\S\x1c-\x1f]+", line.split("#")[0]) if field]
+        if not fields:
+            continue
+        try:
+            address = ipaddress.IPv6Address(fields[0])
+        except ValueError:
+            address = None
+        if address is None or address not in MESH:
+            if to_rewrite:
+                die(f"{CLIENTS} has a line that is not a client ({shown(fields[0], 60)} is not a fips address): "
+                    "correct it or take it away first, as the list is written anew")
+            print(f"fips-exit: {CLIENTS}: not a fips address, skipped: {shown(fields[0], 60)}", file=sys.stderr)
+            continue
+        clients.append((address, " ".join(fields[1:])))
     return clients
 
 
@@ -310,6 +328,21 @@ def served(clients, warn=True):
             by_inner[inner] = address
             out.append((address, name))
     return out
+
+
+def name_refused(name):
+    """Why `name` cannot be a client's name in the list, or None. A line of
+    the list is `<fips address> [name]`: a name that ends the line or
+    begins a comment would make the rest of it another line, a second
+    client that nobody added, or a line the list's readers skip. So no `#`,
+    nothing that is not shown (the control characters among them), and no
+    space but the plain one: what splits a line, for the daemon or for
+    Python, is among those."""
+    if "#" in name:
+        return "it has a #, which begins a comment in the list"
+    if any(_among(c, HIDDEN) or (c != " " and _among(c, SPACES)) for c in name):
+        return "it has a control character, one that is not shown, or a space other than the plain one"
+    return None
 
 
 def save_clients(clients):
@@ -1791,7 +1824,10 @@ def advert(what, state):
 
 def cmd_add(who, name=""):
     address = parse_client(who)
-    clients = load_clients()
+    why = name_refused(name)
+    if why:
+        die(f"not a name for a client: {why}")
+    clients = load_clients(to_rewrite=True)
     for other, other_name in clients:
         if other == address:
             die(f"{address} is already a client")
@@ -1805,7 +1841,7 @@ def cmd_add(who, name=""):
 
 
 def cmd_remove(who):
-    clients = load_clients()
+    clients = load_clients(to_rewrite=True)
     keep = [(a, n) for a, n in clients if n != who] if any(n == who for _, n in clients) else None
     if keep is None:
         address = parse_client(who)

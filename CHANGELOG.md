@@ -13,6 +13,12 @@ its version, and that section becomes the release's notes
   they say: one that sent its answer, or its WebSocket handshake, a byte
   every few seconds held them up for as long as it liked, since each read
   had ten seconds of its own and a frame is read on until it is whole.
+- `fips-exit add` refuses a name with a `#`, a control character or a space
+  other than the plain one in it: a newline in a name made the rest of it
+  a line of its own in the list, and so a client nobody added. A line of
+  the list that is not a client (written by hand) is skipped and said, as
+  the daemon skips it, where the script stopped with a Python traceback;
+  `add` and `remove` say which line it is and leave the list as it is.
 
 ## [0.12.0] - 2026-12-11
 

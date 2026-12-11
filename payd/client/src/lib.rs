@@ -11,6 +11,7 @@
 //! fips-exit-pay remove  <exit> <member>...           take members out of it
 //! fips-exit-pay leave   <exit>                       take this node out of the package it is in
 //! fips-exit-pay find    [--country CC] [--free|--paid] [--relays <urls>] [--no-lan] [--json]  exits that advertise on Nostr, and on this network
+//! fips-exit-pay operator <npub> [--exits <npubs>] | --publish <file>   an organization's list of its exits
 //! ```
 //!
 //! A build with `--features channels` pays by payment channel as well
@@ -108,14 +109,23 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
   join    <exit>                     put this node into the package the key opens
   remove  <exit> <member>...         take members (npubs, or fips addresses) out of it
   leave   <exit>                     take this node out of the package it is in
-  find    [--country CC] [--free | --paid] [--relays \"<url> ...\"] [--no-lan] [--history <file>] [--json]
+  find    [--country CC] [--free | --paid] [--operator <npub>] [--relays \"<url> ...\"] [--no-lan]
+          [--history <file>] [--json]
                                      exits that advertise themselves on Nostr, asked of the relays exits
                                      publish to (a relay on the mesh, and six public ones), or of those
                                      named (`default` among them stands for that list); and those that
                                      announce themselves on this network (mDNS), but with --no-lan. Each
                                      with what this node's own sessions through it say, from
                                      fips-exit-client's history (HISTORY in its config, or --history):
-                                     worked for you first, avoid last
+                                     worked for you first, avoid last; and the organization that runs
+                                     it, where its own list names the exit too (--operator: only its)
+  operator <npub> [--relays \"<url> ...\"] [--json]
+                                     an organization's newest list of the exits it runs, on the relays
+  operator <npub> --exits \"<npub> ...\" [--name <text>] [--about <text>]
+                                     a new list of its exits, to be signed with the organization's key in
+                                     any Nostr signer: dated after its newest on the relays
+  operator --publish <file>          check a signed list as clients will (- for standard input), and
+                                     publish it to the relays
 
   <exit> left out: the exit fips-exit-client goes through (EXIT in /etc/fips-exit/client.conf), but for remove
 ";
@@ -211,8 +221,13 @@ impl From<Failed> for Stop {
 }
 
 /// The flags there are, and whether each takes a value.
-const FLAGS: [(&str, bool); 24] = [
+const FLAGS: [(&str, bool); 29] = [
     ("--country", true),
+    ("--operator", true),
+    ("--exits", true),
+    ("--name", true),
+    ("--about", true),
+    ("--publish", true),
     ("--history", true),
     ("--no-lan", false),
     ("--relays", true),
@@ -346,7 +361,17 @@ impl Asked {
             }
             #[cfg(feature = "find")]
             "find" => {
-                let flags = ["--country", "--free", "--paid", "--relays", "--no-lan", "--history", "--state", "--json"];
+                let flags = [
+                    "--country",
+                    "--free",
+                    "--paid",
+                    "--operator",
+                    "--relays",
+                    "--no-lan",
+                    "--history",
+                    "--state",
+                    "--json",
+                ];
                 if let Some(odd) = self.flags.keys().find(|flag| !flags.contains(flag)) {
                     return Err(Stop::Usage(format!("find takes no {odd}")));
                 }
@@ -359,6 +384,50 @@ impl Asked {
                 if self.value("--country").is_some_and(|code| !find::country_ok(code)) {
                     return usage("--country: a country's two letters, as ISO 3166-1 has them (DE, IE, ...)");
                 }
+                if self.value("--operator").is_some_and(|npub| identity::npub_key(npub).is_none()) {
+                    return usage("--operator: the npub of the organization that runs the exits");
+                }
+            }
+            #[cfg(feature = "find")]
+            "operator" => {
+                let flags = ["--exits", "--name", "--about", "--publish", "--relays", "--json"];
+                if let Some(odd) = self.flags.keys().find(|flag| !flags.contains(flag)) {
+                    return Err(Stop::Usage(format!("operator takes no {odd}")));
+                }
+                let making = ["--exits", "--name", "--about"].iter().any(|flag| self.has(flag));
+                if self.has("--publish") {
+                    if self.words.len() > 1 {
+                        return usage("operator --publish takes no npub: the signed list names its organization");
+                    }
+                    if making {
+                        return usage("--publish sends a list signed already: --exits, --name and --about make one");
+                    }
+                    if self.has("--json") {
+                        return usage("operator --publish takes no --json");
+                    }
+                } else {
+                    match self.words.get(1) {
+                        None => return usage("operator: whose? The organization's npub is missing"),
+                        Some(npub) if identity::npub_key(npub).is_none() => {
+                            return Err(Stop::Usage(format!("{} is no npub", plain(npub, 80))));
+                        }
+                        Some(_) => {}
+                    }
+                    if self.words.len() > 2 {
+                        return usage("operator takes one npub, the organization's: its exits go with --exits");
+                    }
+                    if making && !self.has("--exits") {
+                        return usage("--name and --about go with --exits, into a new list");
+                    }
+                    if making && self.has("--json") {
+                        return usage("operator --exits prints the list as JSON already: no --json");
+                    }
+                    operators::list_asked(self).map_err(Stop::Usage)?;
+                }
+            }
+            #[cfg(not(feature = "find"))]
+            "operator" => {
+                return usage("operator: this fips-exit-pay is built without find (--no-default-features)");
             }
             #[cfg(not(feature = "find"))]
             "find" => {
@@ -411,6 +480,8 @@ macro_rules! note {
 mod channel;
 #[cfg(feature = "find")]
 pub mod find;
+#[cfg(feature = "find")]
+pub mod operators;
 
 /// Run what `args` ask for (without the program's own name). How it ended.
 pub fn run(args: &[String], around: &mut Around) -> u8 {
@@ -451,6 +522,11 @@ fn command(args: &[String], around: &mut Around) -> Result<u8, Stop> {
     if name == "find" {
         asked.rightly()?;
         return find::find(&asked, around);
+    }
+    #[cfg(feature = "find")]
+    if name == "operator" {
+        asked.rightly()?;
+        return operators::operator(&asked, around);
     }
     // Left out, the exit is the one fips-exit-client goes through. A word
     // that begins as an npub does is one, mistyped or not: it is said so.

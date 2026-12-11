@@ -123,7 +123,14 @@ another version, or beyond the size limit; and `find` lists and marks what
 a stand-in for the network announces while no relay answers, in its text
 and with `--json`, but not an announcement changed after it was signed;
 what is announced and not listed (another country than asked for, or
-anything with `--no-lan`) is no answer.
+anything with `--no-lan`) is no answer. *Run by* is tested with a stand-in
+relay asked the second question, for the lists of the operators its adverts
+name, on the same connection, and with a kept list: shown only where the
+advert and the list both say it, and kept newest first, never dropped for
+an exit in the history. `fips-exit-pay operator` is tested against
+stand-in relays that keep what they are sent: a new list dated after the
+newest, and a signed one sent only where it holds, is in its form and is
+the newest.
 `payd/channel` is what the two ends of a payment channel compute alike, by
 one revision of the draft ([`docs/paid-exit.md`](paid-exit.md), *Channels*): it is tested
 by the draft's own vectors, to the hash of what a closing swap's signatures

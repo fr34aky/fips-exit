@@ -102,7 +102,8 @@ fips-exit-pay leave npub1…                       # take this node out of the p
 - Whatever an exit says is shown as plain words on one line: an exit's
   name cannot move the cursor or hide what is next to it.
 - **Finding exits:** `fips-exit-pay find [--country CC] [--free | --paid]
-  [--relays "<url> ..."] [--no-lan] [--history <file>] [--json]` lists the exits that
+  [--operator <npub>] [--relays "<url> ..."] [--no-lan] [--history <file>]
+  [--json]` lists the exits that
   advertise on Nostr, asked of the relays exits publish to by default (a
   relay on the mesh, and six public ones; [Being found](being-found.md)) or
   of the relays named (`wss://`, or `ws://<npub>.fips` on the mesh;
@@ -140,6 +141,24 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   sessions count, and nothing of it is published. With `--json`, `history`
   and `known_since` say the same. The history is where `HISTORY` in
   `/etc/fips-exit/client.conf` says, or `--history <file>`.
+- **Run by.** An exit that names the organization running it, and that
+  the organization's own signed list of its exits names too ([Run by an
+  organization](being-found.md#run-by-an-organization)), is shown so:
+
+  ```text
+    run by "Example Networks", npub1…
+    run by "Example Networks", npub1… (its list of 2026-12-01; no relay reached)
+  ```
+
+  The name is the organization's word, as an exit's name is; the npub is
+  what was checked, and the account behind it is for you to judge, in any
+  Nostr client. Either one alone shows nothing. The newest list of each
+  organization shown is kept here (`operators` in the state directory, 100
+  of them), so that a relay with an older list cannot undo an exit's
+  taking off, and the link is known without a relay, as of the list's
+  date. `--operator <npub>` lists that organization's exits alone; the
+  order does not change for it. With `--json`, `operator` (`npub`, `name`,
+  `about`, `list_at`, `current`: whether a relay gave the list now).
 - Not in it: the tunnel itself, which is `fips-exit-client`'s.
 
 ### Paying by channel

@@ -7,6 +7,19 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- An exit can name the organization that runs it: `OPERATOR=npub1…` in
+  `/etc/fips-exit/config` puts `["operator", <hex>]` in its advert, and each
+  run of `fips-exit advert` carries the organization's newest list of its
+  exits to the advert's relays that lack it, the relay on the mesh above
+  all; `fips-exit advert show` says whether that list names the exit. For
+  organizations that want to be known ([Being
+  found](docs/being-found.md#run-by-an-organization), phase 5 of the
+  [reputation of exits](docs/reputation.md)); clients show *run by* from a
+  later release. `fips-exit-proto` 0.5.0: `Advert::operator`, and the
+  `operator` module, the list's rules, held to `vectors/operator.json`.
+
 ## [0.10.0] - 2026-12-11
 
 Worked for you: under each exit `fips-exit-pay find` (0.7.0) lists, what

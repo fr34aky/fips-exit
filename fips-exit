@@ -16,6 +16,8 @@ NAT to the uplink, and the firewall.
   fips-exit status                         what is in place right now
   fips-exit accounts                       who else is carried, and for how much (ACCESS=paid)
   fips-exit advert [show]                  say on Nostr that this exit exists; or show what would be said
+  fips-exit operator [--days <n>]          the event to sign with your own Nostr key, that you run this exit
+  fips-exit operator <signed.json | ->     take it back signed: each advert then names you (docs/web-of-trust.md)
 
 With ACCESS=paid and the payment service running (fips-exit-payd), packages
 are sold for Cashu tokens of the mints in MINTS, and for Lightning invoices
@@ -875,6 +877,19 @@ MAX_LIFETIME = 31 * 86400
 # hour does not drop the exit from the lists, and an exit that is gone drops
 # out by itself.
 ADVERT_TTL = 3 * 3600
+# An advert may be dated this far ahead of a reader's clock (payd/proto's
+# MAX_SKEW_SECS), and so may an operator's event.
+MAX_SKEW = 600
+# The operator's word that they run this exit: an event they sign with their
+# own key, which each advert carries (payd/proto's Operator). It holds for
+# OPERATOR_DAYS unless asked otherwise, for MAX_OPERATOR at most, and runs
+# out by itself; from OPERATOR_WARN before, each advert run says so.
+OPERATOR_D_TAG = "fips-exit-operator"
+OPERATOR_ROLE = "operator"
+OPERATOR_DAYS = 182
+MAX_OPERATOR = 366 * 86400
+OPERATOR_WARN = 30 * 86400
+OPERATOR_MAX_BYTES = 64 * 1024
 RELAY_TIMEOUT = 10
 # A run starts no relay after this many seconds: its unit stops it at ten
 # minutes, and a relay whose addresses all fail one by one takes
@@ -1060,8 +1075,8 @@ def advert_tags(advert, now):
     """The tags of an advert as written at `now`, in the one order every
     publisher writes them, or AdvertError for an advert no client would
     list. `advert` is as payd/proto/vectors/advert.json writes one: access,
-    name, about, optionally country, expires, and terms, which is None
-    unless the access is paid."""
+    name, about, optionally country, expires, terms, which is None unless
+    the access is paid, and optionally the operator's fields."""
     access, terms = advert["access"], advert.get("terms")
     if access not in ACCESS_WORDS:
         raise AdvertError(f"access is one of {', '.join(ACCESS_WORDS)}")
@@ -1076,6 +1091,11 @@ def advert_tags(advert, now):
         raise AdvertError(f"{country!r} is not a country: two capital letters, ISO 3166-1 (DE, IS, US, …)")
     if (terms is not None) != (access == "paid"):
         raise AdvertError("terms go with access paid, and only with it")
+    operator = advert.get("operator")
+    if operator is not None and not (isinstance(operator, dict) and operator_in_date(operator, now)
+                                     and operator["expiration"] >= advert["expires"]):
+        raise AdvertError("the operator's event is not in shape, signed ahead of time, over, runs out before "
+                          "the advert, or holds for more than 366 days")
     tags = [["d", D_TAG], ["v", VERSION], ["access", access]]
     if advert["name"]:
         tags.append(["name", advert["name"]])
@@ -1083,6 +1103,9 @@ def advert_tags(advert, now):
         tags.append(["about", advert["about"]])
     if country is not None:
         tags.append(["country", country])
+    if operator is not None:
+        tags.append(["p", operator["key"], "", OPERATOR_ROLE, str(operator["created_at"]),
+                     str(operator["expiration"]), operator["sig"]])
     if terms is not None:
         methods, mints, packages = terms["methods"], terms["mints"], terms["packages"]
         ids = [package["id"] for package in packages]
@@ -1115,6 +1138,189 @@ def build_event(seckey, tags, now, aux=None):
     sig = schnorr_sign(event_id, seckey, os.urandom(32) if aux is None else aux)
     return {"id": event_id.hex(), "pubkey": pub, "created_at": now, "kind": KIND,
             "tags": tags, "content": "", "sig": sig.hex()}
+
+
+def operator_file():
+    """Where the operator's signed event is kept: beside the config."""
+    return os.path.join(os.path.dirname(CONFIG), "operator.json")
+
+
+def _is_hex(text, digits):
+    return isinstance(text, str) and re.fullmatch(f"[0-9a-f]{{{digits}}}", text) is not None
+
+
+def operator_signed(operator, exit_key):
+    """What the operator signed for the exit whose key is `exit_key` (hex):
+    NIP-01's serialization of their event, whose SHA-256 is its id. As
+    payd/proto's Operator::signed writes it."""
+    return (f'[0,"{operator["key"]}",{operator["created_at"]},{KIND},[["d","{OPERATOR_D_TAG}"],'
+            f'["p","{exit_key}"],["expiration","{operator["expiration"]}"]],""]')
+
+
+def operator_in_date(operator, now):
+    """Whether the operator's fields may be believed at `now`, the
+    signature aside: as payd/proto's Operator::in_date says."""
+    created_at, expiration = operator.get("created_at"), operator.get("expiration")
+    return (_is_hex(operator.get("key"), 64) and _is_hex(operator.get("sig"), 128)
+            and _whole(created_at, 0, 10**20 - 1) and _whole(expiration, 0, 10**20 - 1)
+            and created_at <= now + MAX_SKEW and expiration > now
+            and created_at < expiration <= created_at + MAX_OPERATOR)
+
+
+def operator_holds(operator, exit_key, now):
+    """Whether the operator's fields are in date and their signature is
+    theirs, over what they signed for this exit."""
+    if not operator_in_date(operator, now):
+        return False
+    said = hashlib.sha256(operator_signed(operator, exit_key).encode()).digest()
+    return schnorr_verify(said, bytes.fromhex(operator["key"]), bytes.fromhex(operator["sig"]))
+
+
+def operator_unsigned(exit_key, now, days):
+    """The event for the operator to sign, as signers take one: no pubkey,
+    id or signature, which the signer adds."""
+    return {"kind": KIND, "created_at": now, "content": "",
+            "tags": [["d", OPERATOR_D_TAG], ["p", exit_key], ["expiration", str(now + days * 86400)]]}
+
+
+def operator_of(event, exit_key, now):
+    """The operator's fields from `event`, as a signer gave it back: the
+    event that was printed, signed by anyone, holding at `now`. AdvertError
+    says what is wrong with it."""
+    if not isinstance(event, dict):
+        raise AdvertError("not a Nostr event (a JSON object)")
+    tags = event.get("tags")
+    if (event.get("kind") != KIND or event.get("content") != "" or not isinstance(tags, list) or len(tags) != 3
+            or tags[0] != ["d", OPERATOR_D_TAG] or not isinstance(tags[2], list) or len(tags[2]) != 2
+            or tags[2][0] != "expiration" or not isinstance(tags[2][1], str)
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", tags[2][1])):
+        raise AdvertError("not the event `fips-exit operator` prints: its kind, tags or content differ")
+    if tags[1] != ["p", exit_key]:
+        raise AdvertError("signed for another exit, not this one (its p tag names another key)")
+    operator = {"key": event.get("pubkey"), "created_at": event.get("created_at"),
+                "expiration": int(tags[2][1]), "sig": event.get("sig")}
+    if not (_is_hex(operator["key"], 64) and _is_hex(operator["sig"], 128) and _is_hex(event.get("id"), 64)
+            and _whole(operator["created_at"], 0, 10**20 - 1)):
+        raise AdvertError("not signed: no pubkey, id or sig in lower-case hex, or no created_at")
+    if operator["key"] == exit_key:
+        raise AdvertError("signed with this exit's own key: the operator signs with theirs")
+    if hashlib.sha256(operator_signed(operator, exit_key).encode()).hexdigest() != event["id"]:
+        raise AdvertError("its id is not the hash of what it says")
+    if operator["expiration"] <= now:
+        raise AdvertError(f"it ran out on {_when(operator['expiration'])}")
+    if operator["expiration"] <= operator["created_at"]:
+        raise AdvertError("it ends before it was signed")
+    if operator["created_at"] > now + MAX_SKEW:
+        raise AdvertError(f"signed at {_when(operator['created_at'])}, ahead of this clock")
+    if not operator_in_date(operator, now):
+        raise AdvertError("it holds for longer than 366 days")
+    if not operator_holds(operator, exit_key, now):
+        raise AdvertError("its signature is not its pubkey's")
+    return operator
+
+
+def _when(unix):
+    """A moment for the operator, in UTC, as clients show it."""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(unix))
+    except (OverflowError, OSError, ValueError):
+        return str(unix)
+
+
+def kept_operator(exit_key, now, expires):
+    """The operator's fields for an advert that runs until `expires`, from
+    operator_file(), and what to tell the operator: (fields or None, note
+    or None). No file, no operator, and nothing to say."""
+    path = operator_file()
+    try:
+        with open(path, "rb") as file:
+            held = file.read(OPERATOR_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return None, None
+    except OSError as error:
+        return None, f"{path}: {error.strerror}: the advert names no operator"
+    try:
+        if len(held) > OPERATOR_MAX_BYTES:
+            raise AdvertError("too large for one event")
+        operator = operator_of(json.loads(held), exit_key, now)
+    except (ValueError, RecursionError, AdvertError) as error:
+        return None, f"{path}: {shown(error, 160)}: the advert names no operator (sudo fips-exit operator, to sign again)"
+    if operator["expiration"] < expires:
+        return None, (f"the operator's event runs out on {_when(operator['expiration'])}, before this advert would: "
+                      "the advert names no operator (sudo fips-exit operator, to sign again)")
+    if operator["expiration"] - now <= OPERATOR_WARN:
+        return operator, (f"the operator's event runs out on {_when(operator['expiration'])}: sign again before "
+                          "then (sudo fips-exit operator), or the adverts stop naming them")
+    return operator, None
+
+
+def cmd_operator(*args):
+    """Print the event in which the operator says they run this exit, for
+    them to sign with their own key; or take it back signed, and keep it
+    for each advert to carry."""
+    days = OPERATOR_DAYS
+    if "--days" in args[1:]:
+        die("--days goes with printing the event to sign (fips-exit operator --days <n>), not with taking it back")
+    if args and args[0] == "--days":
+        if len(args) > 2:
+            die("--days goes with printing the event to sign, and nothing after it")
+        if len(args) != 2 or not re.fullmatch(r"[1-9][0-9]{0,2}", args[1]) or int(args[1]) > MAX_OPERATOR // 86400:
+            die(f"--days is a number of days from 1 to {MAX_OPERATOR // 86400}")
+        days, args = int(args[1]), ()
+    if len(args) > 1:
+        raise TypeError("operator: one file at most")
+    config = load_config()
+    try:
+        exit_key = schnorr_pubkey(node_key(config)).hex()
+    except AdvertError as error:
+        die(str(error))
+    now = int(time.time())
+    if not args:
+        kept, note = kept_operator(exit_key, now, now + ADVERT_TTL)
+        if kept:
+            print(f"fips-exit: now named: {npub_of(bytes.fromhex(kept['key']))}, until {_when(kept['expiration'])}",
+                  file=sys.stderr)
+        elif note:
+            print(f"fips-exit: {note}", file=sys.stderr)
+        print(json.dumps(operator_unsigned(exit_key, now, days)))
+        print("fips-exit: sign this event with your own Nostr key (nak, a NIP-46 bunker, Amber, a browser "
+              "extension), and give it back: sudo fips-exit operator <file>, or - to paste it", file=sys.stderr)
+        return
+    try:
+        if args[0] == "-":
+            held = sys.stdin.buffer.read(OPERATOR_MAX_BYTES + 1)
+        else:
+            with open(args[0], "rb") as file:
+                held = file.read(OPERATOR_MAX_BYTES + 1)
+    except OSError as error:
+        die(f"{shown(args[0], 80)}: {error.strerror}")
+    try:
+        if len(held) > OPERATOR_MAX_BYTES:
+            raise AdvertError("too large for one event")
+        event = json.loads(held)
+        operator = operator_of(event, exit_key, now)
+    except (ValueError, RecursionError) as error:
+        die(f"not JSON: {shown(error, 120)}")
+    except AdvertError as error:
+        die(f"not taken: {error}")
+    if operator["expiration"] < now + ADVERT_TTL:
+        die(f"not taken: it runs out on {_when(operator['expiration'])}, before an advert made now would; "
+            "sign it again, for longer")
+    path = operator_file()
+    kept = json.dumps(event, separators=(",", ":"), ensure_ascii=True) + "\n"
+    temporary = path + ".new"
+    try:
+        with open(temporary, "w") as file:
+            file.write(kept)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            os.remove(temporary)
+        die(f"{path}: {error.strerror} (run it as root)")
+    print(f"operator: {npub_of(bytes.fromhex(operator['key']))}, until {_when(operator['expiration'])} "
+          f"(kept in {path}). The next advert names them: sudo systemctl start fips-exit-advert, or wait for "
+          "the timer. To end it, delete that file.")
 
 
 def parse_relay(url):
@@ -1393,6 +1599,20 @@ def mdns_withdraw():
         return False
 
 
+def node_key(config):
+    """This node's secret key, from fips's key file: AdvertError if it is
+    not the one the mesh interface's address follows from (fips was given
+    another identity since, or keeps none on disk), which would speak for
+    somebody else, or nobody."""
+    key_path = config.get("FIPS_KEY") or "/etc/fips/fips.key"
+    key = read_key(key_path)
+    here, signer = mesh_address(config), key_address(schnorr_pubkey(key))
+    if signer != here:
+        raise AdvertError(f"the key in {key_path} is not this node's: it is {signer}'s, "
+                          f"and {config['MESH_IF']} has {here}")
+    return key
+
+
 def cmd_advert(what="publish"):
     """Publish this exit's advert to the relays in ADVERT_RELAYS, and with
     ADVERT_MDNS=on announce it on the local network; or with `show` print
@@ -1418,18 +1638,20 @@ def cmd_advert(what="publish"):
             print("fips-exit: no longer on the local network")
         print("fips-exit: no advert: the exit is not running")
         return
-    key_path = config.get("FIPS_KEY") or "/etc/fips/fips.key"
     try:
         urls = parse_relays(relays) if what == "publish" and relays.strip() else []
-        key = read_key(key_path)
-        # The advert's author is the exit. A key that is not this node's
-        # (fips was given another identity since, or keeps none on disk)
-        # would advertise somebody else, or nobody.
-        here, signer = mesh_address(config), key_address(schnorr_pubkey(key))
-        if signer != here:
-            raise AdvertError(f"the key in {key_path} is not this node's: it is {signer}'s, "
-                              f"and {config['MESH_IF']} has {here}")
+        # The advert's author is the exit.
+        key = node_key(config)
         now = int(time.time())
+        # Who runs it, if they signed so and it holds for as long as the
+        # advert will; what is wrong with it is said, and the advert goes
+        # out without it.
+        operator, note = kept_operator(schnorr_pubkey(key).hex(), now, now + ADVERT_TTL)
+        if note:
+            print(f"fips-exit: {note}", file=sys.stderr)
+        if operator and what == "show":
+            print(f"fips-exit: operator: {npub_of(bytes.fromhex(operator['key']))}, until "
+                  f"{_when(operator['expiration'])}", file=sys.stderr)
         # A paid exit is one that sells: its payment service runs, and
         # names a way to pay. Until then who is served is who the operator
         # put there, on the list or in a package, and that is what is said.
@@ -1447,6 +1669,7 @@ def cmd_advert(what="publish"):
             "country": config.get("COUNTRY") or None,
             "expires": now + ADVERT_TTL,
             "terms": terms,
+            "operator": operator,
         }, now)
         event = build_event(key, tags, now)
     except AdvertError as error:
@@ -2008,7 +2231,8 @@ def main(argv):
     commands = {"up": cmd_up, "down": cmd_down, "add": cmd_add, "remove": cmd_remove,
                 "list": cmd_list, "status": cmd_status, "accounts": cmd_accounts, "advert": cmd_advert,
                 "grant": cmd_grant, "packages": cmd_packages, "top-up": cmd_top_up, "members": cmd_members,
-                "revoke": cmd_revoke, "wallet": cmd_wallet, "orders": cmd_orders, "channels": cmd_channels}
+                "revoke": cmd_revoke, "wallet": cmd_wallet, "orders": cmd_orders, "channels": cmd_channels,
+                "operator": cmd_operator}
     if len(argv) < 2 or argv[1] not in commands:
         sys.exit(__doc__)
     try:

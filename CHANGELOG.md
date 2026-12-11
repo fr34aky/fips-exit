@@ -7,6 +7,23 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- **Who runs an exit.** The operator signs, with their own Nostr key and
+  any signer, that they run the exit until a date six months ahead
+  (`--days` up to 366): `fips-exit operator` prints the event to sign, and
+  `fips-exit operator <file>` takes it back signed, checks it and keeps
+  it in `/etc/fips-exit/operator.json`. Each advert then carries its
+  fields in a `p` tag with the role `operator`, and from 30 days before it
+  runs out each advert run says so. `fips-exit-pay find` checks the
+  signature and shows *run by* the operator, *confirmed until* the date,
+  with the name from their profile; an advert whose tag does not hold
+  shows *operator not confirmed*, without the key it names. `--json`
+  gives `operator`, `operator_name`, `operator_until` and
+  `operator_confirmed`. Older clients pass over the tag. Phase 1 of the
+  [Web of Trust](docs/web-of-trust.md). [Who runs
+  it](docs/being-found.md#who-runs-it).
+
 ## [0.7.0] - 2026-11-30
 
 Exits on the local network: an exit with `ADVERT_MDNS=on` announces its

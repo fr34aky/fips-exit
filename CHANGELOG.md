@@ -29,6 +29,11 @@ its version, and that section becomes the release's notes
   the list that is not a client (written by hand) is skipped and said, as
   the daemon skips it, where the script stopped with a Python traceback;
   `add` and `remove` say which line it is and leave the list as it is.
+  The script ended a line of the list at a lone carriage return, where the
+  daemon does not: an address after one in a line written by hand was a
+  client to the script's routes, and became a line of its own, a client to
+  the daemon too, at the next `add` or `remove`. It reads the list as the
+  daemon does now.
 - The payment service writes a new wallet's seed whole before it is the
   seed: a first start that stopped (a crash, power lost) just after making
   the file could leave it empty, and every start after it then stopped at

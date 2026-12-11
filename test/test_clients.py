@@ -81,6 +81,21 @@ class ClientList(unittest.TestCase):
         self.assertEqual(said.getvalue().count("not a fips address, skipped"), 3, said.getvalue())
         self.assertNotIn("\x1c", said.getvalue())
 
+    def test_a_carriage_return_does_not_end_a_line(self):
+        # The daemon's lines end at \n alone (Rust's lines(), which takes a
+        # \r off only before one): a lone \r is space within a line, and
+        # the address after it part of the first client's name.
+        with open(x.CLIENTS, "w", newline="") as file:
+            file.write(f"{ONE} phone\r{TWO}\nfd55:aaaa:bbbb:cccc::3 laptop\r\n")
+        self.assertEqual(x.load_clients(), [(ipaddress.IPv6Address(ONE), f"phone {TWO}"),
+                                            (ipaddress.IPv6Address("fd55:aaaa:bbbb:cccc::3"), "laptop")])
+        # Written back, it is still no client of its own.
+        with contextlib.redirect_stdout(io.StringIO()):
+            x.cmd_remove("laptop")
+        lines = self.text().split("\n")
+        self.assertIn(f"{ONE} phone {TWO}", lines)
+        self.assertFalse(any(line.startswith(TWO) for line in lines), lines)
+
     def test_add_and_remove_do_not_drop_a_line_they_cannot_read(self):
         with open(x.CLIENTS, "w") as file:
             file.write(f"{ONE} phone\nfd11::zz typo\n")

@@ -221,15 +221,17 @@ def inner_ipv4(address):
 
 def load_clients(to_rewrite=False):
     """[(address, name)] from the client list. Read as the daemon reads it
-    (parse_list in src/main.rs): a line ends at a newline only, words are
-    split where Rust splits them (Python would split at \\x1c to \\x1f
-    too), and a line whose first word is not a fips address is skipped and
+    (parse_list in src/main.rs): a line ends at a newline only (not at a
+    lone carriage return, which Python's universal newlines would make one
+    of: a line `<address> name\\r<address>` is one client to the daemon),
+    words are split where Rust splits them (Python would split at \\x1c to
+    \\x1f too), and a line whose first word is not a fips address is skipped and
     said, not fatal: the list is written by hand too. Read `to_rewrite`
     (add, remove), such a line stops the script instead, since what is
     written back would no longer have it."""
     clients = []
     try:
-        with open(CLIENTS) as file:
+        with open(CLIENTS, newline="") as file:
             lines = file.read().split("\n")
     except FileNotFoundError:
         return clients
@@ -348,7 +350,7 @@ def name_refused(name):
 def save_clients(clients):
     os.makedirs(DIR, exist_ok=True)
     temp = CLIENTS + ".tmp"
-    with open(temp, "w") as out:
+    with open(temp, "w", newline="") as out:
         out.write("# fips-exit clients: <fips address> [name]. Edit with fips-exit add/remove.\n")
         for address, name in clients:
             out.write(f"{address} {name}".rstrip() + "\n")

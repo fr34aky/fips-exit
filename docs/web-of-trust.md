@@ -4,9 +4,12 @@
 identity to an exit: the operator's, named in each advert (phase 1, in
 0.8.0 and taken out again in 0.9.0), and the user's, whose npub and follow
 list went to public relays to count who follows an operator (phase 2,
-never merged). Neither is to come back: an operator's identity is in
-nothing, and a user's only where they choose to put their name to a
-report of a problem. [Reputation of exits](reputation.md), built on the
+never merged). Neither is to come back as it was: an operator is known
+only if it wants to be, by a list of its exits signed with its npub, meant
+for organizations (the list decided against below, taken up again the
+same day for them, [phase 5](reputation.md#operators-that-want-to-be-known-phase-5)),
+and a user only where they choose to put their name to a report of a
+problem. [Reputation of exits](reputation.md), built on the
 exit's fips key alone, from what clients that used an exit learnt of it,
 replaces it. What follows is the
 proposal as it stood before 0.8.0, kept for what it found about Nostr

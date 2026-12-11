@@ -1746,8 +1746,9 @@ def advert(what, state):
             else:
                 print("fips-exit: no relay in ADVERT_RELAYS to look for the operator's list on", file=sys.stderr)
         return
-    state["event"] = {"id": event["id"], "created_at": event["created_at"], "expires": now + ADVERT_TTL,
-                      "access": "paid" if terms else "allow-list"}
+    # The exit's npub is the advert's key (FIPS_KEY), which need not be the node's: the one a list is to name.
+    state["event"] = {"id": event["id"], "npub": npub_of(bytes.fromhex(event["pubkey"])), "created_at": event["created_at"],
+                      "expires": now + ADVERT_TTL, "access": "paid" if terms else "allow-list"}
     if lan:
         written, why = mdns_announce(config, event)
         # Written and announced, or what keeps it from being seen there.

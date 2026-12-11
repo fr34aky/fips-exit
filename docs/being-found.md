@@ -47,8 +47,8 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
 
 - Each run of `fips-exit advert` keeps what it did in
   `/var/lib/fips-exit/advert.json`, readable by anyone, as all of it is
-  public: when it ran, whether the advert went anywhere, its id, `access`
-  and expiry, what each relay said, whether it was announced on the local
+  public: when it ran, whether the advert went anywhere, its id, the
+  exit's npub (the advert's key), `access` and expiry, what each relay said, whether it was announced on the local
   network or what keeps it from being seen there, and `why`: why there was
   no advert, or what stopped the run (no relay took it, say, or systemd
   stopping a run that took too long). With `OPERATOR`, the organization's

@@ -1308,6 +1308,7 @@ class Operator(AdvertCommand):
         state = self.advert_state()
         advert = [e for e in relay.sent if e["tags"][0] == ["d", "fips-exit"]][0]
         self.assertEqual(state["event"]["id"], advert["id"])
+        self.assertEqual(state["event"]["npub"], x.npub_of(bytes.fromhex(advert["pubkey"])))
         self.assertEqual(state["event"]["access"], "allow-list")
         self.assertEqual(state["event"]["expires"] - state["event"]["created_at"], x.ADVERT_TTL)
         self.assertEqual(state["relays"], {relay.url: "accepted"})

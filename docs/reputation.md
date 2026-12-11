@@ -1,12 +1,12 @@
 # Reputation of exits: design
 
-**Status: phase 1 built (2026-12-11); the rest proposed.** Decided with
-the user that day: what a client measures, states rather than a score, no
-weighting by payment, and no probing. Phase 1, *worked for you* from the
-client's own history, is built in fips-exit (not released yet): the daemon
-keeps the history, `fips-exit-pay find` shows it. Where it differs from what
-was proposed, this says what was built. What is marked *to be tried* is
-what the design rests on and nobody has run yet.
+**Status: phase 1 released in 0.10.0 (2026-12-11); the rest proposed.**
+Decided with the user that day: what a client measures, states rather
+than a score, no weighting by payment, and no probing. Phase 1, *worked
+for you* from the client's own history, is built in fips-exit: the daemon
+keeps the history, `fips-exit-pay find` shows it. Where it differs from
+what was proposed, this says what was built. What is marked *to be tried*
+is what the design rests on and nobody has run yet.
 
 ## What this is for
 

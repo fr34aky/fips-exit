@@ -88,7 +88,9 @@ leaves; `LAN_ACCESS`, set by a reload, lets it reach the second network;
 with `KILL_SWITCH=off` it uses the router's own connection meanwhile; and
 `down` leaves a rule of someone else's. Then
 the same exit with `ACCESS=paid`, behind a stand-in for fips's firewall: no
-node without an account is carried, two members share an account counted to
+node without an account is carried, the payment service's port is opened
+for the process systemd says is the service (a stand-in for `systemctl`
+says it) and not for one that only calls itself so, two members share an account counted to
 the byte and are cut off at the grant, a member reaches the internet and
 neither the uplink's LAN nor port 25, the payment service tells a node that
 is no client what the exit costs and who it is, a node that is nobody's buys
@@ -210,7 +212,11 @@ systemd-resolved, and with no fips of its own: the BPF program that
 `fips-exit-client mark-fips` attaches to fips's unit marks every socket of
 a stand-in unit from its creation, beside systemd's own programs and again
 after a restart, and no other unit's; the whole machine's check finds the
-mark there, and finds a fips outside its unit; without the mark the unit
+mark there, and finds a fips outside its unit with root's privilege or
+the network's (run as root, setuid, with capabilities), but not what a
+user can start called fips (a copy of another program, a setuid program
+by a link of that name, a copy in a user namespace of its own) nor
+another program root calls so; without the mark the unit
 does not start; and systemd-resolved sends the machine's names to the
 relay as `up` sets it up, its settings put back afterwards.
 

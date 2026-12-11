@@ -424,8 +424,11 @@ Built in phase 4 (`client/src/machine.rs`, `client/src/bpf.rs`;
   fips would send its traffic into the tunnel it carries, so it is not
   started at all. `up` refuses while fips runs without the program on its
   cgroup (started before the drop-in: restarting it once, with this
-  service, is enough) or a process called `fips` runs outside its unit in
-  the machine's network namespace, and the daemon checks the same every
+  service, is enough) or a fips runs outside its unit in the machine's
+  network namespace (a process called `fips` that runs a file whose name
+  starts with `fips`, with root's effective user or CAP_NET_ADMIN or
+  CAP_NET_RAW: a program a user calls `fips` is not one), and the daemon
+  checks the same every
   five seconds: when it does not hold twice in a row, the default routes
   into the TUN are taken away, and what would leave around the exit goes
   to nothing (below), so that nothing leaks and nothing loops. `down` removes the drop-in, by its header,

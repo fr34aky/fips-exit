@@ -51,6 +51,24 @@ its version, and that section becomes the release's notes
   a port the kernel picks, with a random ID, and takes only the exit's
   answer to that question. On a client: `sudo systemctl restart
   fips-exit-client` (on OpenWrt `/etc/init.d/fips-exit-client restart`).
+- The whole machine's mode took any process called `fips` outside fips's
+  unit for a fips whose sockets are not marked: any user of the machine
+  could start one (`cp /bin/sleep ~/fips; ~/fips 1d`), and after two
+  checks the routes into the tunnel were taken away, which with the kill
+  switch took the machine off the internet and without it sent its
+  traffic around the exit. Such a process counts now only where it runs
+  a file whose name starts with `fips` with root's privilege or the
+  network's (its effective user root, or CAP_NET_ADMIN or CAP_NET_RAW),
+  which no user can give a program of their own; without them it cannot
+  open a TUN or set a route, and its traffic goes through the tunnel as
+  any program's does. Restart `fips-exit-client` after installing.
+- `fips-exit up` opened the payment service's port to the mesh for any
+  process called `fips-exit-payd` that listened there: a user of the exit
+  who bound the port while the service was stopped, or before it had
+  bound, had it opened to the whole mesh and could take buyers' tokens.
+  The service is now the process systemd runs for `fips-exit-payd.service`
+  (its `MainPID`), and the port is opened only while that process holds
+  the listening socket; without systemd it stays closed.
 
 ## [0.12.0] - 2026-12-11
 

@@ -1430,15 +1430,50 @@ except OSError: print("unreachable")' $E "$2" "${3:-$NPUB.fips:5170}"
 conf "ACCESS=nonsense\n"
 "$payd" --config "$FIPS_EXIT_DIR/config" 2>&1 | grep -q "nothing to sell" || fail "the payment service on an exit that sells nothing"
 conf "ACCESS=paid\nPRICE_MSAT_PER_GB=2000000\nPACKAGES=\"1gb:1GB:1500:30 5gb:5GB:6000:90\"\nCOUNTRY=CH\nADVERT_NAME=\"An exit\"\n"
+# Which process is the payment service, systemd says (the unit's MainPID).
+# Here a stand-in for systemctl says it: the service this test started
+# (payd.pid), and none while it is stopped. Anything else it is asked goes
+# to the real one.
+mkdir "$FIPS_EXIT_DIR/systemd"
+cat > "$FIPS_EXIT_DIR/systemd/systemctl" <<SH
+#!/bin/sh
+if [ "\$*" = "show -p MainPID --value fips-exit-payd.service" ]; then
+  cat "$FIPS_EXIT_DIR/payd.pid" 2>/dev/null || echo 0
+else
+  exec $(command -v systemctl || echo false) "\$@"
+fi
+SH
+chmod +x "$FIPS_EXIT_DIR/systemd/systemctl"
+PATH="$FIPS_EXIT_DIR/systemd:$PATH"
 # Nothing listens on the port yet, so it is not opened: whatever else might
 # listen there is not for the mesh.
 grep -q "dport 5170" "$fw/fips.d/fips-exit.nft" && fail "THE PAYMENT PORT WAS OPENED WITH NO SERVICE BEHIND IT"
-nc_listener() { python3 -c 'import socket,time; s=socket.socket(socket.AF_INET6); s.bind(("::",5170)); s.listen(1); time.sleep(30)' & }
+nc_listener() { # [name]: a process that listens on the port, called that
+  python3 -c '
+import ctypes, socket, sys, time
+if sys.argv[1:]: ctypes.CDLL(None).prctl(15, sys.argv[1].encode(), 0, 0, 0)
+s = socket.socket(socket.AF_INET6); s.bind(("::", 5170)); s.listen(1); time.sleep(30)' "$@" &
+}
 nc_listener; other=$!
 sleep 0.3
 "$here/fips-exit" up >/dev/null
 grep -q "dport 5170" "$fw/fips.d/fips-exit.nft" && fail "THE PAYMENT PORT WAS OPENED FOR SOMETHING THAT IS NOT THE SERVICE"
 kill $other; wait $other 2>/dev/null || true
+# Nor for a process that calls itself the service, while the service is
+# stopped, or runs and has not bound yet (anyone can bind the port first,
+# and the service then fails): what the service is, systemd says.
+nc_listener fips-exit-payd; other=$!
+sleep 0.3
+grep -q fips-exit-payd /proc/$other/comm || fail "test setup: the impostor's name is $(cat /proc/$other/comm)"
+"$here/fips-exit" up >/dev/null
+grep -q "dport 5170" "$fw/fips.d/fips-exit.nft" && fail "THE PAYMENT PORT WAS OPENED FOR A PROCESS THAT CALLS ITSELF THE SERVICE"
+sleep 60 & unbound=$!
+echo $unbound > "$FIPS_EXIT_DIR/payd.pid"
+"$here/fips-exit" up >/dev/null
+grep -q "dport 5170" "$fw/fips.d/fips-exit.nft" && fail "THE PAYMENT PORT WAS OPENED TO ANOTHER PROCESS WHILE THE SERVICE HAD NOT BOUND"
+kill $other $unbound; wait $other $unbound 2>/dev/null || true
+rm "$FIPS_EXIT_DIR/payd.pid"
+ok "the payment port is opened for the service alone, not for whatever calls itself that"
 mkdir -p /run/fips-exit-payd "$FIPS_EXIT_DIR/state"
 echo $NPUB > "$FIPS_EXIT_DIR/fips.pub"
 # Without the node's npub, or with another node's, the service does not start:
@@ -1452,6 +1487,7 @@ start_payd() {
   "$payd" --config "$FIPS_EXIT_DIR/config" --pub "$FIPS_EXIT_DIR/fips.pub" --state "$FIPS_EXIT_DIR/state" \
     2>>"$FIPS_EXIT_DIR/payd.log" &
   payd_pid=$!
+  echo $payd_pid > "$FIPS_EXIT_DIR/payd.pid"
 }
 start_payd
 # As the service's unit does when it has started: `up`, which waits for it to listen.
@@ -2049,6 +2085,7 @@ conf "ACCESS=paid\n"
 "$here/fips-exit" up >/dev/null
 grep -q "dport 5170" "$fw/fips.d/fips-exit.nft" || fail "the payment port after paid mode came back"
 kill $payd_pid; wait $payd_pid 2>/dev/null || true
+echo 0 > "$FIPS_EXIT_DIR/payd.pid"
 "$here/fips-exit" up >/dev/null
 grep -q "dport 5170" "$fw/fips.d/fips-exit.nft" && fail "THE PAYMENT PORT STAYED OPEN AFTER THE SERVICE STOPPED"
 conf ""

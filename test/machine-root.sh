@@ -85,15 +85,51 @@ systemctl restart "$unit"
 wait_marks && [ "$(cat "$dir/marks")" = "$want" ] || fail "after a restart: $(cat "$dir/marks" 2>/dev/null)"
 ok "every socket of a sandboxed unit carries the mark from its creation, beside systemd's own programs, again after a restart; others do not"
 
-FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact machine::tests::root_fips_marked --test-threads=1 >/dev/null \
-  || fail "fips_marked: $(FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact machine::tests::root_fips_marked 2>&1 | tail -20)"
+marked() { FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact "machine::tests::$1" --test-threads=1 >/dev/null; }
+why() { FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact "machine::tests::$1" --test-threads=1 2>&1 | tail -20; }
+marked root_fips_marked || fail "fips_marked: $(why root_fips_marked)"
+# Not a fips, though called so (machine.rs, a_fips): what any user can
+# start, a copy of another program, a program that names itself, a setuid
+# program by a link called fips (its real user that user, its effective
+# root, as setpriv makes it), and, where users may make one, a copy in a
+# user namespace of its own, with every capability there; and what root
+# starts called fips from another file. The mark still holds.
+cp /bin/sleep "$dir/fips"
+mkdir "$dir/link" && ln -s /bin/sleep "$dir/link/fips"
+as_user() { setpriv --reuid=65533 --regid=65533 --clear-groups "$@"; }
+as_user "$dir/fips" 60 &
+impostors=$!
+as_user python3 -c 'import ctypes, time; ctypes.CDLL(None).prctl(15, b"fips", 0, 0, 0); time.sleep(60)' &
+impostors="$impostors $!"
+setpriv --ruid=65533 --euid=0 "$dir/link/fips" 60 &
+impostors="$impostors $!"
 python3 -c 'import ctypes, time; ctypes.CDLL(None).prctl(15, b"fips", 0, 0, 0); time.sleep(60)' &
-outside=$!
+impostors="$impostors $!"
+called=5   # with the stand-in
+if as_user unshare -Ur true 2>/dev/null; then
+  as_user unshare -Ur "$dir/fips" 60 &
+  impostors="$impostors $!"
+  called=6
+fi
 sleep 0.3
-FIPS_EXIT_TEST_UNIT=$unit "$tests" --ignored --exact machine::tests::root_fips_outside_its_unit --test-threads=1 >/dev/null \
-  || fail "a fips outside its unit was not noticed"
-kill $outside
-ok "the whole machine's check finds the mark on the unit, not on others, and a fips outside its unit"
+[ "$(pgrep -cx fips)" -ge $called ] || fail "test setup: the processes called fips: $(pgrep -ax fips)"
+marked root_fips_marked || fail "A PROCESS THAT ONLY CALLS ITSELF FIPS WAS TAKEN FOR ONE: $(why root_fips_marked)"
+kill $impostors
+wait $impostors 2>/dev/null || true
+# A fips: a file called so run as root, by a user with root's effective
+# user (setuid), or with the network's capabilities (file or ambient ones).
+for how in "" "setpriv --ruid=65533 --euid=0" \
+  "setpriv --reuid=65533 --regid=65533 --clear-groups --inh-caps=+net_admin --ambient-caps=+net_admin" \
+  "setpriv --reuid=65533 --regid=65533 --clear-groups --inh-caps=+net_raw --ambient-caps=+net_raw"; do
+  $how "$dir/fips" 60 &
+  outside=$!
+  sleep 0.3
+  [ "$(cat /proc/$outside/comm 2>/dev/null)" = fips ] || fail "test setup: ${how:-as root}"
+  marked root_fips_outside_its_unit || fail "a fips outside its unit was not noticed: ${how:-as root}"
+  kill $outside
+  wait $outside 2>/dev/null || true
+done
+ok "the whole machine's check finds the mark on the unit, not on others, and a privileged fips outside its unit, not what only calls itself fips"
 
 r=$("$client" mark-fips "$unit" 2>&1) && fail "mark-fips marked the cgroup it was run from: $r"
 echo "$r" | grep -q "not in $unit's cgroup" || fail "mark-fips from a shell: $r"

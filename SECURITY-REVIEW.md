@@ -516,9 +516,26 @@ IPv4 address derived from the client's fips address.
     it is gone, puts back missing rules and the route into the dummy
     link, and checks
     fips's mark (`fips_marked`: the unit's cgroup from systemd, the program
-    on it by name, and no process called `fips` in this network namespace
-    outside that cgroup and those below it); after two failed checks in a
-    row it takes the routes into the TUN away until the mark is back.
+    on it by name, and no fips in this network namespace outside that
+    cgroup and those below it); after two failed checks in a row it takes
+    the routes into the TUN away until the mark is back. A fips there is a
+    process called `fips` that runs a file whose name starts with `fips`
+    with root's privilege or the network's (`a_fips`): root's effective
+    user (by hand, with sudo, a container in this network namespace, a
+    setuid fips), or CAP_NET_ADMIN or CAP_NET_RAW, permitted, in the
+    machine's user namespace (file capabilities, or ambient ones that root
+    gave it), whoever started it and wherever its file is. Not its name
+    alone: any user can start a program called `fips`, and up to 0.12.0
+    that made the check fail, which took the machine off the internet
+    with the kill switch and sent it around the exit without. A user
+    cannot make that privilege and that name meet in a program of their
+    own: a copy loses setuid bits and file capabilities, a hard link to
+    another's file is refused (`fs.protected_hardlinks`, which systemd
+    sets), a symbolic link leads `/proc/<pid>/exe` to the file itself (su
+    by a link called `fips` is su), and the capabilities of a user
+    namespace of one's own count for none of the machine's network.
+    Without that privilege a process cannot open a TUN or set a route
+    here, and what it sends goes into the tunnel as every program's does.
     `up` writes down that it has begun before its first change, so that
     what a failed `up` leaves is kept and taken away like the rest. Uplinks whose
     reverse-path check is strict (`rp_filter` 1, the larger of `all`'s
@@ -706,8 +723,11 @@ IPv4 address derived from the client's fips address.
   writable path outside its own, the control socket (before that is meant,
   with accounts), or the node's key. And its port must be opened in paid
   mode only, to this node's address only, and only while the service
-  itself listens there (`up` asks the kernel which process does): leaving
-  paid mode, or the service stopping, closes it.
+  itself listens there: `up` asks systemd which process the service is
+  (its unit's `MainPID`), and the kernel whether that process holds a
+  socket that listens there, never a process's name, which any user can
+  give a program that binds the port first. Leaving paid mode, or the
+  service stopping, closes it; without systemd it is not opened.
 - **The payment service naming another node.** It answers to
   `<npub>.fips`, and starts at all, only when that npub's fips address is
   one this node has; a stale key file is not believed.
@@ -1226,7 +1246,11 @@ IPv4 address derived from the client's fips address.
   checks.** Between a fips started outside its unit and the daemon
   noticing, up to ten seconds, fips's own packets go into the tunnel,
   where the daemon drops what comes from fips's ports; they do not leave
-  around it.
+  around it. A fips not counted as one (item 25: by its privilege and its
+  file's name) is not noticed at all: one that root runs from a file
+  whose name does not start with `fips` (a link called `fips` to it), or
+  one that gives up root's privilege and the network's capabilities after
+  opening its sockets. Its packets go the same way for as long as it runs.
 - **What someone else takes away is put back within five seconds.** Until
   then, after an nftables reload, the guarantee is gone; the rules and
   the route into the dummy link, if left, still hold. With the daemon

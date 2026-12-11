@@ -19,6 +19,7 @@ import os
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -255,6 +256,39 @@ class PayPort(unittest.TestCase):
             self.assertIsNone(x.pay_port({"PAY_PORT": bad}, strict=False), repr(bad))
             with self.assertRaises(SystemExit):
                 x.pay_port({"PAY_PORT": bad})
+
+    def test_the_service_is_the_process_systemd_says(self):
+        saved = x.run
+        self.addCleanup(lambda: setattr(x, "run", saved))
+        for said, pid in (("1234\n", 1234), ("0\n", 0), ("\n", 0), ("-1\n", 0), ("12 34\n", 0)):
+            x.run = lambda *argv, check=True, stdin=None, said=said: unittest.mock.Mock(returncode=0, stdout=said)
+            self.assertEqual(x.payd_pid(), pid, repr(said))
+
+        def no_systemctl(*argv, check=True, stdin=None):
+            raise FileNotFoundError(argv[0])
+        x.run = no_systemctl
+        self.assertEqual(x.payd_pid(), 0)
+
+    def test_the_port_is_the_services_only_where_its_process_holds_the_socket(self):
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        saved = x.payd_pid
+        self.addCleanup(lambda: setattr(x, "payd_pid", saved))
+        # Not listening yet, then listening: in this process.
+        x.payd_pid = os.getpid
+        self.assertFalse(x.payd_listens(port, wait=0))
+        listener.listen(1)
+        self.assertTrue(x.payd_listens(port, wait=0))
+        # Another process, whatever it is called, is not the service; and
+        # where systemd says no process is, nothing is asked.
+        other = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"])
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        x.payd_pid = lambda: other.pid
+        self.assertFalse(x.payd_listens(port, wait=0))
+        x.payd_pid = lambda: 0
+        self.assertFalse(x.payd_listens(port, wait=0))
 
 
 class Event(unittest.TestCase):

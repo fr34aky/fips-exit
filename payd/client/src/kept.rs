@@ -22,6 +22,7 @@
 //!   "channels": [ { "channel", "mint", "how", "home_sat", "token", "ended" } ]   the newest last
 //! ```
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -82,6 +83,12 @@ fn hold(dir: &Path) -> Result<Held, String> {
         _here: here,
     })
 }
+
+/// The exits `find` listed, when it first did and when last: one a line,
+/// `<npub> <first> <last>` (unix seconds), in [`Kept`]'s directory.
+const SEEN: &str = "seen";
+/// Exits noted at most: those listed last.
+const SEEN_KEPT: usize = 1000;
 
 /// Where things are kept, if anywhere.
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +193,56 @@ impl Kept {
             failed(&file, e)
         })?;
         Ok(file)
+    }
+
+    /// Note that `find` listed the exits `npubs` at `now`; when it first
+    /// listed each, as noted. Nothing noted, nothing said, where there is
+    /// nowhere to keep it.
+    pub fn seen(&self, npubs: &[&str], now: u64) -> Result<HashMap<String, u64>, String> {
+        let Some(dir) = self.dir.as_ref() else { return Ok(HashMap::new()) };
+        let file = dir.join(SEEN);
+        let failed = |what: &Path, e: std::io::Error| format!("{}: {e}", what.display());
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| failed(dir, e))?;
+        let _held = hold(dir)?;
+        let mut noted: HashMap<String, (u64, u64)> = HashMap::new();
+        match std::fs::read_to_string(&file) {
+            Ok(text) => {
+                for line in text.lines() {
+                    let words: Vec<&str> = line.split_ascii_whitespace().collect();
+                    if let [npub, first, last] = words[..]
+                        && npub.starts_with("npub1")
+                        && npub.bytes().all(|b| b.is_ascii_alphanumeric())
+                        && let (Ok(first), Ok(last)) = (first.parse::<u64>(), last.parse::<u64>())
+                    {
+                        noted.insert(npub.to_string(), (first.min(last), last));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(failed(&file, e)),
+        }
+        for npub in npubs {
+            let seen = noted.entry(npub.to_string()).or_insert((now, now));
+            seen.1 = seen.1.max(now);
+        }
+        let firsts = npubs.iter().filter_map(|npub| Some((npub.to_string(), noted.get(*npub)?.0))).collect();
+        let mut kept: Vec<(String, (u64, u64))> = noted.into_iter().collect();
+        kept.sort_by(|a, b| b.1.1.cmp(&a.1.1).then_with(|| a.0.cmp(&b.0)));
+        kept.truncate(SEEN_KEPT);
+        let text: String = kept.iter().map(|(npub, (first, last))| format!("{npub} {first} {last}\n")).collect();
+        let new = dir.join(format!(".{SEEN}.{}", std::process::id()));
+        let written = (|| {
+            let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+            out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            out.write_all(text.as_bytes())?;
+            out.sync_all()?;
+            std::fs::rename(&new, &file)
+        })();
+        written.map_err(|e| {
+            let _ = std::fs::remove_file(&new);
+            failed(&file, e)
+        })?;
+        Ok(firsts)
     }
 
     /// Keep `key` as the key of `package` at `npub`, and have that package
@@ -399,6 +456,35 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fips-exit-pay-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn what_find_listed_is_noted_with_when_first() {
+        let dir = scratch("seen");
+        let kept = Kept::at(Some(dir.to_str().unwrap()), &|_| None);
+        let first = kept.seen(&["npub1a", "npub1b"], 100).unwrap();
+        assert_eq!((first["npub1a"], first["npub1b"]), (100, 100));
+        let again = kept.seen(&["npub1b", "npub1c"], 200).unwrap();
+        assert_eq!((again["npub1b"], again["npub1c"], again.get("npub1a")), (100, 200, None));
+        let file = dir.join(SEEN);
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("npub1a 100 100\n") && text.contains("npub1b 100 200\n"), "{text}");
+        // Odd lines are passed over; past the most kept, those seen longest
+        // ago go first, however long they have been known.
+        let mut odd = String::from("junk\nnsec1x 1 2\nnpub1d 5\n");
+        for n in 0..=SEEN_KEPT {
+            odd.push_str(&format!("npub1n{n} 50 {}\n", 1000 + n));
+        }
+        std::fs::write(&file, odd).unwrap();
+        let firsts = kept.seen(&["npub1n0"], 5000).unwrap();
+        assert_eq!(firsts["npub1n0"], 50, "known since it was first listed");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().count(), SEEN_KEPT);
+        assert!(!text.contains("junk") && !text.contains("nsec1") && !text.contains("npub1n1 "), "{text}");
+        // Nowhere to keep it: nothing said.
+        assert!(Kept::at(None, &|_| None).seen(&["npub1a"], 1).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const A: &str = "p00000000000000aa";

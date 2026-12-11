@@ -20,6 +20,7 @@ mod check;
 mod choose;
 mod config;
 mod daemon;
+mod history;
 mod machine;
 mod network;
 mod openwrt;

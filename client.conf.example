@@ -41,6 +41,12 @@ EXIT=
 # What `fips-exit-client check` pings through the exit: a public address.
 #CHECK_TO=1.1.1.1
 
+# The history of this node's sessions through exits, which `fips-exit-pay
+# find` shows (worked for you, avoid; docs/reputation.md): empty to keep
+# none. How often a long session is written meanwhile, in seconds.
+#HISTORY=/var/lib/fips-exit-client/history
+#HISTORY_EVERY=3600
+
 # Rarely changed.
 #NETNS=fips-exit
 #MESH_IF=fips0

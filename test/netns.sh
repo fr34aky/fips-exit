@@ -414,8 +414,8 @@ ip -n c4 -6 route add fd00::/8 dev fips0
 no_offload c4 fips0
 cconf="$FIPS_EXIT_DIR/client.conf"
 mkdir -p "$FIPS_EXIT_DIR/netns-etc"
-printf '# the client\nEXIT=%s\nNETNS=c4apps\nSTATUS=%s\nNETNS_ETC=%s\nFIPS_FIREWALL=\nCHECK_TO=8.8.8.2\n' \
-  $E "$FIPS_EXIT_DIR/c4.status" "$FIPS_EXIT_DIR/netns-etc" > "$cconf"
+printf '# the client\nEXIT=%s\nNETNS=c4apps\nSTATUS=%s\nHISTORY=%s\nNETNS_ETC=%s\nFIPS_FIREWALL=\nCHECK_TO=8.8.8.2\n' \
+  $E "$FIPS_EXIT_DIR/c4.status" "$FIPS_EXIT_DIR/c4.history" "$FIPS_EXIT_DIR/netns-etc" > "$cconf"
 start_client() {
   ip netns exec c4 "$client" daemon --config "$cconf" 2>>"$FIPS_EXIT_DIR/client.log" &
   client_pid=$!
@@ -562,6 +562,17 @@ sleep 3.5
   || fail "status: $("$client" status --config "$cconf")"
 ok "SIGHUP moves the client to the exit its config names, and status says where it is"
 
+# The history (docs/reputation.md): each change of exit ended a session, the
+# exit's reached and the node's that is no exit not; and the counts started
+# again with the new exit's.
+history="$FIPS_EXIT_DIR/c4.history"
+grep -q "^start=[0-9]* end=[0-9]* exit=$E reached=1 .*bytes_from=[1-9]" "$history" \
+  || fail "the session with the exit is not in the history: $(cat "$history" 2>&1)"
+grep -q "^start=[0-9]* end=[0-9]* exit=$C1 reached=0 " "$history" \
+  || fail "the session with a node that is no exit is not in the history as not reached: $(cat "$history" 2>&1)"
+[ "$(c4count from_exit_packets)" -le 4 ] || fail "the counts did not start again with the exit: $(cat "$FIPS_EXIT_DIR/c4.status")"
+ok "a change of exit ends a session in the history, reached or not, and the status counts the new exit's alone"
+
 # use: another exit, written into the config (by its npub where it is named
 # by one) and told to the daemon; the rest of the config as it was.
 cuse() { nsenter --net=/run/netns/c4 "$client" use "$@" --config "$cconf"; }
@@ -595,8 +606,12 @@ cuse $E >/dev/null || fail "use, back"
 ok "check says what works through the exit, and that a node that carries nothing does not"
 
 # The daemon stopped: the namespace stays, and reaches nothing at all. Back,
-# it is carried again.
+# it is carried again. The session under way is written as it stops.
+[ "$(ask c4apps 4 8.8.8.2 100)" = 100 ] || fail "the exit does not carry the namespace before the daemon stops"
+sessions=$(grep -c "^start=" "$history")
 kill $client_pid; wait $client_pid 2>/dev/null || true
+[ "$(grep -c "^start=" "$history")" = $((sessions + 1)) ] && tail -1 "$history" | grep -q " exit=$E reached=1 " \
+  || fail "the session under way was not written as the daemon stopped: $(cat "$history")"
 ip -n c4apps link show fipsexitc0 >/dev/null 2>&1 && fail "the TUN outlived the daemon"
 [ -e /run/netns/c4apps ] || fail "the namespace went with the daemon"
 # No route at all now: the send fails at once, or times out; never answered.
@@ -709,8 +724,8 @@ cconf5="$FIPS_EXIT_DIR/client5.conf"
 printf 'peers:\n  - npub: npub1x\n    addresses:\n      - transport: udp\n        addr: "198.51.100.7:2121"\n' > "$FIPS_EXIT_DIR/fips.yaml"
 printf 'peers:\n  - npub: npub1x\n    addresses:\n      - transport: udp\n        addr: "peer.example:2121"\n' > "$FIPS_EXIT_DIR/fips-names.yaml"
 c5conf() { # the config, with what differs
-  printf 'EXIT=%s\nMODE=machine\nSTATUS=%s\nFIPS_FIREWALL=\nFIPS_UNIT=\nFIPS_CONFIG=%s\nRESOLVER=none\nCHECK_TO=8.8.8.2\n%b' \
-    $E "$FIPS_EXIT_DIR/c5.status" "$FIPS_EXIT_DIR/fips.yaml" "${1:-}" > "$cconf5"
+  printf 'EXIT=%s\nMODE=machine\nSTATUS=%s\nHISTORY=%s\nFIPS_FIREWALL=\nFIPS_UNIT=\nFIPS_CONFIG=%s\nRESOLVER=none\nCHECK_TO=8.8.8.2\n%b' \
+    $E "$FIPS_EXIT_DIR/c5.status" "$FIPS_EXIT_DIR/c5.history" "$FIPS_EXIT_DIR/fips.yaml" "${1:-}" > "$cconf5"
 }
 c5conf
 c5() { nsenter --net=/run/netns/c5 "$client" "$@"; }
@@ -943,8 +958,8 @@ dns_pid=$!
 "$here/fips-exit" add $C7 router >/dev/null
 cconf7="$FIPS_EXIT_DIR/client7.conf"
 r7conf() {
-  printf 'EXIT=%s\nMODE=network\nNETWORK_IF=lan7\nSTATUS=%s\nFIPS_FIREWALL=\nCHECK_TO=8.8.8.2\n%b' \
-    $E "$FIPS_EXIT_DIR/r7.status" "${1:-}" > "$cconf7"
+  printf 'EXIT=%s\nMODE=network\nNETWORK_IF=lan7\nSTATUS=%s\nHISTORY=%s\nFIPS_FIREWALL=\nCHECK_TO=8.8.8.2\n%b' \
+    $E "$FIPS_EXIT_DIR/r7.status" "$FIPS_EXIT_DIR/r7.history" "${1:-}" > "$cconf7"
 }
 r7conf
 r7() { nsenter --net=/run/netns/r7 "$client" "$@"; }

@@ -39,8 +39,8 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ---- What may pass ------------------------------------------------------------
 
@@ -183,10 +183,10 @@ fn from_tun(inner: &[u8], own4: [u8; 4], own6: &[u8; 16], fips_ports: &[u16]) ->
 
 #[derive(Default)]
 pub(crate) struct Counters {
-    to_exit_packets: AtomicU64,
+    pub(crate) to_exit_packets: AtomicU64,
     to_exit_bytes: AtomicU64,
-    from_exit_packets: AtomicU64,
-    from_exit_bytes: AtomicU64,
+    pub(crate) from_exit_packets: AtomicU64,
+    pub(crate) from_exit_bytes: AtomicU64,
     /// Tunnel packets from a node of the mesh that is not the exit.
     not_from_exit: AtomicU64,
     from_exit_malformed: AtomicU64,
@@ -212,6 +212,80 @@ pub(crate) struct Counters {
     last_from_exit: AtomicU64,
     /// When a program last sent anything to the exit (unix seconds).
     last_to_exit: AtomicU64,
+    // The session under way (`history.rs`): all of the above are its, and
+    // start again from nothing when the exit changes.
+    /// When it started (unix seconds).
+    session_start: AtomicU64,
+    /// The first packet or question to the exit, and the first anything
+    /// back from it (unix milliseconds; 0 for none yet).
+    pub(crate) first_to_ms: AtomicU64,
+    pub(crate) first_from_ms: AtomicU64,
+    /// How many answers of the exit's resolver took each millisecond, up to
+    /// [`crate::history::LATENCY_MAX_MS`].
+    latency: Mutex<Vec<u32>>,
+    /// What the status thread notes (`history::Sampler`): the most bits a
+    /// second that came from the exit, the drops, the seconds that carried.
+    pub(crate) peak_bps: AtomicU64,
+    pub(crate) drops: AtomicU64,
+    pub(crate) active_secs: AtomicU64,
+    /// One more at each new session, for the sampler to start again.
+    pub(crate) epoch: AtomicU64,
+}
+
+impl Counters {
+    /// Everything back to nothing, for the session that starts at `now`.
+    fn reset(&self, now: u64) {
+        for counter in [
+            &self.to_exit_packets,
+            &self.to_exit_bytes,
+            &self.from_exit_packets,
+            &self.from_exit_bytes,
+            &self.not_from_exit,
+            &self.from_exit_malformed,
+            &self.from_exit_not_to_us,
+            &self.from_exit_blocked_source,
+            &self.from_exit_blocked_icmp_error,
+            &self.tun_write_failed,
+            &self.tun_malformed,
+            &self.tun_not_ours,
+            &self.tun_link_local,
+            &self.tun_fips_port,
+            &self.send_failed,
+            &self.relay_queries,
+            &self.relay_answers,
+            &self.relay_dropped,
+            &self.last_from_exit,
+            &self.last_to_exit,
+            &self.first_to_ms,
+            &self.first_from_ms,
+            &self.peak_bps,
+            &self.drops,
+            &self.active_secs,
+        ] {
+            counter.store(0, Ordering::Relaxed);
+        }
+        self.latency.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.session_start.store(now, Ordering::Relaxed);
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An answer of the exit's resolver, `ms` after its question went.
+    pub(crate) fn answered_in(&self, ms: u128) {
+        let mut counts = self.latency.lock().unwrap_or_else(|e| e.into_inner());
+        if counts.is_empty() {
+            counts.resize(crate::history::LATENCY_MAX_MS + 1, 0);
+        }
+        let at = (ms as usize).min(crate::history::LATENCY_MAX_MS);
+        counts[at] = counts[at].saturating_add(1);
+    }
+}
+
+/// The first of something in a session: when, in unix milliseconds.
+pub(crate) fn mark(first: &AtomicU64) {
+    if first.load(Ordering::Relaxed) == 0 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1).max(1);
+        let _ = first.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+    }
 }
 
 pub(crate) struct State {
@@ -225,6 +299,8 @@ pub(crate) struct State {
     mode: crate::config::Mode,
     /// What the whole machine's mode found, kept by its thread.
     pub(crate) kept: Arc<crate::machine::Kept>,
+    /// The sessions this node had through exits.
+    history: crate::history::History,
 }
 
 impl State {
@@ -254,14 +330,70 @@ impl State {
                 eprintln!("fips-exit-client: EXIT is this node itself; keeping the exit as it is")
             }
             Ok((exit, config)) => {
-                let mut current = self.exit.write().unwrap_or_else(|e| e.into_inner());
-                if *current != (exit, config.exit_npub.clone()) {
+                let new = (exit, config.exit_npub.clone());
+                let before = self.exit.read().unwrap_or_else(|e| e.into_inner()).clone();
+                if before.0 != exit {
                     eprintln!("fips-exit-client: the exit is now {}", config.exit_shown());
-                    *current = (exit, config.exit_npub);
+                    // The session with the exit before ends here, and its
+                    // counts with it: the status says the new one's.
+                    let now = unix_now();
+                    let ended = self.session(now);
+                    *self.exit.write().unwrap_or_else(|e| e.into_inner()) = new;
+                    self.counters.reset(now);
+                    self.keep_history(ended, now);
+                } else if before.1 != new.1 {
+                    // The same exit, named now by its npub or no longer: the
+                    // same session.
+                    *self.exit.write().unwrap_or_else(|e| e.into_inner()) = new;
                 }
             }
             Err(e) => eprintln!("fips-exit-client: {e}; keeping the exit as it is"),
         }
+    }
+}
+
+impl State {
+    /// The session under way, as it stands at `now`; none if this node has
+    /// sent nothing to the exit in it.
+    fn session(&self, now: u64) -> Option<crate::history::Session> {
+        let c = &self.counters;
+        let n = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let (to, from) = (n(&c.first_to_ms), n(&c.first_from_ms));
+        if to == 0 {
+            return None;
+        }
+        let start = match n(&c.session_start) {
+            0 => to / 1000,
+            start => start,
+        };
+        let latency = crate::history::latency_of(&c.latency.lock().unwrap_or_else(|e| e.into_inner()));
+        Some(crate::history::Session {
+            start,
+            end: now.max(start),
+            exit: Ipv6Addr::from(self.exit()).to_string(),
+            npub: self.exit_npub(),
+            reached: from != 0,
+            connect_ms: (from != 0).then(|| from.saturating_sub(to)),
+            latency_ms: latency,
+            peak_bps: Some(n(&c.peak_bps)).filter(|&bps| bps > 0),
+            drops: n(&c.drops),
+            seconds: n(&c.active_secs),
+            bytes_to: n(&c.to_exit_bytes),
+            bytes_from: n(&c.from_exit_bytes),
+        })
+    }
+
+    /// A session that ended, into the history.
+    fn keep_history(&self, ended: Option<crate::history::Session>, now: u64) {
+        if let Err(e) = self.history.end(ended, now) {
+            eprintln!("fips-exit-client: the history: {e}");
+        }
+    }
+
+    /// The daemon stops: the session under way ends.
+    fn finish(&self) {
+        let now = unix_now();
+        self.keep_history(self.session(now), now);
     }
 }
 
@@ -289,6 +421,8 @@ fn mesh_to_tun(state: &State, socket: RawFd, proto: i32, tun: RawFd) -> io::Erro
             c.not_from_exit.fetch_add(1, Ordering::Relaxed);
             continue;
         }
+        // Whatever it is, the exit answered.
+        mark(&c.first_from_ms);
         let inner = &buf[..n as usize];
         let counter = match from_exit(proto, inner, state.own4, &state.own6) {
             FromExit::Carry => None,
@@ -371,6 +505,7 @@ fn tun_to_mesh(state: &State, tun: RawFd, socket4: RawFd, socket6: RawFd) -> io:
             continue;
         }
         c.send_failing.store(false, Ordering::Relaxed);
+        mark(&c.first_to_ms);
         c.to_exit_packets.fetch_add(1, Ordering::Relaxed);
         c.to_exit_bytes.fetch_add(inner.len() as u64, Ordering::Relaxed);
         c.last_to_exit.store(unix_now(), Ordering::Relaxed);
@@ -437,13 +572,17 @@ fn write_status(path: &str, text: &str) -> io::Result<()> {
     std::fs::rename(&temp, path)
 }
 
-/// SIGHUP, kept from every thread so that one thread can wait for it. To be
-/// called before any other thread is started: they take over the mask.
-fn hold_hangup() -> libc::sigset_t {
+/// SIGHUP, SIGTERM and SIGINT, kept from every thread so that one thread can
+/// wait for them: the exit read again, or the session ended and the daemon
+/// stopped. To be called before any other thread is started: they take over
+/// the mask.
+fn hold_signals() -> libc::sigset_t {
     let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, libc::SIGHUP);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
     set
@@ -452,7 +591,7 @@ fn hold_hangup() -> libc::sigset_t {
 pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
     let config = crate::config::read(&config_path)?;
     let exit = config.exit()?;
-    let hangup = hold_hangup();
+    let signals = hold_signals();
     // fips brings its interface up a moment after it starts.
     let own6 = (0..60)
         .find_map(|i| {
@@ -478,7 +617,12 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
         counters: Counters::default(),
         mode: config.mode,
         kept: Arc::default(),
+        history: {
+            let (path, every) = config.history();
+            crate::history::History::load(path, every)
+        },
     });
+    state.counters.session_start.store(unix_now(), Ordering::Relaxed);
     eprintln!(
         "fips-exit-client: {} ⇄ {} as {} and {}, through the exit {}",
         config.mesh_if,
@@ -551,6 +695,7 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
         std::thread::spawn(move || {
             let e = mesh_to_tun(&state, socket, proto, tun);
             eprintln!("fips-exit-client: mesh socket (next-header {proto}): {e}");
+            state.finish();
             std::process::exit(1);
         });
     }
@@ -559,19 +704,36 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
         std::thread::spawn(move || {
             loop {
                 let mut signal = 0;
-                if unsafe { libc::sigwait(&hangup, &mut signal) } == 0 {
+                if unsafe { libc::sigwait(&signals, &mut signal) } != 0 {
+                    continue;
+                }
+                if signal == libc::SIGHUP {
                     state.reload();
+                } else {
+                    state.finish();
+                    std::process::exit(0);
                 }
             }
         });
     }
     {
-        // Every few seconds, so that a count can stand beside the exit's.
+        // Every few seconds, so that a count can stand beside the exit's;
+        // and what the history keeps of the session under way, noted.
         let state = state.clone();
         let path = config.status;
         std::thread::spawn(move || {
             let mut failed = false;
+            let mut sampler = crate::history::Sampler::default();
+            let mut written = Instant::now();
             loop {
+                sampler.tick(&state.counters, Instant::now());
+                if written.elapsed() >= state.history.every {
+                    let now = unix_now();
+                    if let Err(e) = state.history.write(state.session(now).as_ref(), now) {
+                        eprintln!("fips-exit-client: the history: {e}");
+                    }
+                    written = Instant::now();
+                }
                 match write_status(&path, &status_text(&state)) {
                     Ok(()) => failed = false,
                     Err(e) if !failed => {
@@ -585,6 +747,7 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
         });
     }
     let e = tun_to_mesh(&state, tun.as_raw_fd(), socket4.as_raw_fd(), socket6.as_raw_fd());
+    state.finish();
     Err(format!("TUN: {e}"))
 }
 
@@ -593,6 +756,70 @@ mod tests {
     use super::*;
 
     const OWN6: &str = "fd11:2233:4455:6677::1";
+
+    /// A daemon's state with no sockets, its config and history in `dir`.
+    fn state_in(dir: &std::path::Path, exit: &str) -> State {
+        let (own4, own6) = own();
+        State {
+            config_path: dir.join("client.conf").to_string_lossy().into_owned(),
+            exit: RwLock::new((exit.parse::<Ipv6Addr>().unwrap().octets(), None)),
+            own6,
+            own4,
+            fips_ports: vec![2121],
+            counters: Counters::default(),
+            mode: crate::config::Mode::Apps,
+            kept: Arc::default(),
+            history: crate::history::History::load(Some(dir.join("history").to_string_lossy().into_owned()), 3600),
+        }
+    }
+
+    #[test]
+    fn a_session_is_what_was_counted_and_ends_where_the_exit_changes() {
+        let dir = std::env::temp_dir().join(format!("fips-exit-client-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = state_in(&dir, "fd00::1");
+        let c = &state.counters;
+        c.session_start.store(1_800_000_000, Ordering::Relaxed);
+        assert_eq!(state.session(1_800_000_060), None, "nothing sent: no session");
+        c.first_to_ms.store(1_800_000_001_000, Ordering::Relaxed);
+        let unanswered = state.session(1_800_000_060).unwrap();
+        assert!(!unanswered.reached);
+        assert_eq!(unanswered.connect_ms, None);
+        c.first_from_ms.store(1_800_000_001_250, Ordering::Relaxed);
+        c.answered_in(30);
+        c.answered_in(5000);
+        c.to_exit_bytes.store(100, Ordering::Relaxed);
+        c.from_exit_bytes.store(900, Ordering::Relaxed);
+        c.active_secs.store(57, Ordering::Relaxed);
+        let session = state.session(1_800_000_060).unwrap();
+        assert_eq!(
+            session.line(),
+            "start=1800000000 end=1800000060 exit=fd00::1 reached=1 connect_ms=250 latency_ms=30 drops=0 seconds=57 \
+             bytes_to=100 bytes_from=900"
+        );
+        // Another exit: the session ends, into the history, and the counts
+        // start again, so that the status says the new exit's.
+        std::fs::write(dir.join("client.conf"), "EXIT=fd00::2\n").unwrap();
+        state.reload();
+        assert_eq!(state.exit(), "fd00::2".parse::<Ipv6Addr>().unwrap().octets());
+        assert_eq!(c.from_exit_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(c.first_to_ms.load(Ordering::Relaxed), 0);
+        assert_eq!(c.epoch.load(Ordering::Relaxed), 1);
+        let text = std::fs::read_to_string(dir.join("history")).unwrap();
+        assert_eq!(text.lines().filter(|line| line.contains("exit=fd00::1 reached=1")).count(), 1, "{text}");
+        // The same exit again changes nothing; nor does naming it by its npub.
+        state.reload();
+        assert_eq!(c.epoch.load(Ordering::Relaxed), 1);
+        let npub = "npub19gvc005p4zwlf6qldnd8yvpumyqcn4xkhedjwrfqs43udk27gkmqu9p3yl";
+        std::fs::write(dir.join("client.conf"), "EXIT=fd14:af5b:b52d:a042:618:847d:f4e1:32dc\n").unwrap();
+        state.reload();
+        std::fs::write(dir.join("client.conf"), format!("EXIT={npub}\n")).unwrap();
+        state.reload();
+        assert_eq!(state.exit_npub().as_deref(), Some(npub));
+        assert_eq!(c.epoch.load(Ordering::Relaxed), 2, "the same exit by its npub is the same session");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn own() -> ([u8; 4], [u8; 16]) {
         let own6 = OWN6.parse::<Ipv6Addr>().unwrap().octets();

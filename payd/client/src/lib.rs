@@ -108,11 +108,14 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
   join    <exit>                     put this node into the package the key opens
   remove  <exit> <member>...         take members (npubs, or fips addresses) out of it
   leave   <exit>                     take this node out of the package it is in
-  find    [--country CC] [--free | --paid] [--relays \"<url> ...\"] [--no-lan] [--json]
+  find    [--country CC] [--free | --paid] [--relays \"<url> ...\"] [--no-lan] [--history <file>] [--json]
                                      exits that advertise themselves on Nostr, asked of the relays exits
                                      publish to (a relay on the mesh, and six public ones), or of those
                                      named (`default` among them stands for that list); and those that
-                                     announce themselves on this network (mDNS), but with --no-lan
+                                     announce themselves on this network (mDNS), but with --no-lan. Each
+                                     with what this node's own sessions through it say, from
+                                     fips-exit-client's history (HISTORY in its config, or --history):
+                                     worked for you first, avoid last
 
   <exit> left out: the exit fips-exit-client goes through (EXIT in /etc/fips-exit/client.conf), but for remove
 ";
@@ -208,8 +211,9 @@ impl From<Failed> for Stop {
 }
 
 /// The flags there are, and whether each takes a value.
-const FLAGS: [(&str, bool); 23] = [
+const FLAGS: [(&str, bool); 24] = [
     ("--country", true),
+    ("--history", true),
     ("--no-lan", false),
     ("--relays", true),
     ("--free", false),
@@ -342,7 +346,7 @@ impl Asked {
             }
             #[cfg(feature = "find")]
             "find" => {
-                let flags = ["--country", "--free", "--paid", "--relays", "--no-lan", "--json"];
+                let flags = ["--country", "--free", "--paid", "--relays", "--no-lan", "--history", "--state", "--json"];
                 if let Some(odd) = self.flags.keys().find(|flag| !flags.contains(flag)) {
                     return Err(Stop::Usage(format!("find takes no {odd}")));
                 }

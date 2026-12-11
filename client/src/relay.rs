@@ -222,6 +222,10 @@ pub fn spawn(state: Arc<State>, listen: Listen) -> io::Result<()> {
                 if upstream.send_to(&buf[..n], exit).is_err() {
                     book.lock().unwrap_or_else(|e| e.into_inner()).take(ours);
                     state.counters.relay_dropped.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    // A question to the exit is the session's traffic, as a
+                    // packet through the tunnel is (history.rs).
+                    crate::daemon::mark(&state.counters.first_to_ms);
                 }
             }
         });
@@ -245,6 +249,9 @@ pub fn spawn(state: Arc<State>, listen: Listen) -> io::Result<()> {
             else {
                 continue;
             };
+            // The exit answered, and how soon: the session's latency.
+            crate::daemon::mark(&state.counters.first_from_ms);
+            state.counters.answered_in(waiting.since.elapsed().as_millis());
             buf[..2].copy_from_slice(&waiting.id);
             let socket = listener.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(socket) = socket

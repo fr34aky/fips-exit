@@ -259,8 +259,23 @@ The same on every system, except where said.
   the journal once a minute; a count that is to stand beside an exit's needs
   to be sooner than that.) For a paid exit they stand beside what the exit
   says the package used, as on the phone.
+  The counts are the exit's of the moment: a change of exit starts them
+  again from nothing.
+- **The history** of this node's sessions through exits, which `fips-exit-pay
+  find` shows ([Reputation of exits](reputation.md)): a session is the
+  daemon carrying traffic to one exit, from its start or a change of exit
+  to its stop or the next change, and is written, one line of `key=value`
+  words, when it ends, and every `HISTORY_EVERY` of a long one meanwhile
+  (`client/src/history.rs`; the line is held to
+  `payd/proto/vectors/history.json`, whose reader is `fips-exit-pay`'s).
+  It holds whether the exit answered, how soon, its resolver's answer
+  times, the most that came from it in about ten seconds, its drops, and
+  the time and bytes the session carried; nothing that went through it.
+  `/var/lib/fips-exit-client/history` (`StateDirectory=` in the unit), or
+  `HISTORY` in the config, empty to keep none.
 - **Signals**: SIGHUP reads the exit from the config again, so another exit
-  can be chosen without taking the TUN down.
+  can be chosen without taking the TUN down. SIGTERM and SIGINT end the
+  session under way, into the history, and stop the daemon.
 
 It runs as root, with libc as its only dependency, as `fips-exitd` does:
 it needs raw sockets and a TUN, and moves nothing but packets.
@@ -685,7 +700,7 @@ A paid exit counts what all of them use against this node's package.
   libc). A fips address (`fd…`) still does. The npub is what adverts,
   fips2go and `fips-exit-pay` name an exit by, and what `status` shows.
 - `fips-exit-pay find [--country CC] [--free | --paid] [--relays "<url>
-  ..."]` asks relays for adverts: those named, or the list an exit
+  ..."] [--history <file>]` asks relays for adverts: those named, or the list an exit
   publishes to when its `ADVERT_RELAYS` says `default`, which fips2go asks
   too (a relay on the mesh, then six public ones; `default` among those
   named stands for it). Running it is the consent: it asks only then, and a
@@ -710,6 +725,10 @@ A paid exit counts what all of them use against this node's package.
   `fips-exit-pay`'s first dependencies beyond plain HTTP over the mesh,
   behind a feature (`find`, on by default) that a build for a router can
   leave out. A relay on the mesh (`ws://<npub>.fips`) needs no TLS.
+  Under each exit it lists what the daemon's history says of it (`HISTORY`
+  in `/etc/fips-exit/client.conf`, or `--history`), *worked for you*
+  first and *avoid* last, and when `find` first listed it, which it notes
+  in its state directory (`seen`); see [Reputation of exits](reputation.md).
 - `fips-exit-client use <npub>` (root) writes `EXIT=` into the config,
   leaving the rest of the file as it was, tells a running daemon (SIGHUP,
   its process known from the status file and checked by its command line),

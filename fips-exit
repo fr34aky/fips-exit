@@ -1577,6 +1577,7 @@ def operators_list(operator, urls, exit_key, carry, say, started, budget=RUN_BUD
 #     TXT  v=1  npub=<the exit's npub>  e0=<piece>  e1=<piece>  ...
 
 AVAHI_SERVICE = "/etc/avahi/services/fips-exit.service"
+MACHINES_AVAHI_SERVICE = AVAHI_SERVICE
 MDNS_TYPE = "_fips-exit._udp"
 MDNS_PIECE = 240
 MDNS_NAME_BYTES = 63
@@ -1612,28 +1613,39 @@ def avahi_service(name, txt):
     return "\n".join(lines)
 
 
+def avahi_service_file():
+    """AVAHI_SERVICE, where the script runs as itself. Loaded as a module,
+    which only the tests do, it refuses the machine's own: a test that did
+    not give one of its own would take the machine's announcement away, or
+    write it, as root in CI's job as root."""
+    if __name__ != "__main__" and AVAHI_SERVICE == MACHINES_AVAHI_SERVICE:
+        raise RuntimeError(f"{AVAHI_SERVICE} is the machine's: a test gives AVAHI_SERVICE a path of its own")
+    return AVAHI_SERVICE
+
+
 def mdns_announce(config, event):
     """Avahi's service file written for `event`, whole or not at all: whether
     it was, and what to tell the operator where it is not announced now."""
-    directory = os.path.dirname(AVAHI_SERVICE)
+    service = avahi_service_file()
+    directory = os.path.dirname(service)
     if not os.path.isdir(directory):
         return False, f"not on the local network: no Avahi here ({directory}; apt install avahi-daemon)"
     name = mdns_name(" ".join(config.get("ADVERT_NAME", "").split()), npub_of(bytes.fromhex(event["pubkey"])))
     text = avahi_service(name, mdns_txt(event))
-    temp = AVAHI_SERVICE + ".new"
+    temp = service + ".new"
     try:
         with open(temp, "w") as file:
             file.write(text)
         os.chmod(temp, 0o644)
-        os.replace(temp, AVAHI_SERVICE)
+        os.replace(temp, service)
     except OSError as error:
         with contextlib.suppress(OSError):
             os.remove(temp)
-        return False, f"not on the local network: {AVAHI_SERVICE}: {error.strerror or error}"
+        return False, f"not on the local network: {service}: {error.strerror or error}"
     try:
         running = subprocess.run(["systemctl", "is-active", "--quiet", "avahi-daemon"], check=False).returncode == 0
     except OSError:
-        return True, f"written for Avahi ({AVAHI_SERVICE}); whether avahi-daemon runs, systemctl could not say"
+        return True, f"written for Avahi ({service}); whether avahi-daemon runs, systemctl could not say"
     if not running:
         return True, ("on the local network once Avahi runs: avahi-daemon is not running "
                       "(sudo systemctl enable --now avahi-daemon)")
@@ -1643,7 +1655,7 @@ def mdns_announce(config, event):
 def mdns_withdraw():
     """The announcement taken away, if this script made one."""
     try:
-        os.remove(AVAHI_SERVICE)
+        os.remove(avahi_service_file())
         return True
     except FileNotFoundError:
         return False

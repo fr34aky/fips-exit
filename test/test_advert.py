@@ -31,6 +31,13 @@ _loader = importlib.machinery.SourceFileLoader("fips_exit", os.path.join(HERE, "
 _spec = importlib.util.spec_from_loader("fips_exit", _loader)
 x = importlib.util.module_from_spec(_spec)
 _loader.exec_module(x)
+# Never the machine's Avahi service file: an advert run without ADVERT_MDNS
+# takes it away, as root the live one. One in a directory that is not there,
+# as where Avahi is not installed, for every test; the script refuses the
+# machine's when it is loaded as a module (avahi_service_file). A test that
+# wants Avahi makes the directory, or gives a path of its own.
+_NO_AVAHI = tempfile.TemporaryDirectory()
+x.AVAHI_SERVICE = os.path.join(_NO_AVAHI.name, "services", "fips-exit.service")
 
 with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "advert.json")) as _file:
     VECTORS = json.load(_file)
@@ -324,6 +331,23 @@ class LocalNetwork(unittest.TestCase):
         self.assertLessEqual(len(long.encode()), 63)
         self.assertTrue(long.startswith("ü" * 31))
 
+    def test_the_machines_own_file_is_not_a_tests(self):
+        # Every file call stood in: were the refusal broken, nothing of the
+        # machine's would be touched all the same.
+        calls = unittest.mock.Mock()
+        with unittest.mock.patch.object(x, "AVAHI_SERVICE", x.MACHINES_AVAHI_SERVICE), \
+                unittest.mock.patch.object(x.os, "remove", calls.remove), \
+                unittest.mock.patch.object(x.os, "replace", calls.replace), \
+                unittest.mock.patch.object(x.os.path, "isdir", calls.isdir), \
+                unittest.mock.patch("builtins.open", calls.open):
+            with self.assertRaisesRegex(RuntimeError, "is the machine's"):
+                x.mdns_withdraw()
+            with self.assertRaisesRegex(RuntimeError, "is the machine's"):
+                x.mdns_announce({}, self.VECTOR["event"])
+        self.assertEqual(calls.mock_calls, [])
+        self.assertEqual(x.MACHINES_AVAHI_SERVICE, "/etc/avahi/services/fips-exit.service")
+        self.assertNotEqual(x.AVAHI_SERVICE, x.MACHINES_AVAHI_SERVICE, "and no test has it")
+
     def test_announced_and_taken_back(self):
         with tempfile.TemporaryDirectory() as directory:
             service = os.path.join(directory, "services", "fips-exit.service")
@@ -581,9 +605,12 @@ class AdvertCommand(unittest.TestCase):
         with open(self.key, "w") as f:
             f.write(bech32("nsec", KEY) + "\n")
         self.config = os.path.join(self.dir.name, "config")
-        self.saved = (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT, x.ADVERT_STATE)
+        self.saved = (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT, x.ADVERT_STATE,
+                      x.AVAHI_SERVICE)
         x.CONFIG = self.config
         x.ADVERT_STATE = os.path.join(self.dir.name, "state", "advert.json")
+        # Avahi's, of this test alone, and not there until a test makes it.
+        x.AVAHI_SERVICE = os.path.join(self.dir.name, "avahi", "services", "fips-exit.service")
         x.OPERATOR_LEFT = os.path.join(self.dir.name, "operator.json")
         # No payment service, unless a test stands one in.
         x.PAYD_ADMIN = os.path.join(self.dir.name, "admin.sock")
@@ -592,7 +619,8 @@ class AdvertCommand(unittest.TestCase):
         self.addCleanup(self.restore)
 
     def restore(self):
-        x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT, x.ADVERT_STATE = self.saved
+        (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT, x.ADVERT_STATE,
+         x.AVAHI_SERVICE) = self.saved
 
     def advert_state(self):
         with open(x.ADVERT_STATE) as file:

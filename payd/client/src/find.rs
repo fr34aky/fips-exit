@@ -171,8 +171,16 @@ const NAMES_WAIT: Duration = Duration::from_secs(4);
 /// Events asked of a relay, and the largest message read from one.
 const MAX_EVENTS: usize = 500;
 const MAX_MESSAGE: usize = 128 * 1024;
-/// The largest contact list read: one that follows some 10000.
-const MAX_LIST_MESSAGE: usize = 1024 * 1024;
+/// The largest contact list read: one that follows some 50000, more than
+/// relays take. One larger would end its relay's answer.
+const MAX_LIST_MESSAGE: usize = 4 * 1024 * 1024;
+/// What one question reads at most, all its messages together.
+const MAX_QUESTION_BYTES: usize = 16 * 1024 * 1024;
+/// The second round's time, all its relays together: those not reached by
+/// then are not asked.
+const FOLLOWS_WAIT: Duration = Duration::from_secs(30);
+/// Why a relay was not asked in the second round: its time had run out.
+const NO_TIME_LEFT: &str = "no time left";
 /// A user's relays (NIP-65): where their contact list is, and their
 /// follows' are likely to be.
 const RELAY_LIST_KIND: u64 = 10002;
@@ -482,10 +490,11 @@ fn contact_list(event: &Event) -> ContactList {
     }
 }
 
-/// The relays `me` names in the newest of their relay lists (NIP-65) among
-/// `events`, for reading or writing: each once, none of `known`, and
-/// [`MAX_OWN_RELAYS`] at most. One this program does not ask (`ws://` off
-/// the mesh, and the like) is passed over.
+/// The public relays `me` names in the newest of their relay lists (NIP-65)
+/// among `events`, for reading or writing: each once, none of `known`, and
+/// [`MAX_OWN_RELAYS`] at most. One on the mesh, which keeps adverts and
+/// nothing else, or one this program does not ask (`ws://` off the mesh,
+/// and the like), is passed over.
 pub fn own_relays(events: &[Event], me: &[u8; 32], known: &[&Relay]) -> Vec<Relay> {
     let newest = events
         .iter()
@@ -497,7 +506,7 @@ pub fn own_relays(events: &[Event], me: &[u8; 32], known: &[&Relay]) -> Vec<Rela
         if name != "r" || own.len() == MAX_OWN_RELAYS {
             continue;
         }
-        let Ok(relay) = relay(url) else { continue };
+        let Some(relay) = relay(url).ok().filter(|relay| relay.tls) else { continue };
         let mut known = known.iter().map(|known| known.which()).chain(own.iter().map(Relay::which));
         if !known.any(|which| which == relay.which()) {
             own.push(relay);
@@ -514,8 +523,8 @@ type Asking<'a> = dyn FnMut(usize, &[Value]) -> Result<Vec<ContactList>, String>
 /// after the other, each by `asking` (its index, and the filters of one
 /// question), for the contact lists of the people `me` follows that name
 /// one of `operators`; again while it gives someone new for an operator
-/// still short of [`follows::MAX_COUNTED`], then the next, until none is
-/// short or no relay is left. What they give goes into `lists`, as far as
+/// still short of [`follows::MAX_COUNTED`] (there is less to ask about
+/// after), then the next, until none is short or no relay is left. What they give goes into `lists`, as far as
 /// it is the contact list of someone it was asked about. Those that failed,
 /// and why: what one gave before it did counts.
 fn second_round(
@@ -525,9 +534,7 @@ fn second_round(
     relays: usize,
     asking: &mut Asking,
 ) -> Vec<(usize, String)> {
-    let counted = |lists: &[ContactList]| -> Vec<Option<Distance>> {
-        operators.iter().map(|operator| follows::distance(me, lists, operator)).collect()
-    };
+    let left = |asks: &[follows::Ask]| -> usize { asks.iter().map(|ask| ask.authors.len()).sum() };
     let mut failed = Vec::new();
     for relay in 0..relays {
         loop {
@@ -535,7 +542,7 @@ fn second_round(
             if asks.is_empty() {
                 return failed;
             }
-            let before = counted(lists);
+            let before = left(&asks);
             let mut stopped = None;
             for question in follows::questions(&asks) {
                 let filters: Vec<Value> = question
@@ -560,7 +567,7 @@ fn second_round(
                 failed.push((relay, why));
                 break;
             }
-            if counted(lists) == before {
+            if left(&follows::to_ask(me, lists, operators)) >= before {
                 break;
             }
         }
@@ -654,6 +661,7 @@ fn reckon(
             npub_of(me)
         );
     } else {
+        let until = Instant::now() + FOLLOWS_WAIT;
         let mut open: Option<(usize, tungstenite::WebSocket<Stream>, Instant, u32)> = None;
         let mut asking = |relay: usize, filters: &[Value]| -> Result<Vec<ContactList>, String> {
             if open.as_ref().is_none_or(|(at, ..)| *at != relay) {
@@ -661,9 +669,14 @@ fn reckon(
                     let _ = socket.close(None);
                     let _ = socket.flush();
                 }
+                // Each relay has the ten seconds, and none past the round's.
+                let wait = until.saturating_duration_since(Instant::now()).min(WAIT);
+                if wait.is_zero() {
+                    return Err(NO_TIME_LEFT.into());
+                }
                 let (which, at) = answered[relay];
-                let socket = open_for(which, at, tls, WAIT, MAX_LIST_MESSAGE)?;
-                open = Some((relay, socket, Instant::now() + WAIT, 0));
+                let socket = open_for(which, at, tls, wait, MAX_LIST_MESSAGE)?;
+                open = Some((relay, socket, Instant::now() + wait, 0));
             }
             let Some((_, socket, deadline, questions)) = open.as_mut() else { return Err("failed".into()) };
             *questions += 1;
@@ -678,14 +691,23 @@ fn reckon(
             let _ = socket.close(None);
             let _ = socket.flush();
         }
+        let (late, stopped): (Vec<_>, Vec<_>) = stopped.into_iter().partition(|(_, why)| why == NO_TIME_LEFT);
         for (relay, why) in stopped {
             failed(around, &answered[relay].0.url, &why);
+        }
+        if !late.is_empty() {
+            note!(
+                around,
+                "fips-exit-pay: {} relay(s) not asked whom you follow follows the operators: their {} s ran out",
+                late.len(),
+                FOLLOWS_WAIT.as_secs()
+            );
         }
     }
     operators
         .iter()
-        .zip(&operators_hex)
-        .filter_map(|(key, operator)| Some((*key, follows::distance(&mine, &lists, operator)?)))
+        .zip(follows::distances(&mine, &lists, &operators_hex))
+        .filter_map(|(key, distance)| Some((*key, distance?)))
         .collect()
 }
 
@@ -906,6 +928,7 @@ fn question(
     question.extend(filters.iter().cloned());
     socket.send(Message::text(Value::Array(question).to_string())).map_err(|e| e.to_string())?;
     let mut events = Vec::new();
+    let mut read = 0usize;
     let stopped = loop {
         let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) else {
             break Some("no end of its answer in time".to_string());
@@ -913,6 +936,10 @@ fn question(
         let _ = socket.get_ref().tcp().set_read_timeout(Some(left));
         match socket.read() {
             Ok(Message::Text(text)) => {
+                read = read.saturating_add(text.len());
+                if read > MAX_QUESTION_BYTES {
+                    break Some(format!("it gave more than {} MiB", MAX_QUESTION_BYTES >> 20));
+                }
                 let Ok(Value::Array(message)) = serde_json::from_str::<Value>(text.as_str()) else { continue };
                 let ours = message.get(1).and_then(Value::as_str) == Some(id);
                 match message.first().and_then(Value::as_str) {
@@ -1069,15 +1096,29 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         let lan = if listen { ", and no exit is announced on this network" } else { "" };
         return Err(Stop::Failed(format!("no relay answered{lan}")));
     }
-    // The confirmed operators, each once: as many as exits are listed.
+    // The confirmed operators, each once: as many as exits are listed, of
+    // the exits in the order they come, and how many more there were.
     let mut operators: Vec<[u8; 32]> = Vec::new();
+    let mut more_operators: Vec<[u8; 32]> = Vec::new();
     for exit in &found {
         if let Some(RunBy::Confirmed { key, .. }) = &exit.operator
             && !operators.contains(key)
-            && operators.len() < MAX_LISTED
+            && !more_operators.contains(key)
         {
-            operators.push(*key);
+            if operators.len() < MAX_LISTED {
+                operators.push(*key);
+            } else {
+                more_operators.push(*key);
+            }
         }
+    }
+    if !more_operators.is_empty() {
+        note!(
+            around,
+            "fips-exit-pay: {} more operators are not asked about, by name or by follows: --country, --free or \
+             --paid narrow it",
+            more_operators.len()
+        );
     }
     // Their names, asked of the relays that answered, at once: one more
     // question to each, and only where there is someone to ask about. And
@@ -1174,7 +1215,8 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         of.push("run by someone you or those you follow follow".into());
     }
     let of = if of.is_empty() { String::new() } else { format!(" ({})", of.join(", ")) };
-    let lan = match (listen, here.len()) {
+    let listed_here = found.iter().filter(|exit| here.contains(&exit.npub)).count();
+    let lan = match (listen, listed_here) {
         (false, _) => String::new(),
         (true, 0) => ", none announced on this network".into(),
         (true, n) => format!(", {n} announced on this network"),
@@ -1843,7 +1885,7 @@ mod tests {
         let mut mine = follows.clone();
         mine.push(operator);
         // The first relay: the user's list, an older one that follows
-        // nobody, and their relays (one on the mesh, said to be here: not
+        // nobody, and their relays (one on the mesh and one in clear: not
         // asked). Five lists of one they follow, as snort keeps them, and an
         // older one of another; and a list of somebody they do not follow.
         let mesh = format!("ws://{NODE}.fips");
@@ -1883,8 +1925,7 @@ mod tests {
         // 36's newest list names the other, its older one the operator.
         assert_eq!(distances[&other], Distance { by_you: false, by_your_follows: 2 }, "{err}");
         assert_eq!(distances[&key_of(ME)], Distance { by_you: true, by_your_follows: 0 }, "{err}");
-        assert!(err.contains(&format!("{mesh}, asked whom you follow: said to be at 127.0.0.1")), "{err}");
-        assert_eq!(err.lines().count(), 1, "{err}");
+        assert_eq!(err, "", "every relay answered, and no other was asked");
         // The first relay: once for the user's own, then again while it gave
         // someone new; the second, until each was at five or none was left.
         let first_asked = first_asked.lock().unwrap().clone();
@@ -1956,6 +1997,7 @@ mod tests {
                 30,
                 NOW,
                 json!([
+                    ["r", format!("ws://{NODE}.fips")],
                     ["r", "wss://mine.example", "write"],
                     ["r", "wss://Mine.Example/"],
                     ["r", "wss://read.example", "read"],
@@ -2019,6 +2061,83 @@ mod tests {
             println!("{}: {:?}", npub_of(operator), distances.get(operator));
         }
         println!("in {:?}", started.elapsed());
+    }
+
+    /// A relay asked by `second_round`, as a closure: of each filter, the
+    /// newest of `kept` that match, as many as its limit; and what it was
+    /// asked, as (operator, authors, limit) of each filter.
+    #[allow(clippy::type_complexity)]
+    fn kept_by(kept: Vec<ContactList>) -> impl FnMut(&[Value]) -> (Vec<ContactList>, Vec<(String, usize, u64)>) {
+        move |filters: &[Value]| {
+            let mut given = Vec::new();
+            let mut asked = Vec::new();
+            for filter in filters {
+                let operator = filter["#p"][0].as_str().unwrap().to_string();
+                let authors: Vec<&str> =
+                    filter["authors"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+                let limit = filter["limit"].as_u64().unwrap();
+                let mut matching: Vec<&ContactList> = kept
+                    .iter()
+                    .filter(|list| {
+                        authors.contains(&list.author.as_str())
+                            && list.tags.iter().any(|tag| tag[0] == "p" && tag[1] == operator)
+                    })
+                    .collect();
+                matching.sort_by_key(|list| std::cmp::Reverse(list.created_at));
+                given.extend(matching.into_iter().take(limit as usize).cloned());
+                asked.push((operator, authors.len(), limit));
+            }
+            (given, asked)
+        }
+    }
+
+    fn list_by(author: u8, at: u64, keys: &[u8]) -> ContactList {
+        let tags = keys.iter().map(|key| vec!["p".to_string(), hex(&key_of(*key))]).collect();
+        ContactList {
+            id: format!("{author:02x}{at:062x}"),
+            author: hex(&key_of(author)),
+            created_at: at,
+            kind: 3,
+            tags,
+        }
+    }
+
+    #[test]
+    fn a_relay_is_asked_past_the_old_lists_it_keeps() {
+        // The user (30) follows 31, 32 and 33. 31's newest list, at hand,
+        // follows another (6); the relay keeps five older ones of 31 that
+        // follow the operator (5), and 32's and 33's, which do.
+        let (me, operator) = (hex(&key_of(30)), hex(&key_of(5)));
+        let mut lists = vec![list_by(30, NOW, &[31, 32, 33]), list_by(31, NOW, &[6])];
+        let mut kept: Vec<ContactList> = (1..=5).map(|n| list_by(31, NOW - n, &[5])).collect();
+        kept.push(list_by(32, NOW - 100, &[5]));
+        kept.push(list_by(33, NOW - 100, &[5]));
+        let mut relay = kept_by(kept);
+        let mut asked = Vec::new();
+        let failed = second_round(&me, &[&operator], &mut lists, 1, &mut |_, filters| {
+            let (given, filters) = relay(filters);
+            asked.push(filters);
+            Ok(given)
+        });
+        assert!(failed.is_empty());
+        assert_eq!(follows::distance(&me, &lists, &operator), Some(Distance { by_you: false, by_your_follows: 2 }));
+        // 31's old lists fill the first answer; then 32's and 33's; then
+        // nobody is left to ask about.
+        assert_eq!(asked, [vec![(operator.clone(), 3, 5)], vec![(operator, 2, 5)]]);
+    }
+
+    #[test]
+    fn a_relay_that_fails_is_left_for_the_next() {
+        let (me, operator) = (hex(&key_of(30)), hex(&key_of(5)));
+        let mut lists = vec![list_by(30, NOW, &[31, 32])];
+        let mut second = kept_by(vec![list_by(31, NOW, &[5]), list_by(32, NOW, &[5])]);
+        let failed = second_round(&me, &[&operator], &mut lists, 3, &mut |relay, filters| match relay {
+            0 => Err("it refused: no".into()),
+            1 => Ok(second(filters).0),
+            _ => panic!("nobody is left to ask about: the third is not asked"),
+        });
+        assert_eq!(failed, [(0, "it refused: no".to_string())]);
+        assert_eq!(follows::distance(&me, &lists, &operator), Some(Distance { by_you: false, by_your_follows: 2 }));
     }
 
     #[test]

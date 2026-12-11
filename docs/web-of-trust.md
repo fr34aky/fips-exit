@@ -268,23 +268,27 @@ anyone, so the follows of an operator it merely names say nothing):
 
 1. The user's contact list (kind 3) and relay list (kind 10002, NIP-65):
    `authors [me]`. Asked at once of the public relays that answered for
-   the adverts, then of the user's own relays (those of their newest
-   relay list, for reading or writing, six at most); not of the relay on
-   the mesh, which holds neither.
+   the adverts, then of the user's own relays (the public ones of their
+   newest relay list, for reading or writing, six at most); not of the
+   relay on the mesh, which holds neither.
 2. The contact lists of the people the user follows that name a
    confirmed operator, one relay at a time, the user's own first (they
    hold whom the user follows already): a filter for each operator not
-   yet at five, `kinds [3]`, `authors` the people followed less those
-   already counted for that operator (in pieces of up to 1000), `#p` the
+   yet at five, `kinds [3]`, `authors` the people followed less those of
+   whom a list that names that operator is at hand already (counted, or
+   with a newer list that does not name them: a relay that keeps older
+   lists would give that one again), in pieces of up to 1000, `#p` the
    operator, `limit` as many as are still to be counted. As many filters
    go into one question as hold 1000 authors in all, and ten at most; the
    questions of one relay go over one connection. A relay is asked again
    while it gives someone new for an operator still short of five, since
    five lists can be fewer authors (snort keeps several of one); then the
    next relay, until every operator has five or no relay is left. Each
-   relay has the ten seconds `find` gives it for the adverts; one that
-   runs out of them, or refuses, counts as not asked. A user who is the
-   operator is that, and nothing more is asked about them.
+   relay has the ten seconds `find` gives it for the adverts, and the
+   round thirty in all; one that runs out of them, or refuses, counts as
+   not asked. A user who is the operator is that, and nothing more is
+   asked about them. The operators of the first 100 exits are asked about,
+   and how many more there were is said.
 
 Of each author, only the newest contact list counts. Every match is that
 author's whole contact list, so the cap is what keeps a search for a

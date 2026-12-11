@@ -1,5 +1,5 @@
 {
- "about": "Follow distance (docs/web-of-trust.md, phase 2): the cases payd/proto's follows module, and every client that reckons it, is held to. What each case expects was written out case by case, not produced by an implementation. A case is the user's key ('me'), the operators asked about, and contact lists as a client took them from relays, their id and signature already checked (keys and ids in lower-case hex; a key here is one digit 64 times). 'distance' is, for each operator, whether the user follows them or is them ('by_you') and how many of the people the user follows do (up to 5, which means 5 or more), or null where the user's own contact list is not among the lists; a user who is the operator is that, and nothing more is counted. 'to_ask' is what the second round still asks: for each operator other than the user with fewer than 5 counted, the people the user follows that are not counted for them, and how many lists are still to be counted.",
+ "about": "Follow distance (docs/web-of-trust.md, phase 2): the cases payd/proto's follows module, and every client that reckons it, is held to. What each case expects was written out case by case, not produced by an implementation. A case is the user's key ('me'), the operators asked about, and contact lists as a client took them from relays, their id and signature already checked (keys and ids in lower-case hex; a key here is one digit 64 times). 'distance' is, for each operator, whether the user follows them or is them ('by_you') and how many of the people the user follows do (up to 5, which means 5 or more), or null where the user's own contact list is not among the lists; a user who is the operator is that, and nothing more is counted. 'to_ask' is what the second round still asks: for each operator other than the user with fewer than 5 counted, the people the user follows of whom no contact list among the lists names the operator, and how many lists are still to be counted.",
  "cases": [
   {
    "case": "the user follows the operator, and so does one they follow",
@@ -56,18 +56,18 @@
    "to_ask": [{"operator": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "authors": ["5555555555555555555555555555555555555555555555555555555555555555"], "limit": 1}]
   },
   {
-   "case": "only each author's newest list counts: an unfollow, and a follow",
+   "case": "only each author's newest list counts: an unfollow, and a follow; one whose list naming the operator is at hand is not asked about again",
    "me": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
    "operators": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
    "lists": [
-    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"], ["p", "2222222222222222222222222222222222222222222222222222222222222222"]]},
+    {"id": "0000000000000000000000000000000000000000000000000000000000000064", "author": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "created_at": 100, "kind": 3, "tags": [["p", "1111111111111111111111111111111111111111111111111111111111111111"], ["p", "2222222222222222222222222222222222222222222222222222222222222222"], ["p", "3333333333333333333333333333333333333333333333333333333333333333"]]},
     {"id": "0000000000000000000000000000000000000000000000000000000000000050", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 80, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]},
     {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "1111111111111111111111111111111111111111111111111111111111111111", "created_at": 90, "kind": 3, "tags": []},
     {"id": "0000000000000000000000000000000000000000000000000000000000000050", "author": "2222222222222222222222222222222222222222222222222222222222222222", "created_at": 80, "kind": 3, "tags": []},
     {"id": "000000000000000000000000000000000000000000000000000000000000005a", "author": "2222222222222222222222222222222222222222222222222222222222222222", "created_at": 90, "kind": 3, "tags": [["p", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]]}
    ],
    "distance": [{"by_you": false, "by_your_follows": 1}],
-   "to_ask": [{"operator": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "authors": ["1111111111111111111111111111111111111111111111111111111111111111"], "limit": 4}]
+   "to_ask": [{"operator": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "authors": ["3333333333333333333333333333333333333333333333333333333333333333"], "limit": 4}]
   },
   {
    "case": "the user's own newest list says whom they follow",

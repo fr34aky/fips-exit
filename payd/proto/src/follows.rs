@@ -7,12 +7,12 @@
 //! (`authors [me]`). Then, one relay at a time, the contact lists of the
 //! people the user follows that name a confirmed operator: one filter for
 //! each operator not yet at [`MAX_COUNTED`], `kinds [3]`, `#p [operator]`,
-//! `limit` [`MAX_COUNTED`], and as `authors` those the user follows that are
-//! not yet counted for that operator, in pieces of [`MAX_AUTHORS`]
-//! ([`to_ask`]). A relay is asked again while it gives someone new for an
-//! operator still short; then the next. Every match is its author's whole
-//! contact list, so the cap is what keeps a well-known operator from
-//! costing megabytes.
+//! `limit` as many as are still to be counted, and as `authors` those the
+//! user follows of whom no list that names the operator is at hand yet, in
+//! pieces of [`MAX_AUTHORS`] ([`to_ask`]). A relay is asked again while it
+//! gives someone new for an operator still short; then the next. Every
+//! match is its author's whole contact list, so the cap is what keeps a
+//! well-known operator from costing megabytes.
 //!
 //! What is shown is counted ([`distance`]):
 //!
@@ -28,9 +28,13 @@
 //!
 //! A follow says interest, not trust: hence counts, and never a word like
 //! *trusted*. It can miss (a list on a relay that was not asked), not
-//! invent: a relay can hold events back but not forge them.
+//! invent: a relay can hold events back but not forge them. Almost: a relay
+//! that keeps older contact lists (snort does) can give one that names the
+//! operator while the author's newer one, which does not, is never asked
+//! for (it does not match `#p`), and an unfollow then still counts. To ask
+//! for each counted author's newest list as well would cost as much again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A contact list: NIP-02.
 pub const CONTACTS_KIND: u64 = 3;
@@ -83,17 +87,23 @@ fn is_key(text: &str) -> bool {
 /// The keys a contact list follows: its `p` tags' keys, those in lower-case
 /// hex, each once, in the order the list has them.
 pub fn followed(tags: &[Vec<String>]) -> Vec<&str> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut keys: Vec<&str> = Vec::new();
     for tag in tags {
         if let [name, key, ..] = tag.as_slice()
             && name == "p"
             && is_key(key)
-            && !keys.contains(&key.as_str())
+            && seen.insert(key)
         {
             keys.push(key);
         }
     }
     keys
+}
+
+/// Whether a contact list's tags follow `key`, a key in lower-case hex.
+fn follows_key(tags: &[Vec<String>], key: &str) -> bool {
+    tags.iter().any(|tag| matches!(tag.as_slice(), [name, followed, ..] if name == "p" && followed == key))
 }
 
 /// Of each author, the newest of their contact lists among `lists`; other
@@ -118,7 +128,7 @@ fn counted<'a>(me: &str, follows: &[&'a str], newest: &BTreeMap<&str, &ContactLi
         .iter()
         .copied()
         .filter(|author| *author != me && *author != operator)
-        .filter(|author| newest.get(author).is_some_and(|list| followed(&list.tags).contains(&operator)))
+        .filter(|author| newest.get(author).is_some_and(|list| follows_key(&list.tags, operator)))
         .collect()
 }
 
@@ -126,23 +136,36 @@ fn counted<'a>(me: &str, follows: &[&'a str], newest: &BTreeMap<&str, &ContactLi
 /// contact list is not among them, since whom they follow is then not
 /// known; but the user who is the operator is that, and nothing more.
 pub fn distance(me: &str, lists: &[ContactList], operator: &str) -> Option<Distance> {
-    if me == operator {
-        return Some(Distance { by_you: true, by_your_follows: 0 });
-    }
+    distances(me, lists, &[operator]).pop().flatten()
+}
+
+/// [`distance`] of each of `operators`, in their order.
+pub fn distances(me: &str, lists: &[ContactList], operators: &[&str]) -> Vec<Option<Distance>> {
     let newest = newest(lists);
-    let mine = newest.get(me)?;
-    let follows = followed(&mine.tags);
-    let by_you = follows.contains(&operator);
-    let found = counted(me, &follows, &newest, operator).len();
-    Some(Distance { by_you, by_your_follows: u8::try_from(found).unwrap_or(u8::MAX).min(MAX_COUNTED) })
+    let follows = newest.get(me).map(|mine| followed(&mine.tags));
+    operators
+        .iter()
+        .map(|operator| {
+            if me == *operator {
+                return Some(Distance { by_you: true, by_your_follows: 0 });
+            }
+            let follows = follows.as_ref()?;
+            let by_you = follows.contains(operator);
+            let found = counted(me, follows, &newest, operator).len();
+            Some(Distance { by_you, by_your_follows: u8::try_from(found).unwrap_or(u8::MAX).min(MAX_COUNTED) })
+        })
+        .collect()
 }
 
 /// What the second round is still to ask, given `lists`: for each of
 /// `operators` (each once, and not `me`) with fewer than [`MAX_COUNTED`] of
-/// the people `me` follows counted, those people that are not, in pieces of
-/// [`MAX_AUTHORS`], and as many lists as are still to be counted. Nothing
-/// where the user's own list is not among `lists`, or nobody is left to ask
-/// about.
+/// the people `me` follows counted, those people of whom `lists` has no
+/// contact list that names the operator, in pieces of [`MAX_AUTHORS`], and
+/// as many lists as are still to be counted. One of whom such a list is at
+/// hand is counted, or has a newer list that does not name the operator: a
+/// relay that keeps older lists would give that one again, in the place of
+/// someone not asked about yet. Nothing where the user's own list is not
+/// among `lists`, or nobody is left to ask about.
 pub fn to_ask(me: &str, lists: &[ContactList], operators: &[&str]) -> Vec<Ask> {
     let newest = newest(lists);
     let Some(mine) = newest.get(me) else { return Vec::new() };
@@ -158,10 +181,15 @@ pub fn to_ask(me: &str, lists: &[ContactList], operators: &[&str]) -> Vec<Ask> {
         if found.len() >= usize::from(MAX_COUNTED) {
             continue;
         }
+        let named: BTreeSet<&str> = lists
+            .iter()
+            .filter(|list| list.kind == CONTACTS_KIND && follows_key(&list.tags, operator))
+            .map(|list| list.author.as_str())
+            .collect();
         let left: Vec<&str> = follows
             .iter()
             .copied()
-            .filter(|author| *author != me && *author != operator && !found.contains(author))
+            .filter(|author| *author != me && *author != operator && !named.contains(author))
             .collect();
         let limit = MAX_COUNTED - u8::try_from(found.len()).unwrap_or(MAX_COUNTED);
         for piece in left.chunks(MAX_AUTHORS) {

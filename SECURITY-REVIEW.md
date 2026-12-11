@@ -415,14 +415,16 @@ IPv4 address derived from the client's fips address.
     user's alone) are asked only where an npub was given, and only about
     confirmed operators. Its contact list and relay list (NIP-65) are
     asked of the public relays that answered (never of the relay on the
-    mesh), then of six of its own relays at most, from its newest relay
-    list and held to the rules of `--relays` (TLS, or the mesh at the
-    npub's address); then, of one relay after another, the contact lists
+    mesh), then of six of its own relays at most, the public ones of its
+    newest relay list (TLS, as `--relays` names them); then, of one relay
+    after another, the contact lists
     of the people it follows that name an operator: 1000 authors at most
     in one question and ten filters, each limited to the lists still to be
-    counted (five an operator), over one connection with ten seconds in
-    all. Messages of 1 MiB at most; no more events are read than the
-    filters' limits add up to. An event counts as an advert does (id,
+    counted (five an operator), over one connection with ten seconds for
+    each relay and thirty for the round. Messages of 4 MiB at most, 16 MiB
+    in one question; no more events are read than the filters' limits add
+    up to. Of the first 100 exits' operators only; the counting is
+    linear in the lists' tags. An event counts as an advert does (id,
     signature), then only as its author's newest, and only from an author
     it was asked about; the reckoning is `fips_exit_proto::follows`, held
     to `vectors/follows.json`. A relay can leave lists out, or give an old

@@ -246,6 +246,10 @@ BLOCKED_V4 = [
     "10.0.0.0/8",       # private
     "100.64.0.0/10",    # carrier-grade NAT: the clients' own inner addresses
     "127.0.0.0/8",      # loopback
+    # Azure's WireServer, which serves the host it is asked from: Azure keeps
+    # it from the host's users by rules on what the host sends itself, which
+    # a forwarded packet never passes.
+    "168.63.129.16/32",
     "169.254.0.0/16",   # link-local
     "172.16.0.0/12",    # private
     "192.0.0.0/24",     # IETF protocol assignments

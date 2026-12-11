@@ -7,6 +7,13 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Fixed
+
+- Azure's WireServer, `168.63.129.16`, is refused as a destination: Azure
+  keeps it from a host's own users by rules on what the host sends itself,
+  which what the exit forwards never passes. `fips-exit-client` refuses
+  what comes from it, as from everything in the lists.
+
 ## [0.12.0] - 2026-12-11
 
 For fips-ui: what an exit does, said for a program to read. Each run of the

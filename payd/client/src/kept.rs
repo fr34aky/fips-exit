@@ -89,11 +89,44 @@ fn hold(dir: &Path) -> Result<Held, String> {
 const SEEN: &str = "seen";
 /// Exits noted at most: those listed last.
 const SEEN_KEPT: usize = 1000;
+/// The newest list of each operator `find` showed as running an exit, and
+/// when it last did (docs/reputation.md, phase 5): JSON, in [`Kept`]'s
+/// directory.
+#[cfg(feature = "find")]
+const OPERATORS: &str = "operators";
+/// Operators kept at most: those shown last, and every one that runs an exit
+/// in this node's own history besides.
+#[cfg(feature = "find")]
+const OPERATORS_KEPT: usize = 100;
 
 /// Where things are kept, if anywhere.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Kept {
     dir: Option<PathBuf>,
+}
+
+/// A kept list as [`Kept::lists`] reads one: written back into a list's tags
+/// and read as a relay's would be, so that what is kept is held to the same
+/// form.
+#[cfg(feature = "find")]
+fn known_of(value: &Value) -> Option<(crate::operators::Known, u64)> {
+    use fips_exit_proto::operator::{D_TAG, List, is_key};
+    let operator = value["operator"].as_str().filter(|key| is_key(key))?;
+    let id = value["id"].as_str().filter(|id| is_key(id))?;
+    let created_at = value["created_at"].as_u64()?;
+    let mut tags = vec![vec!["d".to_string(), D_TAG.to_string()]];
+    for name in ["name", "about"] {
+        let text = value[name].as_str()?;
+        if !text.is_empty() {
+            tags.push(vec![name.to_string(), text.to_string()]);
+        }
+    }
+    for exit in value["exits"].as_array()? {
+        tags.push(vec!["p".to_string(), exit.as_str()?.to_string()]);
+    }
+    let list = List::read(&tags, created_at, created_at)?;
+    let known = crate::operators::Known { operator: operator.to_string(), created_at, id: id.to_string(), list };
+    Some((known, value["shown"].as_u64()?))
 }
 
 impl Kept {
@@ -243,6 +276,88 @@ impl Kept {
             failed(&file, e)
         })?;
         Ok(firsts)
+    }
+
+    /// The operators' lists kept: each one as it was when kept, and when
+    /// its operator was last shown as running an exit. One that is not in
+    /// its form is passed over. Nothing kept, nothing said; a file that is
+    /// there and cannot be read is said.
+    #[cfg(feature = "find")]
+    pub fn lists(&self) -> Result<Vec<(crate::operators::Known, u64)>, String> {
+        let Some(dir) = self.dir.as_ref() else { return Ok(Vec::new()) };
+        let file = dir.join(OPERATORS);
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        };
+        let kept: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("{} is not what this program keeps ({e})", file.display()))?;
+        Ok(kept["lists"].as_array().map(|lists| lists.iter().filter_map(known_of).collect()).unwrap_or_default())
+    }
+
+    /// Keep `lists`, which hold, where each is newer than what is kept of its
+    /// operator: of the operators kept already, and of those in `shown`,
+    /// which `find` showed as running an exit at `now`. Then the 100 shown
+    /// last, and every one `used` says runs an exit in this node's own
+    /// history.
+    #[cfg(feature = "find")]
+    pub fn keep_lists(
+        &self,
+        lists: &[&crate::operators::Known],
+        shown: &[&str],
+        used: &dyn Fn(&crate::operators::Known) -> bool,
+        now: u64,
+    ) -> Result<(), String> {
+        let Some(dir) = self.dir.as_ref() else { return Ok(()) };
+        let file = dir.join(OPERATORS);
+        let failed = |what: &Path, e: std::io::Error| format!("{}: {e}", what.display());
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| failed(dir, e))?;
+        let _held = hold(dir)?;
+        let mut kept: HashMap<String, (crate::operators::Known, u64)> =
+            self.lists()?.into_iter().map(|(known, shown)| (known.operator.clone(), (known, shown))).collect();
+        for known in lists {
+            match kept.get_mut(&known.operator) {
+                Some((was, _)) if known.newer(was) => *was = (*known).clone(),
+                Some(_) => {}
+                None if shown.contains(&known.operator.as_str()) => {
+                    kept.insert(known.operator.clone(), ((*known).clone(), now));
+                }
+                None => {}
+            }
+        }
+        for operator in shown {
+            if let Some((_, when)) = kept.get_mut(*operator) {
+                *when = now;
+            }
+        }
+        let (mut used, mut rest): (Vec<_>, Vec<_>) = kept.into_values().partition(|(known, _)| used(known));
+        rest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.operator.cmp(&b.0.operator)));
+        rest.truncate(OPERATORS_KEPT.saturating_sub(used.len()));
+        used.append(&mut rest);
+        used.sort_by(|a, b| a.0.operator.cmp(&b.0.operator));
+        let lists: Vec<Value> = used
+            .iter()
+            .map(|(known, shown)| {
+                json!({
+                    "operator": known.operator, "created_at": known.created_at, "id": known.id,
+                    "name": known.list.name, "about": known.list.about, "exits": known.list.exits, "shown": shown,
+                })
+            })
+            .collect();
+        let text = format!("{}\n", json!({ "lists": lists }));
+        let new = dir.join(format!(".{OPERATORS}.{}", std::process::id()));
+        let written = (|| {
+            let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+            out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            out.write_all(text.as_bytes())?;
+            out.sync_all()?;
+            std::fs::rename(&new, &file)
+        })();
+        written.map_err(|e| {
+            let _ = std::fs::remove_file(&new);
+            failed(&file, e)
+        })
     }
 
     /// Keep `key` as the key of `package` at `npub`, and have that package
@@ -484,6 +599,78 @@ mod tests {
         assert!(!text.contains("junk") && !text.contains("nsec1") && !text.contains("npub1n1 "), "{text}");
         // Nowhere to keep it: nothing said.
         assert!(Kept::at(None, &|_| None).seen(&["npub1a"], 1).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "find")]
+    #[test]
+    fn the_operators_lists_are_kept_newest_first_and_those_used_for_good() {
+        use crate::operators::Known;
+        use fips_exit_proto::operator::List;
+        let known = |n: usize, created_at: u64, exits: &[&str]| Known {
+            operator: format!("{n:064x}"),
+            created_at,
+            id: "11".repeat(32),
+            list: List {
+                name: format!("Operator {n}"),
+                about: String::new(),
+                exits: exits.iter().map(|e| e.to_string()).collect(),
+            },
+        };
+        let dir = scratch("operators");
+        let kept = Kept::at(Some(dir.to_str().unwrap()), &|_| None);
+        let (exit, used_exit) = ("0a".repeat(32), "0b".repeat(32));
+        let never = |_: &Known| false;
+        // Shown, kept; given but never shown, not.
+        let (one, two) = (known(1, 100, &[&exit]), known(2, 100, &[&exit]));
+        kept.keep_lists(&[&one, &two], &[&one.operator], &never, 1000).unwrap();
+        assert_eq!(kept.lists().unwrap(), vec![(one.clone(), 1000)]);
+        assert_eq!(std::fs::metadata(dir.join(OPERATORS)).unwrap().permissions().mode() & 0o777, 0o600);
+        // Newer replaces, kept or not shown now; older does not; when it was
+        // shown stays.
+        let newer = known(1, 200, &[]);
+        kept.keep_lists(&[&newer], &[], &never, 2000).unwrap();
+        assert_eq!(kept.lists().unwrap(), vec![(newer.clone(), 1000)]);
+        kept.keep_lists(&[&one], &[&one.operator], &never, 3000).unwrap();
+        assert_eq!(kept.lists().unwrap(), vec![(newer.clone(), 3000)]);
+        // Past the most kept, those shown longest ago go, but never one that
+        // runs an exit this node used.
+        let runs_used = |k: &Known| k.list.exits.contains(&used_exit);
+        let used = known(0, 100, &[&used_exit]);
+        kept.keep_lists(&[&used], &[&used.operator], &runs_used, 10).unwrap();
+        let many: Vec<Known> = (2..=OPERATORS_KEPT + 1).map(|n| known(n, 100, &[&exit])).collect();
+        for (i, k) in many.iter().enumerate() {
+            kept.keep_lists(&[k], &[&k.operator], &runs_used, 5000 + i as u64).unwrap();
+        }
+        let lists = kept.lists().unwrap();
+        assert_eq!(lists.len(), OPERATORS_KEPT);
+        let operators: Vec<&str> = lists.iter().map(|(k, _)| k.operator.as_str()).collect();
+        assert!(operators.contains(&used.operator.as_str()), "used, and shown longest ago, kept");
+        assert!(!operators.contains(&newer.operator.as_str()) && !operators.contains(&many[0].operator.as_str()));
+        // A kept list out of its form is passed over; a file that is not
+        // JSON is said.
+        std::fs::write(
+            dir.join(OPERATORS),
+            json!({ "lists": [
+                { "operator": "0A".repeat(32), "created_at": 1, "id": "11".repeat(32), "name": "", "about": "",
+                  "exits": [], "shown": 1 },
+                { "operator": "0a".repeat(32), "created_at": 1, "id": "11".repeat(32), "name": "", "about": "",
+                  "exits": ["not a key"], "shown": 1 },
+                { "operator": "0a".repeat(32), "created_at": 1, "id": "11".repeat(32), "name": "", "about": "",
+                  "exits": [exit], "shown": 1 },
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(kept.lists().unwrap().len(), 1);
+        std::fs::write(dir.join(OPERATORS), "not json").unwrap();
+        assert!(kept.lists().is_err());
+        assert!(kept.keep_lists(&[&one], &[&one.operator], &never, 1).is_err(), "not written over");
+        assert_eq!(std::fs::read_to_string(dir.join(OPERATORS)).unwrap(), "not json");
+        // Nowhere to keep them: nothing.
+        let nowhere = Kept::at(None, &|_| None);
+        assert_eq!(nowhere.lists().unwrap(), vec![]);
+        assert!(nowhere.keep_lists(&[&one], &[&one.operator], &never, 1).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

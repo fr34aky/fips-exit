@@ -108,14 +108,16 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
   join    <exit>                     put this node into the package the key opens
   remove  <exit> <member>...         take members (npubs, or fips addresses) out of it
   leave   <exit>                     take this node out of the package it is in
-  find    [--country CC] [--free | --paid] [--relays \"<url> ...\"] [--no-lan] [--history <file>] [--json]
+  find    [--country CC] [--free | --paid] [--operator <npub>] [--relays \"<url> ...\"] [--no-lan]
+          [--history <file>] [--json]
                                      exits that advertise themselves on Nostr, asked of the relays exits
                                      publish to (a relay on the mesh, and six public ones), or of those
                                      named (`default` among them stands for that list); and those that
                                      announce themselves on this network (mDNS), but with --no-lan. Each
                                      with what this node's own sessions through it say, from
                                      fips-exit-client's history (HISTORY in its config, or --history):
-                                     worked for you first, avoid last
+                                     worked for you first, avoid last; and the organization that runs
+                                     it, where its own list names the exit too (--operator: only its)
 
   <exit> left out: the exit fips-exit-client goes through (EXIT in /etc/fips-exit/client.conf), but for remove
 ";
@@ -211,8 +213,9 @@ impl From<Failed> for Stop {
 }
 
 /// The flags there are, and whether each takes a value.
-const FLAGS: [(&str, bool); 24] = [
+const FLAGS: [(&str, bool); 25] = [
     ("--country", true),
+    ("--operator", true),
     ("--history", true),
     ("--no-lan", false),
     ("--relays", true),
@@ -346,7 +349,17 @@ impl Asked {
             }
             #[cfg(feature = "find")]
             "find" => {
-                let flags = ["--country", "--free", "--paid", "--relays", "--no-lan", "--history", "--state", "--json"];
+                let flags = [
+                    "--country",
+                    "--free",
+                    "--paid",
+                    "--operator",
+                    "--relays",
+                    "--no-lan",
+                    "--history",
+                    "--state",
+                    "--json",
+                ];
                 if let Some(odd) = self.flags.keys().find(|flag| !flags.contains(flag)) {
                     return Err(Stop::Usage(format!("find takes no {odd}")));
                 }
@@ -358,6 +371,9 @@ impl Asked {
                 }
                 if self.value("--country").is_some_and(|code| !find::country_ok(code)) {
                     return usage("--country: a country's two letters, as ISO 3166-1 has them (DE, IE, ...)");
+                }
+                if self.value("--operator").is_some_and(|npub| identity::npub_key(npub).is_none()) {
+                    return usage("--operator: the npub of the organization that runs the exits");
                 }
             }
             #[cfg(not(feature = "find"))]
@@ -411,6 +427,8 @@ macro_rules! note {
 mod channel;
 #[cfg(feature = "find")]
 pub mod find;
+#[cfg(feature = "find")]
+pub mod operators;
 
 /// Run what `args` ask for (without the program's own name). How it ended.
 pub fn run(args: &[String], around: &mut Around) -> u8 {

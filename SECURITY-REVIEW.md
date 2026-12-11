@@ -156,7 +156,12 @@ IPv4 address derived from the client's fips address.
    `/etc/avahi/services/fips-exit.service` (0644, written whole and renamed
    into place, its text XML-escaped), which Avahi announces; nothing is read
    back. It takes the file away when the setting is off or the exit is not
-   running, and writes nothing else there.
+   running, and writes nothing else there. Each publishing run keeps what it
+   did in `/var/lib/fips-exit/advert.json` (0644, written whole and renamed
+   into place): the advert's id, `access` and expiry, each relay's answer
+   (cut, as printed), the operator's newest list's name, note, date and
+   whether it names the exit. All of it is public already; a relay's words
+   in it are data, for a program that shows them to escape.
 8. **Requests to the payment service.** Anyone on the mesh may connect to
    `PAY_PORT` in paid mode; the firewalls are opened for that. A peer whose
    address is not a fips address is closed at once. A request must name

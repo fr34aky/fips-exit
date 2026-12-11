@@ -181,7 +181,10 @@ newest list is read against `operator.json`, said to name the exit or not,
 and carried to the relays that lack it or have an older one, never one
 that does not hold; a relay that cannot be reached, `advert show`, and an
 `OPERATOR` that is no npub are said; and what 0.8.0's operator setting
-left is said until it is gone. Beside it, `test/test_relay.py` runs the
+left is said until it is gone. What each run did is kept in its
+`advert.json`, readable by anyone, a failing run's reason too, and `show`
+keeps nothing; `status`, `accounts`, `wallet`, `orders` and `packages` say
+with `--json` what their tables say, and only they take it. Beside it, `test/test_relay.py` runs the
 relay on the mesh's write policy as strfry runs it, a line of JSON in and
 out for each event: adverts and lists taken in their form and refused out
 of it, with a reason; a list older than one pruned refused, and that one

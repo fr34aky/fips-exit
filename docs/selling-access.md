@@ -97,8 +97,10 @@ sudo systemctl enable --now fips-exit-payd
 - In paid mode `fips-exit up` opens that port in fips's firewall and in ufw,
   to this node's address, for the whole mesh, while the service listens
   there, and only then: nothing else that listens on the port is to be
-  reached. The service's unit runs `up` when it starts and stops, so the
-  port follows it. `status` says whether it answers.
+  reached. The service is the process systemd runs for its unit (its
+  `MainPID`), whatever another process calls itself; without systemd the
+  port stays closed. The service's unit runs `up` when it starts and
+  stops, so the port follows it. `status` says whether it answers.
 - The service reads the config when it starts: restart it after a change.
   With `ACCESS` other than `paid` it says so and stops.
 - Only so much at a time: 64 connections, 8 from one address, a header of

@@ -42,14 +42,25 @@ The second runs the daemon and the script against the real kernel, without
 root and without fips: network namespaces stand in for two clients, the
 exit and the internet, and a 1280-byte link stands in for the mesh. It
 checks both families, NAT, full-size packets in both directions, TCP, the
-binding of a client to its addresses, isolation, removal and teardown. A
+binding of a client to its addresses, isolation (the uplink's own networks
+among it, where their addresses are public: a LAN on a global IPv6 prefix
+and another network of its /56, a public IPv4 network beside the exit, a
+prefix the link has by its route alone, and one the uplink gets and gives
+up while the exit runs; and an uplink that is a VPN, with the internet
+routed out of it without a gateway, still carries), that the exit's fips
+address hears the mesh and the host alone (a neighbour on the uplink that
+sends there as a client is neither carried, answered nor heard, with the
+exit's table and by the daemon alone, and `up` without the address leaves
+the table as it was), removal and teardown. A
 third client is `fips-exit-client`: its daemon in the node's namespace and
 `up` making the namespace its programs run in. It checks that only the
 tunnel is there, both families, full-size packets both ways (IPv6 from the
 client among them, which `ip6tnl` cannot send), that nothing goes from
 another address or fips's port, names through the relay for a program
 started with `run`, that packets made by the exit to pass for a LAN host or
-a mesh node are refused and that nothing unasked reaches a program, SIGHUP,
+a mesh node are refused and that nothing unasked reaches a program, that
+the node's LAN cannot send as the exit, that the tunnel and names work
+again when fips0 is made again at the exit and at the node, SIGHUP,
 `status`, `use` (by address and by npub, and refusing this node itself),
 `check` at the exit and at a node that carries nothing, that a change of
 exit ends a session in the history, reached or not, and that the session
@@ -77,7 +88,9 @@ leaves; `LAN_ACCESS`, set by a reload, lets it reach the second network;
 with `KILL_SWITCH=off` it uses the router's own connection meanwhile; and
 `down` leaves a rule of someone else's. Then
 the same exit with `ACCESS=paid`, behind a stand-in for fips's firewall: no
-node without an account is carried, two members share an account counted to
+node without an account is carried, the payment service's port is opened
+for the process systemd says is the service (a stand-in for `systemctl`
+says it) and not for one that only calls itself so, two members share an account counted to
 the byte and are cut off at the grant, a member reaches the internet and
 neither the uplink's LAN nor port 25, the payment service tells a node that
 is no client what the exit costs and who it is, a node that is nobody's buys
@@ -199,7 +212,11 @@ systemd-resolved, and with no fips of its own: the BPF program that
 `fips-exit-client mark-fips` attaches to fips's unit marks every socket of
 a stand-in unit from its creation, beside systemd's own programs and again
 after a restart, and no other unit's; the whole machine's check finds the
-mark there, and finds a fips outside its unit; without the mark the unit
+mark there, and finds a fips outside its unit with root's privilege or
+the network's (run as root, setuid, with capabilities), but not what a
+user can start called fips (a copy of another program, a setuid program
+by a link of that name, a copy in a user namespace of its own) nor
+another program root calls so; without the mark the unit
 does not start; and systemd-resolved sends the machine's names to the
 relay as `up` sets it up, its settings put back afterwards.
 

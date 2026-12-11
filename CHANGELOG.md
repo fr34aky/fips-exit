@@ -7,6 +7,38 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-11
+
+Who runs an exit: the operator signs, with their own Nostr key, that they
+run the exit until a date, and each advert carries their signature.
+`fips-exit-pay find` (0.5.0) shows the exit as *run by* them,
+*confirmed until* that date; fips2go does not show it yet. Phase 1 of the [Web of
+Trust](https://github.com/fr34aky/fips-exit/blob/v0.8.0/docs/web-of-trust.md).
+
+To name yourself, on the exit: install 0.8.0 (an exit whose payment
+service takes channels runs `./install.sh channels` from a checkout of
+`v0.8.0`, since the release's has none). Then `sudo fips-exit operator >
+event.json`, sign it with your own key, and `sudo fips-exit operator
+signed.json`. To sign with Amber: `fips-exit-pay sign event.json >
+signed.json` draws a QR code to scan. `./install.sh` on an exit does not
+install `fips-exit-pay`: run it from the unpacked release
+(`./fips-exit-pay sign …`), install it with `./install.sh client`, or
+copy `event.json` to a computer that has `fips-exit-pay` 0.5.0. nak, a
+NIP-46 bunker or a browser extension sign it as well. The
+exit must be advertised (`ADVERT_RELAYS` or `ADVERT_MDNS`, with its
+timer): the next advert names you. Sign again before the date; from 30
+days before it, each advert run says so. [Who runs
+it](https://github.com/fr34aky/fips-exit/blob/v0.8.0/docs/being-found.md#who-runs-it).
+
+To see it, on a client: install 0.8.0 (a node installed with payment
+channels runs `./install.sh client channels` from a checkout of
+`v0.8.0`), or its OpenWrt package. Older clients pass over the tag.
+
+The daemons (`fips-exitd`, `fips-exit-client`) and the payment service
+(`fips-exit-payd`, 0.1.0 of its own) do what they did; the daemons'
+versions move with the release. What changed is the `fips-exit` script
+and `fips-exit-pay`.
+
 ### Added
 
 - **Who runs an exit.** The operator signs, with their own Nostr key and
@@ -21,12 +53,14 @@ its version, and that section becomes the release's notes
   shows *operator not confirmed*, without the key it names. `--json`
   gives `operator`, `operator_name`, `operator_until` and
   `operator_confirmed`. Older clients pass over the tag. Phase 1 of the
-  [Web of Trust](docs/web-of-trust.md). [Who runs
-  it](docs/being-found.md#who-runs-it).
-- **Signing it with Amber.** `fips-exit-pay sign <file>` draws the event
-  `fips-exit operator` printed as a `nostrconnect://` QR code: Amber, or
-  another signer on a phone that reads such links (NIP-46), scans it,
-  names its key and signs; the signed event is written out, checked, for
+  [Web of Trust](https://github.com/fr34aky/fips-exit/blob/v0.8.0/docs/web-of-trust.md).
+  [Who runs
+  it](https://github.com/fr34aky/fips-exit/blob/v0.8.0/docs/being-found.md#who-runs-it).
+- **Signing it with Amber.** `fips-exit-pay sign <file>`, given the
+  event `fips-exit operator` printed, draws a `nostrconnect://` link as a
+  QR code in the terminal: Amber, or another signer on a phone that reads
+  such links (NIP-46), scans it and names its key, and is then asked to
+  sign the event; the signed event is written out, checked, for
   `sudo fips-exit operator <file>`. The two meet at relay.primal.net and
   relay.snort.social (`--relays` names others), encrypted to each other
   (NIP-44).
@@ -314,7 +348,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.8.0
 [0.7.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.7.0
 [0.6.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.6.0
 [0.5.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.5.0

@@ -104,7 +104,7 @@ has the rest.
 | [Testing](docs/testing.md) | what the tests check, and what they need |
 | [Design of paid exits](docs/paid-exit.md) | the design, its phases and its open questions |
 | [Design of the client](docs/client.md) | a client for Linux, OpenWrt, FreeBSD and macOS: chosen programs, the whole machine, or a network behind a router; the design and its phases |
-| [Design of the reputation of exits](docs/reputation.md) | what a client learns of each exit it used, and shows where exits are found; what others could see, later |
+| [Design of the reputation of exits](docs/reputation.md) | what a client learns of each exit it used, and shows where exits are found; what others can see: buyers' reports of problems and the exit's proven age (proposed) |
 | [Design of the Web of Trust](docs/web-of-trust.md) | withdrawn: who runs an exit, and whether the user's own people know them; the reputation of exits replaces it |
 | [Security review](SECURITY-REVIEW.md) | trust boundaries, known gaps, deliberate choices |
 | [The Nostr mirror](docs/nostr-mirror.md) | the repository on ngit, keeping it in step, pull requests opened there |

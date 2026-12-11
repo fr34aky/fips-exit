@@ -249,6 +249,15 @@ without the exit knowing which purchase they came from.
   a report cannot be put into another.
 - **Kept** with the package's key, in `fips-exit-pay`'s state directory,
   for 90 days, or until they are used.
+- **Checked when given.** The client checks that its tokens were signed
+  with the keys of the period's certificate as the relays have it, not as
+  the payment service says: an exit could otherwise sign each buyer's
+  tokens with a key of its own, shown to that buyer alone, and know whose
+  every report is. Tokens signed with any other key count as none given.
+- **A payment channel is one purchase.** One report key for the channel;
+  tokens are given as each payment comes, in the denominations of that
+  payment; the default weight (below) rounds down what the channel paid in
+  all.
 - Cashu's own blind signatures do not fit: checking one in public gives
   the exit what it needs to match it to the purchase.
 
@@ -263,16 +272,23 @@ unix time divided by 2 592 000), the same for every exit.
   certificates are what its age is proven by (phase 4).
 - It is published on Nostr with the adverts, and the exit keeps all of
   its certificates and publishes the old ones again.
-- **One per period.** A different set of keys for each customer would tell
-  them apart. Two certificates of one exit for the same period, with
-  different keys, are proof that it tried, which anyone can show. A key of
-  an earlier period on a relay beside the current one is not, nor a report
-  made later with an earlier period's tokens.
-- **No tokens.** An exit that names no token keys, or sells without giving
-  tokens, cannot be reported. The client notes a purchase without tokens
-  in its own history, and `find` says *gives no tokens* of an exit whose
-  certificate names none, so that refusing them is not cheaper than
-  serving well.
+- **One set of keys per period.** A different set for each customer would
+  tell them apart. A certificate without keys may be followed, once, by one
+  with keys: a free exit that starts selling. Any other second certificate
+  for the same period is shown, by every client that sees both, as *changed
+  its token keys in this period*: it may be honest (keys lost, or replaced
+  after a leak), or an exit giving some buyers keys of their own, and a
+  buyer's report then hides only among those whose tokens were signed with
+  the same keys. An exit keeps its token keys with its fips key, so that
+  it does not lose them. A key of an earlier period on a relay beside the
+  current one is no such change, nor a report made later with an earlier
+  period's tokens.
+- **No tokens.** An exit that sells and names no token keys, or sells
+  without giving tokens, cannot be reported. The client notes a purchase
+  without tokens in its own history, and `find` says *gives no tokens* of
+  a paid exit whose certificate names none, so that refusing them is not
+  cheaper than serving well. A free exit sells nothing, and is not marked
+  so.
 
 ### Reports (phase 3)
 
@@ -285,14 +301,17 @@ unix time divided by 2 592 000), the same for every exit.
   - *advert wrong*: what it says of itself is not so, its country or its
     speed.
 
-  Nothing more: no time but the day, no measurements, nothing of the
-  client's. What makes a report count is its tokens, and details would
+  Nothing more: no time but the day (the event's `created_at` is the start
+  of the day, UTC, that the problem was on), no measurements, nothing of
+  the client's. What makes a report count is its tokens, and details would
   tell the exit whose it is.
-- **One purchase each.** A report carries the exit's npub, the problem,
-  and tokens of one purchase, and is a Nostr event signed with that
-  purchase's report key. Never the client's fips npub: it would cost an
-  attacker nothing (fips keys are free to make), cost an honest reporter
-  their privacy, and tell the exit who reported.
+- **One purchase each.** A report carries the exit's npub, the problem, and
+  tokens of one purchase, and is a Nostr event signed with that purchase's
+  report key. One report per report key: a later one replaces the earlier (a
+  replaceable event), so that one purchase cannot pass for several buyers by
+  spreading its tokens over several reports. Never the client's fips npub:
+  it would cost an attacker nothing (fips keys are free to make), cost an
+  honest reporter their privacy, and tell the exit who reported.
 - **Its weight is the sats its tokens are worth.** By default the client
   puts in tokens worth the largest power of ten not over the purchase's
   price (a purchase of 350 sat reports with 100; one of 5000, with 1000),
@@ -304,7 +323,8 @@ unix time divided by 2 592 000), the same for every exit.
   npub: only whoever made the report can put a name to it. It tells
   everyone that this person bought from that exit. Its weight is the
   report's; readers who follow the person see their name with it. Never
-  by default.
+  by default, and never with the node's own fips key, which is a Nostr key
+  too: the client refuses it, as the exit knows that npub.
 - **Sent later.** Between 2 and 26 hours after it is made, at random, to
   the relays exits publish to; not over the mesh's relay, where the
   sending node's npub is known, and not through the exit it is about. A
@@ -345,11 +365,16 @@ With `--json`, `reports` (`sat`, `count`, `by_problem`, `named`).
   proof and publishes it beside the certificate (NIP-03). The proof shows
   that the certificate, signed with the exit's key, existed no later than
   that block: nobody, the exit included, can make it older.
-- **Shown.** The first period with a proven certificate, and how many
-  periods since have one:
+- **Counted only in its period.** The period's number in a certificate is
+  the exit's to write, so a key made today could sign certificates for
+  years past and have them stamped today. A certificate counts only if the
+  block that proves it is no later than the end of the period it names
+  (a day more, for the calendars to reach a block).
+- **Shown.** The day of the block that proves the first certificate that
+  counts, and how many periods since have one:
 
   ```text
-    on Nostr since 2026-03 (proven), certified 9 of the 10 periods since
+    on Nostr since 2026-03-14 (proven), certified 9 of the 10 periods since
   ```
 
 - **What it stops:** an exit that sells and vanishes, and comes back under

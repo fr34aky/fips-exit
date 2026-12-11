@@ -7,6 +7,39 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-11
+
+Who runs an exit is taken out again. 0.8.0 let an operator name
+themselves, with their own Nostr key, in each advert of their exit. That
+ties a person's own identity, in public and for as long as anyone keeps
+copies of the adverts, to a machine that carries strangers' traffic. A
+reputation built on the exit's fips key alone, from anonymous but
+verifiable reports of clients that used the exit, is to replace it.
+
+If you signed on an exit: install 0.9.0 there as you installed 0.8.0 (an
+exit whose payment service takes channels runs `./install.sh channels`
+from a checkout of `v0.9.0`), and delete `/etc/fips-exit/operator.json`,
+which nothing reads any more. The last advert that names you runs out
+within three hours. Copies of the adverts before it, kept by a relay or
+by anyone else, stay. Clients from 0.9.0 on pass over the tag, as those
+before 0.8.0 did; a client on 0.8.0 still shows it, of an exit that still
+sends it.
+
+The daemons (`fips-exitd`, `fips-exit-client`) and the payment service
+(`fips-exit-payd`) do what they did; the daemons' versions move with the
+release. What changed is the `fips-exit` script and `fips-exit-pay`
+(0.6.0).
+
+### Removed
+
+- **Who runs an exit** (0.8.0): `fips-exit operator`, `operator.json` and
+  the operator's tag in each advert, with the warning before it ran out;
+  in `fips-exit-pay find`, the *run by* line and the `--json` fields
+  `operator`, `operator_name`, `operator_until` and `operator_confirmed`;
+  the tag's rules and cases in `fips-exit-proto` (0.3.0).
+- **`fips-exit-pay sign`** (0.8.0), which signed the operator's event with
+  Amber over Nostr Connect, and the `sign` feature it was built with.
+
 ## [0.8.0] - 2026-12-11
 
 Who runs an exit: the operator signs, with their own Nostr key, that they
@@ -348,7 +381,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.9.0
 [0.8.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.8.0
 [0.7.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.7.0
 [0.6.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.6.0

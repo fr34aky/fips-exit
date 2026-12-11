@@ -19,8 +19,6 @@
 //! ["name", <up to 40 characters>]        optional
 //! ["about", <up to 200 characters>]      optional
 //! ["country", "DE"]                      optional: ISO 3166-1 alpha-2
-//! ["p", <key>, "", "operator",           optional: who runs the exit, as
-//!  <created_at>, <expiration>, <sig>]    they signed it ([`Operator`])
 //! ["price", "2000000"]                   paid: millisatoshi per gigabyte
 //! ["pay", "bolt11", "cashu", …]          paid: the ways of paying on offer
 //! ["port", "5170"]                       paid: the payment service, a TCP
@@ -42,14 +40,6 @@
 //! the operator added) or `paid`. A client that does not know a word must
 //! not list the advert: it could not use the exit. That is how a phone from
 //! before `paid` existed passes over a paid exit.
-//!
-//! The one exception to "the operator's word" is who the operator is. The
-//! `p` tag with the role `operator` carries the fields of an event that
-//! the operator signed with their own Nostr key, saying that they run this
-//! exit until a date ([`Operator`]). A client rebuilds that event, checks
-//! its signature as it checks the advert's, and only then shows who runs
-//! the exit (`docs/web-of-trust.md`). A tag that does not hold names
-//! nobody: any exit can write any key there.
 
 #![forbid(unsafe_code)]
 
@@ -102,15 +92,6 @@ pub const MAX_PACKAGE_DAYS: u32 = 3660;
 /// to be valid for longer than this.
 pub const MAX_SKEW_SECS: u64 = 600;
 pub const MAX_LIFETIME_SECS: u64 = 31 * 86400;
-
-/// The `d` tag of the event in which an operator says they run an exit.
-pub const OPERATOR_D_TAG: &str = "fips-exit-operator";
-/// The role, in a `p` tag's fourth place, that makes it the operator's.
-pub const OPERATOR_ROLE: &str = "operator";
-/// The longest an operator's event may hold, from when it was signed: a
-/// year and a day. An exit's key that falls into other hands carries its
-/// operator's name no longer than that.
-pub const MAX_OPERATOR_SECS: u64 = 366 * 86400;
 
 /// A gigabyte, as a price counts it.
 pub const BYTES_PER_GB: u64 = 1_000_000_000;
@@ -324,104 +305,6 @@ pub struct Advert {
     pub expires: u64,
     /// What it costs: there if and only if `access` is [`Access::Paid`].
     pub terms: Option<Terms>,
-    /// Who runs it, if the advert says: see [`OperatorTag`].
-    pub operator: Option<OperatorTag>,
-}
-
-/// An operator's word that they run an exit, as an advert carries it: the
-/// fields of an event they signed with their own key,
-///
-/// ```text
-/// kind 30078, by `key`, at `created_at`
-/// ["d", "fips-exit-operator"]
-/// ["p", <the exit's key, hex>]
-/// ["expiration", <expiration>]          NIP-40
-/// content ""
-/// ```
-///
-/// which [`Operator::signed`] writes out again. Any signer signs such an
-/// event (an extension, a bunker, a phone's signer app), so the operator's
-/// secret key need not be on the exit; and it holds a year at most
-/// ([`MAX_OPERATOR_SECS`]), so that a link nobody renews ends by itself.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Operator {
-    /// The operator's key: 64 digits of lower-case hex.
-    pub key: String,
-    /// When they signed, and until when it holds: Unix seconds.
-    pub created_at: u64,
-    pub expiration: u64,
-    /// Their signature (BIP-340) of the event's id: 128 digits of
-    /// lower-case hex.
-    pub sig: String,
-}
-
-/// What an advert's operator tag is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OperatorTag {
-    /// An operator's event, in shape and in date. Not yet believed: the
-    /// client checks that `sig` is `key`'s signature of the SHA-256 of
-    /// [`Operator::signed`], as it checks an advert's.
-    Signed(Operator),
-    /// A tag that cannot hold: its fields are not a key, two numbers and a
-    /// signature, or its dates are out of bounds. Shown as "operator not
-    /// confirmed", and never with the key it names.
-    NotConfirmed,
-}
-
-fn is_hex(text: &str, digits: usize) -> bool {
-    text.len() == digits && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-impl Operator {
-    /// What the operator signed for the exit whose key is `exit` (the
-    /// advert's `pubkey`, in hex): NIP-01's serialization of their event,
-    /// whose SHA-256 is the event's id. Every part of it is hex, digits or
-    /// a fixed word, so it is written one way only.
-    pub fn signed(&self, exit: &str) -> String {
-        format!(
-            r#"[0,"{}",{},{KIND},[["d","{OPERATOR_D_TAG}"],["p","{exit}"],["expiration","{}"]],""]"#,
-            self.key, self.created_at, self.expiration
-        )
-    }
-
-    /// Whether it may be believed at `now`, the signature aside: a key and
-    /// a signature in lower-case hex; signed no later than [`MAX_SKEW_SECS`]
-    /// ahead of this clock, as an advert may be; not over yet; and for no
-    /// longer than [`MAX_OPERATOR_SECS`]. So none holds for more than that
-    /// from the moment it is read.
-    pub fn in_date(&self, now: u64) -> bool {
-        is_hex(&self.key, 64)
-            && is_hex(&self.sig, 128)
-            && self.created_at <= now.saturating_add(MAX_SKEW_SECS)
-            && self.expiration > now
-            && self.expiration > self.created_at
-            && self.expiration - self.created_at <= MAX_OPERATOR_SECS
-    }
-
-    /// The tag an advert carries it in.
-    fn tag(&self) -> Vec<String> {
-        let (created_at, expiration) = (self.created_at.to_string(), self.expiration.to_string());
-        ["p", &self.key, "", OPERATOR_ROLE, &created_at, &expiration, &self.sig].map(str::to_string).to_vec()
-    }
-
-    /// The operator's tag in `tags`: the first `p` tag whose role is
-    /// [`OPERATOR_ROLE`]; `None` if there is none.
-    fn read(tags: &[Vec<String>], now: u64) -> Option<OperatorTag> {
-        let tag = tags.iter().find(|tag| name_is(tag, "p") && tag.get(3).is_some_and(|role| role == OPERATOR_ROLE))?;
-        let field = |i: usize| tag.get(i).map(String::as_str);
-        let operator = (|| {
-            Some(Operator {
-                key: field(1)?.to_string(),
-                created_at: number(field(4)?, 20)?,
-                expiration: number(field(5)?, 20)?,
-                sig: field(6)?.to_string(),
-            })
-        })();
-        Some(match operator {
-            Some(operator) if operator.in_date(now) => OperatorTag::Signed(operator),
-            _ => OperatorTag::NotConfirmed,
-        })
-    }
 }
 
 /// Why an advert cannot be written.
@@ -439,9 +322,6 @@ pub enum Invalid {
     AccessAndTerms,
     /// The terms are out of their bounds: see [`Terms`] and the limits.
     Terms,
-    /// The operator's event is not in shape or in date, or runs out before
-    /// the advert does ([`Operator::in_date`]).
-    Operator,
 }
 
 impl fmt::Display for Invalid {
@@ -452,10 +332,6 @@ impl fmt::Display for Invalid {
             Invalid::Expires => "the advert is over already, or valid for more than 31 days",
             Invalid::AccessAndTerms => "terms go with access paid, and only with it",
             Invalid::Terms => "the terms are out of bounds",
-            Invalid::Operator => {
-                "the operator's event is not in shape, signed ahead of time, over, runs out before the advert, or \
-                 holds for more than 366 days"
-            }
         })
     }
 }
@@ -570,16 +446,6 @@ impl Advert {
         if self.terms.as_ref().is_some_and(|terms| !terms.valid()) {
             return Err(Invalid::Terms);
         }
-        // Only an event that holds, and holds for as long as the advert
-        // does: a reader must not find the advert in date and its operator
-        // over.
-        let operator = match &self.operator {
-            None => None,
-            Some(OperatorTag::Signed(operator)) if operator.in_date(now) && operator.expiration >= self.expires => {
-                Some(operator)
-            }
-            Some(_) => return Err(Invalid::Operator),
-        };
         let tag = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<String>>();
         let mut tags = vec![tag(&["d", D_TAG]), tag(&["v", VERSION]), tag(&["access", self.access.word()])];
         if !self.name.is_empty() {
@@ -590,9 +456,6 @@ impl Advert {
         }
         if let Some(country) = &self.country {
             tags.push(tag(&["country", country]));
-        }
-        if let Some(operator) = operator {
-            tags.push(operator.tag());
         }
         if let Some(terms) = &self.terms {
             tags.push(tag(&["price", &terms.price_msat_per_gb.to_string()]));
@@ -625,8 +488,6 @@ impl Advert {
     ///
     /// The caller has checked the event's kind and signature; `created_at`
     /// is the event's. Of a tag that may be there once, the first counts.
-    /// An operator's tag that does not hold does not keep the advert from
-    /// being listed: it is read as [`OperatorTag::NotConfirmed`].
     pub fn read(tags: &[Vec<String>], created_at: u64, now: u64) -> Option<Advert> {
         if created_at > now.saturating_add(MAX_SKEW_SECS) {
             return None;
@@ -659,7 +520,6 @@ impl Advert {
             country,
             expires,
             terms,
-            operator: Operator::read(tags, now),
         })
     }
 }
@@ -714,23 +574,6 @@ mod tests {
             country: value.get("country").and_then(Value::as_str).map(str::to_string),
             expires: number(&value["expires"]),
             terms,
-            operator: value.get("operator").filter(|operator| !operator.is_null()).map(|operator| {
-                match operator.as_str() {
-                    Some("not confirmed") => OperatorTag::NotConfirmed,
-                    Some(other) => panic!("an operator is its fields or \"not confirmed\", not {other:?}"),
-                    None => OperatorTag::Signed(operator_of(operator)),
-                }
-            }),
-        }
-    }
-
-    /// An operator's fields, as the vectors write them.
-    fn operator_of(value: &Value) -> Operator {
-        Operator {
-            key: value["key"].as_str().expect("a key").to_string(),
-            created_at: value["created_at"].as_u64().expect("a number"),
-            expiration: value["expiration"].as_u64().expect("a number"),
-            sig: value["sig"].as_str().expect("a signature").to_string(),
         }
     }
 
@@ -776,34 +619,6 @@ mod tests {
                 assert_eq!(Advert::read(&tags, now, now - MAX_SKEW_SECS), Some(advert), "{}", case["case"]);
             }
         }
-    }
-
-    /// What an operator signed is written out as the vectors have it; the
-    /// signatures themselves are checked by the clients' tests, which have
-    /// the cryptography.
-    #[test]
-    fn an_operators_event_is_written_out_as_the_vectors_say() {
-        let vectors = vectors();
-        let cases = vectors["operator"].as_array().unwrap();
-        assert!(cases.len() >= 5);
-        for case in cases {
-            let name = case["case"].as_str().unwrap();
-            let operator = operator_of(&case["operator"]);
-            assert_eq!(operator.signed(case["exit"].as_str().unwrap()), case["signed"].as_str().unwrap(), "{name}");
-        }
-        // Read back from an advert, the fields are the ones that were written.
-        let signed = operator_of(&cases[0]["operator"]);
-        let advert = Advert {
-            access: Access::Open,
-            name: String::new(),
-            about: String::new(),
-            country: None,
-            expires: signed.created_at + 3600,
-            terms: None,
-            operator: Some(OperatorTag::Signed(signed.clone())),
-        };
-        let tags = advert.tags(signed.created_at).unwrap();
-        assert_eq!(Advert::read(&tags, signed.created_at, signed.created_at).unwrap().operator, advert.operator);
     }
 
     #[test]

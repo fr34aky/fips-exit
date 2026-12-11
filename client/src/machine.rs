@@ -409,44 +409,29 @@ fn write_fips_dropin(unit: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A process's network namespace, by its file's inode.
-fn netns_of(pid: &str) -> Option<u64> {
+/// A process's namespace of a kind (`net`, `user`), by its file's inode.
+fn namespace_of(pid: &str, kind: &str) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(format!("/proc/{pid}/ns/net")).ok().map(|m| m.ino())
+    std::fs::metadata(format!("/proc/{pid}/ns/{kind}")).ok().map(|m| m.ino())
 }
 
-/// The file at `path`, links followed (`/proc/<pid>/exe` among them): its
-/// device and inode, which name it whatever it is called and wherever it
-/// is seen from.
-fn file_of(path: &str) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+/// The effective user of a process, the second of `Uid:` (real, effective,
+/// saved, file system) in its `/proc/<pid>/status`, as this process's user
+/// namespace sees it: root in a user namespace of a user's own is that user.
+fn effective_user(status: &str) -> Option<u32> {
+    status.lines().find_map(|line| line.strip_prefix("Uid:"))?.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// What `systemctl show -p ControlGroup -p ExecStart` says of fips's
-/// unit: its cgroup (empty while it does not run), and the programs its
-/// `ExecStart=` runs (`{ path=/usr/bin/fips ; argv[]=… ; … }`, a line each).
-fn unit_shown(text: &str) -> (String, Vec<String>) {
-    let mut group = String::new();
-    let mut programs = Vec::new();
-    for line in text.lines() {
-        if let Some(value) = line.strip_prefix("ControlGroup=") {
-            group = value.trim().to_string();
-        } else if let Some(value) = line.strip_prefix("ExecStart=") {
-            let path = value.trim_start_matches(['{', ' ']).strip_prefix("path=");
-            if let Some(path) = path.and_then(|p| p.split(" ;").next()).filter(|p| p.starts_with('/')) {
-                programs.push(path.to_string());
-            }
-        }
-    }
-    (group, programs)
+/// The capabilities a process holds or may raise, `CapPrm:` in its
+/// `/proc/<pid>/status` (in its own user namespace).
+fn permitted(status: &str) -> Option<u64> {
+    let hex = status.lines().find_map(|line| line.strip_prefix("CapPrm:"))?.trim();
+    u64::from_str_radix(hex, 16).ok()
 }
 
-/// The real and effective user of a process, from its `/proc/<pid>/status`.
-fn users(status: &str) -> Option<(u32, u32)> {
-    let mut ids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?.split_whitespace();
-    Some((ids.next()?.parse().ok()?, ids.next()?.parse().ok()?))
-}
+/// CAP_NET_ADMIN and CAP_NET_RAW: what a TUN, routes and fips's Ethernet
+/// transport need.
+const NET_CAPS: u64 = 1 << 12 | 1 << 13;
 
 /// A process called `fips`, as /proc says.
 #[cfg_attr(test, derive(Clone))]
@@ -457,44 +442,82 @@ struct Named {
     here: bool,
     /// Its cgroup, under /sys/fs/cgroup.
     cgroup: Option<String>,
-    /// The file it runs ([`file_of`] its `exe`).
-    program: Option<(u64, u64)>,
-    /// Its real and effective user.
-    users: Option<(u32, u32)>,
+    /// Its effective user ([`effective_user`]).
+    user: Option<u32>,
+    /// Its permitted capabilities ([`permitted`]).
+    caps: Option<u64>,
+    /// In this process's user namespace, where its capabilities count for
+    /// this network namespace.
+    ours: bool,
+    /// The file it runs: where its `exe` leads.
+    file: Option<String>,
 }
 
-/// Of the processes called `fips`, one that is a fips and runs outside the
-/// unit's cgroup (`path`, or one below it, for a unit that delegates), in
-/// this machine's network namespace: its sockets carry no mark. A fips is
-/// the file fips's unit runs (`started`, its `ExecStart=`, or what the
-/// unit's own `fips` runs, which an upgrade may have replaced since), run
-/// as root or as the user the unit's `fips` runs as, real and effective.
-/// Not a process's name: any user can start a program called `fips`, a copy
-/// of fips, or fips itself as that user, and none of them is the node's
-/// fips; but each made this check fail, and the routes into the tunnel go
-/// when it does.
-fn fips_outside<'a>(path: &str, started: &[(u64, u64)], named: &'a [Named]) -> Option<&'a Named> {
+/// Can this be a fips that the machine's routes have to keep out of the
+/// tunnel? It runs a file whose name starts with `fips` (where its `exe`
+/// leads: `fips`, `fips-0.4.1` that a link called `fips` leads to, `fips
+/// (deleted)` after an upgrade), with root's privilege or the network's:
+/// root's effective user (by hand, with sudo, in a container that shares
+/// this network namespace, or a setuid fips), or CAP_NET_ADMIN or
+/// CAP_NET_RAW in this machine's user namespace (file capabilities, or
+/// ambient ones that root gave it). A user cannot make a process like that
+/// of a program of their own: a copy loses setuid bits and file
+/// capabilities, a hard link to another's file is refused
+/// (fs.protected_hardlinks, which systemd sets), a symbolic link leads
+/// `exe` to the file itself, and the capabilities of a user namespace of
+/// one's own count for none of this machine's network. What else a user
+/// calls `fips` is a program of their own, which without that privilege
+/// cannot open a TUN or set a route here, and what it sends goes into the
+/// tunnel as every program's does; or a privileged program started by a
+/// link of that name (su at its password prompt), whose file is another.
+fn a_fips(p: &Named) -> bool {
+    let privileged = p.user == Some(0) || p.ours && p.caps.is_some_and(|caps| caps & NET_CAPS != 0);
+    privileged && p.file.as_deref().and_then(|f| f.rsplit('/').next()).is_some_and(|name| name.starts_with("fips"))
+}
+
+/// Of the processes called `fips`, one that runs outside the unit's cgroup
+/// (`path`, or one below it, for a unit that delegates), in this machine's
+/// network namespace, and is a fips by its privilege ([`a_fips`]): its
+/// sockets carry no mark. Not by its name alone: any user can start a
+/// program called `fips`, which made this check fail up to 0.12.0, and the
+/// routes into the tunnel go when it does.
+fn fips_outside<'a>(path: &str, named: &'a [Named]) -> Option<&'a Named> {
     let inside = |p: &Named| p.cgroup.as_deref().is_some_and(|c| c == path || c.starts_with(&format!("{path}/")));
-    let mut programs = started.to_vec();
-    let mut users = vec![0];
-    for p in named.iter().filter(|p| inside(p)) {
-        programs.extend(p.program);
-        users.extend(p.users.map(|(real, _)| real));
+    named.iter().find(|p| p.here && !inside(p) && a_fips(p))
+}
+
+/// The processes called `name` (their `comm`), as /proc says.
+fn called(name: &str) -> Result<Vec<Named>, String> {
+    let (here, ours) = (namespace_of("self", "net"), namespace_of("self", "user"));
+    let comm = format!("{name}\n");
+    let mut named = Vec::new();
+    for entry in std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))?.flatten() {
+        let pid = entry.file_name();
+        let Some(pid) = pid.to_str().filter(|p| p.bytes().all(|b| b.is_ascii_digit())) else { continue };
+        if std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().as_deref() != Some(comm.as_str()) {
+            continue;
+        }
+        let read = |what: &str| std::fs::read_to_string(format!("/proc/{pid}/{what}")).ok();
+        let status = read("status");
+        named.push(Named {
+            pid: pid.to_string(),
+            here: namespace_of(pid, "net") == here,
+            cgroup: read("cgroup").as_deref().and_then(bpf::own_cgroup),
+            user: status.as_deref().and_then(effective_user),
+            caps: status.as_deref().and_then(permitted),
+            ours: namespace_of(pid, "user") == ours,
+            file: std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|f| f.to_string_lossy().into_owned()),
+        });
     }
-    named.iter().find(|p| {
-        p.here
-            && !inside(p)
-            && p.program.is_some_and(|file| programs.contains(&file))
-            && p.users.is_some_and(|(real, effective)| users.contains(&real) && users.contains(&effective))
-    })
+    Ok(named)
 }
 
 /// Do fips's sockets carry the mark? Its unit runs, the program is on its
 /// cgroup, and no fips runs outside it in this machine's network namespace
 /// ([`fips_outside`]).
 pub fn fips_marked(unit: &str) -> Result<(), String> {
-    let shown = command("systemctl", &["show", "-p", "ControlGroup", "-p", "ExecStart", unit], None)?;
-    let (group, programs) = unit_shown(&shown);
+    let group = command("systemctl", &["show", "-p", "ControlGroup", "--value", unit], None)?;
+    let group = group.trim();
     if group.is_empty() {
         return Err(format!("{unit} is not running"));
     }
@@ -508,25 +531,7 @@ pub fn fips_marked(unit: &str) -> Result<(), String> {
              sudo systemctl restart {unit} fips-exit-client"
         ));
     }
-    let started: Vec<_> = programs.iter().filter_map(|program| file_of(program)).collect();
-    let here = netns_of("self");
-    let mut named = Vec::new();
-    for entry in std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))?.flatten() {
-        let pid = entry.file_name();
-        let Some(pid) = pid.to_str().filter(|p| p.bytes().all(|b| b.is_ascii_digit())) else { continue };
-        if std::fs::read_to_string(format!("/proc/{pid}/comm")).ok().as_deref() != Some("fips\n") {
-            continue;
-        }
-        let read = |what: &str| std::fs::read_to_string(format!("/proc/{pid}/{what}")).ok();
-        named.push(Named {
-            pid: pid.to_string(),
-            here: netns_of(pid) == here,
-            cgroup: read("cgroup").as_deref().and_then(bpf::own_cgroup),
-            program: file_of(&format!("/proc/{pid}/exe")),
-            users: read("status").as_deref().and_then(users),
-        });
-    }
-    match fips_outside(&path, &started, &named) {
+    match fips_outside(&path, &called("fips")?) {
         Some(p) => Err(format!("a fips runs outside {unit} (pid {}), and its sockets carry no mark", p.pid)),
         None => Ok(()),
     }
@@ -1035,80 +1040,124 @@ mod tests {
     }
 
     #[test]
-    fn what_systemd_and_proc_say_of_fips() {
-        let shown = "ExecStart={ path=/usr/bin/fips ; argv[]=/usr/bin/fips --config /etc/fips/fips.yaml ; \
-                     ignore_errors=no ; start_time=[Thu 2026-12-11 10:00:00 CET] ; stop_time=[n/a] ; pid=812 ; \
-                     code=(null) ; status=0/0 }\nControlGroup=/system.slice/fips.service\n";
-        assert_eq!(unit_shown(shown), ("/system.slice/fips.service".into(), vec!["/usr/bin/fips".to_string()]));
-        assert_eq!(unit_shown("ControlGroup=\nExecStart=\n"), (String::new(), vec![]), "not running");
-        assert_eq!(unit_shown("ExecStart={ path=fips ; argv[]=fips }\n").1, Vec::<String>::new(), "not a path");
-        assert_eq!(users("Name:\tfips\nUmask:\t0022\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n"), Some((0, 0)));
-        assert_eq!(users("Uid:\t1000\t0\t0\t0\n"), Some((1000, 0)), "a setuid program: real, then effective");
-        assert_eq!(users("Uid:\t\nGid:\t0\n"), None);
-        assert_eq!(users("Name:\tfips\n"), None);
+    fn what_proc_says_of_a_process() {
+        let status = "Name:\tfips\nUmask:\t0022\nUid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\n\
+                      CapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\n";
+        assert_eq!(effective_user(status), Some(0), "a setuid program: real user 1000, effective root");
+        assert_eq!(permitted(status), Some(0x1ff_ffff_ffff));
+        assert_eq!(permitted("CapPrm:\t0000000000001000\n"), Some(1 << 12), "CAP_NET_ADMIN alone");
+        assert_eq!(effective_user("Uid:\t1000\nGid:\t0\n"), None);
+        assert_eq!(effective_user("Name:\tfips\n"), None);
+        assert_eq!(permitted("CapPrm:\tnone\n"), None);
+    }
+
+    /// What /proc says of a process by its name: a sleep that this test
+    /// starts by a link called `fips-exit-test` (not `fips`, which a client
+    /// running here up to 0.12.0 would count).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_proc_says_of_a_process_by_its_name() {
+        let dir = std::env::temp_dir().join(format!("fips-exit-test-called-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("/bin/sleep", dir.join("fips-exit-test")).unwrap();
+        let mut sleep = std::process::Command::new(dir.join("fips-exit-test")).arg("10").spawn().unwrap();
+        let named = called("fips-exit-test");
+        let _ = sleep.kill();
+        let _ = sleep.wait();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let named = named.unwrap();
+        let p = named.iter().find(|p| p.pid == sleep.id().to_string()).expect("the sleep called fips-exit-test");
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        assert!(p.here && p.ours);
+        assert_eq!((p.user, p.caps.is_some()), (effective_user(&status), true), "{status}");
+        let sleep_file = std::fs::canonicalize("/bin/sleep").unwrap();
+        assert_eq!(p.file.as_deref(), sleep_file.to_str());
+        assert_ne!(namespace_of("self", "net"), namespace_of("self", "user"));
     }
 
     #[test]
-    fn only_fips_is_a_fips_outside_its_unit() {
+    fn only_a_privileged_fips_is_a_fips_outside_its_unit() {
+        const ALL: u64 = 0x1ff_ffff_ffff;
+        const NET_ADMIN: u64 = 1 << 12;
+        const NET_RAW: u64 = 1 << 13;
         let unit = "/sys/fs/cgroup/system.slice/fips.service";
-        let (fips, sleep, python) = ((1, 100), (1, 200), (1, 300));
-        let process = |pid: &str, cgroup: &str, program, users| Named {
+        let session = "/user.slice/user-1000.slice/session-2.scope";
+        let process = |pid: &str, cgroup: &str, user: u32, caps: u64, file: &str| Named {
             pid: pid.into(),
             here: true,
             cgroup: Some(format!("/sys/fs/cgroup{cgroup}")),
-            program: Some(program),
-            users: Some(users),
+            user: Some(user),
+            caps: Some(caps),
+            ours: true,
+            file: Some(file.into()),
         };
-        let session = "/user.slice/user-1000.slice/session-2.scope";
-        let ours = process("10", "/system.slice/fips.service", fips, (0, 0));
-        let outside = |named: &[Named]| fips_outside(unit, &[fips], named).map(|p| p.pid.clone());
-        // The unit's own, also in a cgroup below it: none outside.
-        let below = process("11", "/system.slice/fips.service/worker", fips, (0, 0));
-        assert_eq!(outside(&[ours.clone(), below]), None);
-        // fips by hand, as root: its sockets carry no mark.
-        assert_eq!(outside(&[ours.clone(), process("20", session, fips, (0, 0))]), Some("20".into()));
-        // What any user can start: a copy of another program called fips,
-        // fips itself as that user, a setuid program by a link called fips
-        // (real user 1000, effective root); and another program called fips
-        // as root, which is not fips either.
-        let impostors = [
-            ours.clone(),
-            process("30", session, sleep, (1000, 1000)),
-            process("31", session, fips, (1000, 1000)),
-            process("32", session, python, (1000, 0)),
-            process("33", "/system.slice/other.service", sleep, (0, 0)),
-        ];
-        assert_eq!(outside(&impostors), None);
-        // A unit whose fips runs as a user of its own, from a file replaced
-        // since by an upgrade: fips by hand, from either file, as that user
-        // or as root, is seen; as another user it is not.
-        let upgraded = (1, 101);
-        let own = process("10", "/system.slice/fips.service", fips, (970, 970));
+        let own = process("10", "/system.slice/fips.service", 0, ALL, "/usr/bin/fips");
+        let outside = |others: &[Named]| {
+            let named: Vec<_> = std::iter::once(own.clone()).chain(others.iter().cloned()).collect();
+            fips_outside(unit, &named).map(|p| p.pid.clone())
+        };
+        // The unit's own, also in a cgroup below it, as a user of its own
+        // with the network's capabilities: none outside.
+        assert_eq!(outside(&[]), None);
         assert_eq!(
-            fips_outside(unit, &[upgraded], &[own.clone(), process("40", session, fips, (970, 970))])
-                .map(|p| p.pid.as_str()),
-            Some("40")
-        );
-        assert_eq!(
-            fips_outside(unit, &[upgraded], &[own.clone(), process("41", session, upgraded, (0, 0))])
-                .map(|p| p.pid.as_str()),
-            Some("41")
-        );
-        assert_eq!(
-            fips_outside(unit, &[upgraded], &[own.clone(), process("42", session, fips, (971, 971))])
-                .map(|p| p.pid.as_str()),
+            outside(&[process("11", "/system.slice/fips.service/worker", 970, NET_ADMIN, "/usr/bin/fips")]),
             None
         );
+        // fips as root from any file of that name: by hand, with sudo, a
+        // build of one's own, one an upgrade has replaced, the file a link
+        // called fips leads to, a container in this network namespace
+        // (Docker's capabilities: no CAP_NET_ADMIN).
+        let by_root = [
+            ("20", session, ALL, "/usr/local/bin/fips"),
+            ("21", session, ALL, "/home/u/.cargo/bin/fips"),
+            ("22", "/system.slice/other.service", ALL, "/usr/bin/fips (deleted)"),
+            ("23", session, ALL, "/opt/fips/fips-0.4.1"),
+            ("24", "/system.slice/docker-1234.scope", 0xa804_25fb, "/usr/local/bin/fips"),
+        ];
+        for (pid, cgroup, caps, file) in by_root {
+            assert_eq!(outside(&[process(pid, cgroup, 0, caps, file)]), Some(pid.into()), "{file}");
+        }
+        // A user's fips with root's privilege or the network's: setuid
+        // (real user 1000, effective root), file capabilities, ambient ones.
+        let privileged =
+            [("30", 0, ALL), ("31", 1000, NET_ADMIN), ("32", 1000, NET_RAW), ("33", 1000, NET_ADMIN | NET_RAW)];
+        for (pid, user, caps) in privileged {
+            assert_eq!(outside(&[process(pid, session, user, caps, "/usr/local/bin/fips")]), Some(pid.into()), "{pid}");
+        }
+        // What any user can start called fips: a copy of another program,
+        // fips itself without privilege, a program that names itself so, a
+        // setuid program and one with file capabilities by a link called
+        // fips, a copy with a capability not the network's, and a copy in a
+        // user namespace of its own, with every capability there; nor what
+        // root starts called fips that is not (a program that names itself
+        // so). None is a fips.
+        let mut userns = process("46", session, 1000, ALL, "/home/u/fips");
+        userns.ours = false;
+        let impostors = [
+            process("40", session, 1000, 0, "/home/u/fips"),
+            process("41", session, 1000, 0, "/usr/bin/fips"),
+            process("42", session, 1000, 0, "/usr/bin/python3.13"),
+            process("43", session, 0, ALL, "/usr/bin/su"),
+            process("44", session, 1000, NET_ADMIN, "/usr/lib/gstreamer-1.0/gst-ptp-helper"),
+            process("45", session, 1000, 1 << 10, "/home/u/fips"),
+            userns,
+            process("47", "/system.slice/other.service", 0, ALL, "/usr/bin/python3.13"),
+        ];
+        assert_eq!(outside(&impostors), None);
         // In a container's own network namespace, or what /proc would not
         // say (a process that has ended meanwhile): not counted.
-        let mut elsewhere = process("50", session, fips, (0, 0));
+        let mut elsewhere = process("50", session, 0, ALL, "/usr/bin/fips");
         elsewhere.here = false;
-        let mut unread = process("51", session, fips, (0, 0));
-        unread.program = None;
-        assert_eq!(outside(&[ours, elsewhere, unread]), None);
-        // A unit whose own process is not called fips: the file systemd
-        // names, as root.
-        assert_eq!(outside(&[process("60", session, fips, (0, 0))]), Some("60".into()));
+        let mut unread = process("51", session, 0, ALL, "/usr/bin/fips");
+        unread.file = None;
+        let mut no_status = process("52", session, 0, ALL, "/usr/bin/fips");
+        (no_status.user, no_status.caps) = (None, None);
+        assert_eq!(outside(&[elsewhere, unread, no_status]), None);
+        // A unit whose own process is not called fips.
+        assert_eq!(
+            fips_outside(unit, &[process("60", session, 0, ALL, "/usr/bin/fips")]).map(|p| p.pid.as_str()),
+            Some("60")
+        );
     }
 
     // As root, on a machine with systemd: test/machine-root.sh runs these,

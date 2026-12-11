@@ -495,14 +495,23 @@ IPv4 address derived from the client's fips address.
     on it by name, and no fips in this network namespace outside that
     cgroup and those below it); after two failed checks in a row it takes
     the routes into the TUN away until the mark is back. A fips there is a
-    process called `fips` that runs the file the unit runs (its
-    `ExecStart=`, or what the unit's own `fips` runs: the file by its
-    device and inode, not its name or path), as root or as the user the
-    unit's `fips` runs as, real and effective. Not its name alone: any user
-    can start a program called `fips`, a copy of fips, fips itself as that
-    user, or a setuid program by a link of that name, and up to 0.12.0
-    each made the check fail, which took the machine off the internet with
-    the kill switch and sent it around the exit without.
+    process called `fips` that runs a file whose name starts with `fips`
+    with root's privilege or the network's (`a_fips`): root's effective
+    user (by hand, with sudo, a container in this network namespace, a
+    setuid fips), or CAP_NET_ADMIN or CAP_NET_RAW, permitted, in the
+    machine's user namespace (file capabilities, or ambient ones that root
+    gave it), whoever started it and wherever its file is. Not its name
+    alone: any user can start a program called `fips`, and up to 0.12.0
+    that made the check fail, which took the machine off the internet
+    with the kill switch and sent it around the exit without. A user
+    cannot make that privilege and that name meet in a program of their
+    own: a copy loses setuid bits and file capabilities, a hard link to
+    another's file is refused (`fs.protected_hardlinks`, which systemd
+    sets), a symbolic link leads `/proc/<pid>/exe` to the file itself (su
+    by a link called `fips` is su), and the capabilities of a user
+    namespace of one's own count for none of the machine's network.
+    Without that privilege a process cannot open a TUN or set a route
+    here, and what it sends goes into the tunnel as every program's does.
     `up` writes down that it has begun before its first change, so that
     what a failed `up` leaves is kept and taken away like the rest. Uplinks whose
     reverse-path check is strict (`rp_filter` 1, the larger of `all`'s
@@ -1174,9 +1183,11 @@ IPv4 address derived from the client's fips address.
   checks.** Between a fips started outside its unit and the daemon
   noticing, up to ten seconds, fips's own packets go into the tunnel,
   where the daemon drops what comes from fips's ports; they do not leave
-  around it. A fips started by hand from another file than the unit's (a
-  build of one's own), or as a user the unit's fips does not run as, is
-  not noticed at all: its packets go the same way for as long as it runs.
+  around it. A fips not counted as one (item 25: by its privilege and its
+  file's name) is not noticed at all: one that root runs from a file
+  whose name does not start with `fips` (a link called `fips` to it), or
+  one that gives up root's privilege and the network's capabilities after
+  opening its sockets. Its packets go the same way for as long as it runs.
 - **What someone else takes away is put back within five seconds.** Until
   then, after an nftables reload, the guarantee is gone; the rules and
   the route into the dummy link, if left, still hold. With the daemon

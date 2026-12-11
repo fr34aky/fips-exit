@@ -15,8 +15,11 @@ its version, and that section becomes the release's notes
   checks the routes into the tunnel were taken away, which with the kill
   switch took the machine off the internet and without it sent its
   traffic around the exit. Such a process counts now only where it runs
-  the file fips's unit runs, as root or as the user the unit's fips runs
-  as. Restart `fips-exit-client` after installing.
+  a file whose name starts with `fips` with root's privilege or the
+  network's (its effective user root, or CAP_NET_ADMIN or CAP_NET_RAW),
+  which no user can give a program of their own; without them it cannot
+  open a TUN or set a route, and its traffic goes through the tunnel as
+  any program's does. Restart `fips-exit-client` after installing.
 - `fips-exit up` opened the payment service's port to the mesh for any
   process called `fips-exit-payd` that listened there: a user of the exit
   who bound the port while the service was stopped, or before it had

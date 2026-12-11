@@ -7,6 +7,13 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Fixed
+
+- `fips-exit-pay find` and `operator` give a relay ten seconds in all, as
+  they say: one that sent its answer, or its WebSocket handshake, a byte
+  every few seconds held them up for as long as it liked, since each read
+  had ten seconds of its own and a frame is read on until it is whole.
+
 ## [0.12.0] - 2026-12-11
 
 For fips-ui: what an exit does, said for a program to read. Each run of the

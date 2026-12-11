@@ -395,7 +395,10 @@ IPv4 address derived from the client's fips address.
     this side, and at most 12 are asked. One on the mesh, which has no TLS,
     is asked only at the address that follows from its npub, as `reach`
     asks an exit: a resolver that says it is elsewhere (fips not running,
-    a search domain) gets it left out, not asked in clear. Each answers within ten seconds, in
+    a search domain) gets it left out, not asked in clear. Each has ten
+    seconds from its connection for all of it, the WebSocket and every
+    answer, however it spaces them out (each read waits only for what is
+    left; a frame, or a TLS record, is read on until it is whole), in
     messages of 128 KiB at most, of which 500 events are read. An event
     counts only if its id is the SHA-256 of NIP-01's serialization of what
     it says and its signature is its author's (BIP-340, `secp256k1`), then

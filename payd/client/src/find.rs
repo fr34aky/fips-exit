@@ -144,7 +144,8 @@ fn named_relays(text: &str) -> Vec<&str> {
     }
     urls
 }
-/// A relay is waited for this long to connect, and this long in all.
+/// A relay is waited for this long to connect, and then this long in all:
+/// for the WebSocket, its answers and what is sent to it.
 const CONNECT: Duration = Duration::from_secs(5);
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
 /// Operators whose lists are asked for in one question, and lists asked
@@ -384,23 +385,61 @@ pub fn select(
 
 /// The connection to a relay: plain on the mesh, TLS anywhere else.
 pub(crate) enum Stream {
-    Plain(TcpStream),
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Plain(Timed),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, Timed>>),
 }
 
 impl Stream {
-    fn tcp(&self) -> &TcpStream {
+    fn until(&self) -> Instant {
         match self {
-            Stream::Plain(tcp) => tcp,
-            Stream::Tls(tls) => &tls.sock,
+            Stream::Plain(timed) => timed.until,
+            Stream::Tls(tls) => tls.sock.until,
         }
+    }
+}
+
+/// The TCP connection under a relay's WebSocket, with one deadline for all
+/// of it: each read and each write waits only for what is left until then,
+/// and none begins after it. A timeout for each read alone does not hold a
+/// relay to its time: tungstenite reads on until a frame is whole, and
+/// rustls until a record is, so a relay that sends a byte every few seconds
+/// would be waited for without end, and `find` with it.
+pub(crate) struct Timed {
+    tcp: TcpStream,
+    until: Instant,
+}
+
+impl Timed {
+    fn left(&self) -> io::Result<Duration> {
+        self.until
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "the relay's time is up"))
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tcp.set_read_timeout(Some(self.left()?))?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tcp.set_write_timeout(Some(self.left()?))?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.tcp.flush()
     }
 }
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Stream::Plain(tcp) => tcp.read(buf),
+            Stream::Plain(timed) => timed.read(buf),
             Stream::Tls(tls) => tls.read(buf),
         }
     }
@@ -409,14 +448,14 @@ impl Read for Stream {
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Stream::Plain(tcp) => tcp.write(buf),
+            Stream::Plain(timed) => timed.write(buf),
             Stream::Tls(tls) => tls.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Stream::Plain(tcp) => tcp.flush(),
+            Stream::Plain(timed) => timed.flush(),
             Stream::Tls(tls) => tls.flush(),
         }
     }
@@ -436,20 +475,21 @@ pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
 /// What came before a relay stopped short counts.
 pub(crate) type Socket = tungstenite::WebSocket<Stream>;
 
-/// A WebSocket to `relay`, at the first of `at` that answers.
+/// A WebSocket to `relay`, at the first of `at` that answers: from then on
+/// it has [`WAIT`] for everything ([`until`]).
 pub(crate) fn connect(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::ClientConfig>) -> Result<Socket, String> {
     let mut last = String::from("no address");
     let tcp = at
         .iter()
         .find_map(|at| TcpStream::connect_timeout(at, CONNECT).map_err(|e| last = e.to_string()).ok())
         .ok_or(last)?;
-    tcp.set_read_timeout(Some(WAIT)).and_then(|()| tcp.set_write_timeout(Some(WAIT))).map_err(|e| e.to_string())?;
+    let timed = Timed { tcp, until: Instant::now() + WAIT };
     let stream = if relay.tls {
         let name = rustls::pki_types::ServerName::try_from(relay.host.clone()).map_err(|e| e.to_string())?;
         let connection = rustls::ClientConnection::new(tls.clone(), name).map_err(|e| e.to_string())?;
-        Stream::Tls(Box::new(rustls::StreamOwned::new(connection, tcp)))
+        Stream::Tls(Box::new(rustls::StreamOwned::new(connection, timed)))
     } else {
-        Stream::Plain(tcp)
+        Stream::Plain(timed)
     };
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
@@ -462,27 +502,31 @@ pub(crate) fn connect(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::Client
     Ok(socket)
 }
 
+/// When the relay's time is up, for everything on this connection.
+fn until(socket: &Socket) -> Instant {
+    socket.get_ref().until()
+}
+
 /// Ask `filter` of the relay as `subscription`, and read its events until
-/// it says it has sent all (EOSE), `most` of them, or `deadline`; then take
-/// the question back. The events, not yet checked, and why it stopped
-/// short, if it did.
+/// it says it has sent all (EOSE), `most` of them, or the connection's time
+/// is up; then take the question back. The events, not yet checked, and
+/// why it stopped short, if it did.
 pub(crate) fn question(
     socket: &mut Socket,
     subscription: &str,
     filter: Value,
     most: usize,
-    deadline: Instant,
 ) -> (Vec<Value>, Option<String>) {
+    let deadline = until(socket);
     let asked = json!(["REQ", subscription, filter]);
     if let Err(e) = socket.send(Message::text(asked.to_string())) {
         return (Vec::new(), Some(e.to_string()));
     }
     let mut events = Vec::new();
     let stopped = loop {
-        let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) else {
+        if Instant::now() >= deadline {
             break Some("no end of its answer in time".to_string());
-        };
-        let _ = socket.get_ref().tcp().set_read_timeout(Some(left));
+        }
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let Ok(Value::Array(message)) = serde_json::from_str::<Value>(text.as_str()) else { continue };
@@ -517,17 +561,15 @@ pub(crate) fn question(
 }
 
 /// Send `event` to the relay, and read what it says of it (NIP-01's `OK`):
-/// what it says, if it took it, or why not.
+/// what it says, if it took it, or why not. Within the connection's time.
 pub(crate) fn send(socket: &mut Socket, event: &Value) -> Result<String, String> {
     let id = event["id"].as_str().unwrap_or_default();
     socket.send(Message::text(json!(["EVENT", event]).to_string())).map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + WAIT;
+    let deadline = until(socket);
     loop {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|left| !left.is_zero())
-            .ok_or("no answer in time")?;
-        let _ = socket.get_ref().tcp().set_read_timeout(Some(left));
+        if Instant::now() >= deadline {
+            return Err("no answer in time".into());
+        }
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let Ok(Value::Array(message)) = serde_json::from_str::<Value>(text.as_str()) else { continue };
@@ -576,8 +618,8 @@ fn named_operators(events: &[Event], now: u64) -> Vec<String> {
 }
 
 /// The lists of `operators` the relay has, asked [`OPERATORS_ASKED`] at a
-/// time until `deadline`; not yet checked.
-fn lists_of(socket: &mut Socket, operators: &[String], deadline: Instant) -> Vec<Value> {
+/// time until the connection's time is up; not yet checked.
+fn lists_of(socket: &mut Socket, operators: &[String]) -> Vec<Value> {
     let mut left: Vec<&str> = operators.iter().map(String::as_str).collect();
     let mut lists = Vec::new();
     for n in 0..LIST_QUESTIONS {
@@ -587,7 +629,7 @@ fn lists_of(socket: &mut Socket, operators: &[String], deadline: Instant) -> Vec
         let asked: Vec<&str> = left.iter().take(OPERATORS_ASKED).copied().collect();
         let most = asked.len() * LISTS_EACH;
         let filter = json!({ "kinds": [KIND], "authors": asked, "#d": [operator::D_TAG], "limit": most });
-        let (given, stopped) = question(socket, &format!("{SUBSCRIPTION_LISTS}-{n}"), filter, most, deadline);
+        let (given, stopped) = question(socket, &format!("{SUBSCRIPTION_LISTS}-{n}"), filter, most);
         let full = given.len() >= most;
         let named: Vec<&str> = given.iter().filter_map(|event| event["pubkey"].as_str()).collect();
         let before = left.len();
@@ -620,15 +662,14 @@ struct Answered {
 /// carries its operator's list to the relays it publishes to, every hour.
 fn ask(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::ClientConfig>, now: u64) -> RelayAnswer {
     let mut socket = connect(relay, at, tls)?;
-    let deadline = Instant::now() + WAIT;
     let filter = json!({ "kinds": [KIND], "#d": [D_TAG], "limit": MAX_EVENTS });
-    let (given, stopped) = question(&mut socket, SUBSCRIPTION, filter, MAX_EVENTS, deadline);
+    let (given, stopped) = question(&mut socket, SUBSCRIPTION, filter, MAX_EVENTS);
     let secp = secp256k1::Secp256k1::verification_only();
     let adverts: Vec<Event> = given.iter().filter_map(|event| verified(&secp, event)).collect();
     let operators = named_operators(&adverts, now);
     // A relay that stopped short is not asked more.
     let lists = match stopped {
-        None if !operators.is_empty() => lists_of(&mut socket, &operators, deadline),
+        None if !operators.is_empty() => lists_of(&mut socket, &operators),
         _ => Vec::new(),
     };
     leave(socket);
@@ -1795,5 +1836,69 @@ pub(crate) mod tests {
         assert_eq!(sat_shown(1_500), "1.5 sat");
         assert_eq!(sat_shown(1), "0.001 sat");
         assert!(country_ok("ie") && country_ok("IE") && !country_ok("EU"));
+    }
+    /// A relay that sends `head` at once and then `rest` a byte at a time,
+    /// one every `every`, on 127.0.0.1: as slow as it may be, it gets no
+    /// more than its time.
+    fn trickling(head: Vec<u8>, rest: Vec<u8>, every: Duration) -> SocketAddr {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut key = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("sec-websocket-key")
+                {
+                    key = value.trim().to_string();
+                }
+            }
+            let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+            let head = String::from_utf8(head).unwrap().replace("{accept}", &accept);
+            let _ = stream.write_all(head.as_bytes());
+            for byte in rest {
+                std::thread::sleep(every);
+                if stream.write_all(&[byte]).is_err() {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        at
+    }
+
+    #[test]
+    fn a_relay_that_trickles_its_handshake_is_given_up_in_time() {
+        let head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+            Sec-WebSocket-Accept: {accept}\r\nX-Pad: "
+            .to_vec();
+        let rest = [vec![b'a'; 13], b"\r\n\r\n".to_vec()].concat();
+        let at = trickling(head, rest, Duration::from_secs(2));
+        let relay = relay(&format!("ws://{NODE}.fips")).unwrap();
+        let started = Instant::now();
+        let answer = ask(&relay, &[at], &tls_config().unwrap(), NOW);
+        assert!(started.elapsed() < WAIT + Duration::from_secs(2), "{:?} {answer:?}", started.elapsed());
+        assert!(answer.unwrap_err().contains("the relay's time is up"));
+    }
+
+    #[test]
+    fn a_relay_that_trickles_a_message_is_given_up_in_time() {
+        let head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+            Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            .to_vec();
+        // A text frame, unmasked as a server's are, of 14 bytes.
+        let rest = [vec![0x81, 14], br#"["NOTICE","x"]"#.to_vec()].concat();
+        let at = trickling(head, rest, Duration::from_secs(2));
+        let relay = relay(&format!("ws://{NODE}.fips")).unwrap();
+        let started = Instant::now();
+        let answer = ask(&relay, &[at], &tls_config().unwrap(), NOW);
+        assert!(started.elapsed() < WAIT + Duration::from_secs(2), "{:?} {answer:?}", started.elapsed());
+        assert_eq!(answer, Err("no end of its answer in time".into()));
     }
 }

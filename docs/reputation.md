@@ -442,16 +442,20 @@ content     ""
 ```
 
 - **It says: these are our exits.** Replaceable: the operator's newest list
-  is the only one that counts. An exit is added by signing the list again
-  with it, and taken off by signing it again without it, which counts as
-  soon as a client has the newer list. No dates and nothing to renew,
+  is the only one that counts (of two of the same second, the one whose id
+  is lower, as relays keep it, NIP-01). An exit is added by signing the list
+  again with it, and taken off by signing it again without it, which counts
+  as soon as a client has the newer list. No dates and nothing to renew,
   unlike 0.8.0's signature for each exit, which held until its date even
   once someone else had the exit's key.
 - **Signed by the operator, never on an exit.** With whatever it signs
   Nostr events with: `nak`, a NIP-46 bunker, Amber, a browser extension.
   `fips-exit-pay operator` prints the list to be signed from the npubs
-  given, and publishes a signed one to the default relays, checked first
-  as a client will check it; any Nostr tool can do both.
+  given, dated after the newest list of the operator's that the relays
+  have (a signer whose clock ran fast must not make a later list lose to
+  an earlier one), and publishes a signed one to the default relays,
+  checked first as a client will check it, and refused if it is not the
+  newest. Any Nostr tool can do both, without that check.
 - **Published where the adverts are:** the default relays, the relay on
   the mesh among them, so that a client without the internet gets it too.
   That relay takes kind 30078 with `d` = `fips-exit` alone today; its
@@ -473,7 +477,9 @@ content     ""
 ```
 
 Set by `OPERATOR=npub1…` in the exit's config, signed with the rest of the
-advert: some 75 bytes more, in the mDNS record too. A tag of its own name,
+advert: some 75 bytes more, in the mDNS record too, which brings a long
+advert nearer to the 1500 bytes some Wi-Fi drops ([Being
+found](being-found.md)). A tag of its own name,
 not 0.8.0's `p` tag with `operator` in it: 0.8.0's clients would read that
 as an operator's signature that does not hold, and say *operator not
 confirmed*; every client passes a tag it does not know over.
@@ -488,17 +494,26 @@ setting.
   which does not list it is shown as one that names nobody, and so is an
   exit a company lists without the exit naming it: neither can claim the
   other alone.
-- **Asked with the adverts.** The question `find` sends each relay gets a
-  second filter, for lists (`d` = `fips-exit-operator-list`): every
-  operator's, not only those the adverts name, so that the question says
-  nothing more of what the client looks at, and costs no second round.
-  Each list's signature is checked as an advert's is, and the newest of
-  each operator counts.
-- **Kept.** The client keeps the newest list of each operator it has seen,
-  beside what `find` notes as *seen* (the newest 100 operators): a relay
-  that still serves an older list cannot undo a taking off the client has
-  already seen, and a client that reaches no relay, on a local network
-  without the internet, still knows the link, as of the kept list's date.
+- **Asked after the adverts.** When an advert names an operator, `find`
+  asks each relay a second question, on the same connection, for the
+  lists (`d` = `fips-exit-operator-list`) of the operators the adverts
+  name, at most 100. Not every list with the adverts, which would cost no
+  second round: anyone can publish lists, and enough of them would crowd
+  adverts, or a company's list, out of a relay's answer. Asked by author,
+  a company's list cannot be crowded out, and the question says only what
+  the adverts every client gets say. Each list's signature is checked as
+  an advert's is, and the newest of each operator counts.
+- **Kept.** The client keeps the newest list it has seen of each operator
+  it has shown as running an exit, beside what `find` notes as *seen*: a
+  relay that still serves an older list cannot undo a taking off the
+  client has already seen, and a client that reaches no relay, on a local
+  network without the internet, still knows the link, as of the kept
+  list's date. 100 operators are kept; when there are more, those shown
+  longest ago go first, but never one that runs an exit in the client's
+  own history. Operator keys cost nothing, so made-up exits and operators
+  that name each other could push out the list of an exit this client
+  never used; an older list counts again then only where every relay
+  reached still serves it.
   A copy of the list in the advert was the first idea: it does not fit an
   mDNS packet once a company has more than a few exits, and a copy kept by
   an exit whose key someone else now holds would outlast the taking off.
@@ -522,10 +537,10 @@ setting.
 - **0.8.0's signature for each exit, with a date:** it could not be taken
   back before its date, and each exit's had to be signed again every six
   months. 0.8.0's design had decided against the list for costs this one
-  answers: the mesh relay's policy is widened for it, the question to the
-  relays gets a second filter rather than a second round, nothing is added
-  to the mDNS record, and a client without the internet uses the list it
-  kept.
+  answers: the mesh relay's policy is widened for it, the second question
+  is asked only when an advert names an operator, and only for those
+  named, the list is not added to the mDNS record (the advert's tag is),
+  and a client without the internet uses the list it kept.
 - **A domain** (a file served by the operator's web site, as NIP-05 proves
   a name): how a public domain is bound to a Nostr key is not settled
   practice yet. Decided with the user on 2026-12-11.
@@ -542,7 +557,7 @@ setting.
 | 2 | The same in fips2go: its own history, the chip and the balloon | fips2go |
 | 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` | fips-exit, then fips2go |
 | 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word | fips-exit, then fips2go |
-| 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second filter, the kept lists, *run by* in `find`; the relay on the mesh's policy. It does not wait for 3 or 4 | fips-exit and the mesh relay's host, then fips2go and fips-ui |
+| 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; the relay on the mesh's policy. It does not wait for 3 or 4 | fips-exit and the mesh relay's host, then fips2go and fips-ui |
 
 ## Open questions
 
@@ -576,11 +591,9 @@ Each has the answer this design assumes until someone says otherwise.
   Bitcoin's block headers. Assumed: from two public sources that have to
   agree, or the user's own node where there is one.
 - **Larger operators** (phase 5): a list holds 100 exits. Assumed: an
-  operator with more waits until one does; more lists of one operator, by
-  their `d`, would be the way.
-- **Many lists** (phase 5): every operator's list comes with every
-  question. Assumed: fine while operators are few; past a few hundred, a
-  second question for the operators the adverts name.
+  operator with more waits until one does. More lists of one operator
+  would need their own rule for which of them counts, a question that asks
+  for all of them, and the relay on the mesh's policy changed again.
 - **The default public relays** (phase 5): *to be tried*, that they take a
   list of 100 `p` tags.
 - **The RSA library** (phase 3): `blind-rsa-signatures` 0.19, on `rsa`

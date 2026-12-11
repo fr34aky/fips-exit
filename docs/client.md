@@ -15,12 +15,13 @@ it first.
 
 ## What this is for
 
-Today a phone with fips2go can send its apps' internet traffic through an
-exit, and find one on Nostr. A Linux fips node can buy at a paid exit
-(`fips-exit-pay`), but the tunnel is left to it: the kernel's `ip6tnl`, set
-up by hand from the commands in `test/netns.sh`, with no DNS, no filter on
-what the exit sends back, and the packets that `ip6tnl` cannot carry lost
-(see *What is already there*). Elsewhere there is nothing.
+When this design began, a phone with fips2go could send its apps' internet
+traffic through an exit, and find one on Nostr. A Linux fips node could buy
+at a paid exit (`fips-exit-pay`), but the tunnel was left to it: the
+kernel's `ip6tnl`, set up by hand from the commands in `test/netns.sh`,
+with no DNS, no filter on what the exit sends back, and the packets that
+`ip6tnl` cannot carry lost (see *What is already there*). Elsewhere there
+was nothing.
 
 This design adds a client for the systems fips runs on besides Android and
 Windows: Linux first, then OpenWrt, FreeBSD and macOS. It has three modes:
@@ -149,11 +150,12 @@ questions*). A node that does not turn the client on is not changed by it.
   `payd/proto/vectors/advert.json` (`read` cases among them).
 - **Buying**, `fips-exit-pay` (phase 9 of [the paid exit's
   design](paid-exit.md)): terms, packages, keys, members, and channels in a
-  build that asks for them. Its own words for what it lacks: finding exits,
-  and the tunnel.
+  build that asks for them. Its own words for what it lacked then: finding
+  exits (`find` has done that since), and the tunnel (this design's).
 - **A test bed.** `test/netns.sh` stands a bridge in for the mesh and
   namespaces in for the clients, the exit and the internet, without root
-  (`unshare -Urnm`). Its clients are `ip6tnl` today.
+  (`unshare -Urnm`). Its clients were `ip6tnl` then; `fips-exit-client`
+  is a third one now.
 
 ## Architecture
 
@@ -702,9 +704,10 @@ A paid exit counts what all of them use against this node's package.
   SHA-256 of its own, so that the client still needs no crate beyond
   libc). A fips address (`fd…`) still does. The npub is what adverts,
   fips2go and `fips-exit-pay` name an exit by, and what `status` shows.
-- `fips-exit-pay find [--country CC] [--free | --paid] [--relays "<url>
-  ..."] [--history <file>]` asks relays for adverts: those named, or the list an exit
-  publishes to when its `ADVERT_RELAYS` says `default`, which fips2go asks
+- `fips-exit-pay find [--country CC] [--free | --paid] [--operator <npub>]
+  [--relays "<url> ..."] [--no-lan] [--history <file>] [--json]` asks
+  relays for adverts: those named, or the list an exit publishes to
+  when its `ADVERT_RELAYS` says `default`, which fips2go asks
   too (a relay on the mesh, then six public ones; `default` among those
   named stands for it). Running it is the consent: it asks only then, and a
   relay that is asked learns that this address looked for an exit (one on
@@ -905,8 +908,9 @@ Each has the answer this design assumes until someone says otherwise.
   Assumed: no, internet only. Carrying the mesh in would need a second way
   out, and one more thing to keep closed.
 - **Starting programs without a password.** `run` asks sudo for its
-  privileged half. Later, perhaps a rule that lets one group run that half
-  and nothing else.
+  privileged half. Decided: a sudoers rule that lets one group run that
+  half and nothing else, as [Using an exit](using-an-exit.md) shows;
+  through sudo every command reads the default config only.
 - **The daemon's privileges.** Assumed: root, as `fips-exitd`. A TUN made
   ahead and owned by a user of its own, and the right to raw sockets, would
   do for the apps' mode, at the price of a daemon that cannot make its TUN
@@ -923,8 +927,8 @@ Each has the answer this design assumes until someone says otherwise.
   mesh first in the default list, which exits publish to and clients ask
   over fips alone, and six public relays after it; the list is
   `DEFAULT_RELAYS` in `payd/proto/src/lib.rs`, whose test holds the
-  `fips-exit` script's equal to it, and fips2go asks the same from its
-  release after 0.14.0. An exit with `ADVERT_MDNS=on` is also found on its
+  `fips-exit` script's equal to it, and fips2go asks the same from
+  0.15.0. An exit with `ADVERT_MDNS=on` is also found on its
   local network, with no relay at all (from 0.7.0; fips2go from 0.16.0).
 - **pfSense and NixOS.** pfSense owns `pf` and rewrites its rules; a
   network's mode there would be pfSense's own gateway and policy routing,

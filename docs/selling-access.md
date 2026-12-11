@@ -86,7 +86,9 @@ sudo systemctl enable --now fips-exit-payd
   and country, and who is asking, with its package if it is in one. A caller
   is known by the address its connection comes from, which fips
   authenticates. `methods` says how one can pay right now: `cashu` while a
-  mint named in `MINTS` is reached, and nothing otherwise.
+  mint named in `MINTS` is reached, `bolt11` and `onchain` where that mint
+  gives invoices or takes the chain, and `channel` in a build that takes
+  channels ([Paying as it goes](channels.md)); nothing otherwise.
 - The npub is the only way to the exit: a node reaches a fips address only
   once it has resolved the npub it belongs to. The service answers requests
   for `<npub>.fips:5170` and for nothing else, not the bare address, and

@@ -121,10 +121,11 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
                                      it, where its own list names the exit too (--operator: only its)
   operator <npub> [--relays \"<url> ...\"] [--json]
                                      an organization's newest list of the exits it runs, on the relays
-  operator <npub> --exits \"<npub> ...\" [--name <text>] [--about <text>]
+  operator <npub> --exits \"<npub> ...\" [--name <text>] [--about <text>] [--relays \"<url> ...\"]
                                      a new list of its exits, to be signed with the organization's key in
                                      any Nostr signer: dated after its newest on the relays
-  operator --publish <file>          check a signed list as clients will (- for standard input), and
+  operator --publish <file> [--relays \"<url> ...\"]
+                                     check a signed list as clients will (- for standard input), and
                                      publish it to the relays
 
   <exit> left out: the exit fips-exit-client goes through (EXIT in /etc/fips-exit/client.conf), but for remove

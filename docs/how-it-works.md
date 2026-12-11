@@ -15,10 +15,11 @@ Two parts run on the exit:
 
 - **`fips-exitd`**, a small daemon (Rust, one dependency): raw sockets for
   the two next-header values on the mesh side, one TUN device
-  (`fipsexit0`) on the other. It admits a packet only from a listed client
-  and only when its inner source is that client's own address, and sends a
-  reply to the client its destination belongs to. The client list is the
-  allow-list: no entry, no traffic.
+  (`fipsexit0`) on the other. It admits a packet only from a listed client,
+  or in paid mode a member of an account with bytes left
+  ([Accounts](accounts.md)), and only when its inner source is that
+  client's own address, and sends a reply to the client its destination
+  belongs to. The client list is the allow-list: no entry, no traffic.
 - **`fips-exit`**, a script: the client list, the routes to the TUN, NAT
   (masquerade) to the uplink for both families, and an nftables table that
   lets clients reach the internet only — not this host, its other networks,

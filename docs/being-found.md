@@ -58,17 +58,17 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   stops drops out of the lists within three hours; nothing takes the advert
   back sooner.
 - **`default`** is the list clients ask: `fips-exit-pay find`, and fips2go
-  from its release after 0.14.0, unless its user changed it. It changes with releases, so an exit that
-  says `default` publishes where the clients of its time look. Today it is
-  a relay on the mesh,
+  from 0.15.0, unless its user changed it. It changes with releases, so
+  an exit that says `default` publishes where the clients of its time look.
+  Today it is a relay on the mesh,
   `ws://npub1lx2m36mtzpvae7caw6tphqzhuyufg82y63p8lvd8n6nvkdkw0thq08hdpz.fips`,
   which a phone reaches without the internet and which no public relay's
-  limits on a network can keep from it, and six public ones:
-  `nos.lol`, `offchain.pub`, `relay.snort.social`, `relay.nostr.net`,
-  `nostr.bitcoiner.social` and `relay.primal.net`, which took an advert
-  when the list was made (`relay.damus.io` refused every WebSocket then). Relays may be named beside
-  it (`default wss://relay.example.org`), twelve in all; each is published
-  to once.
+  limits on a network can keep from it, and six public ones: `nos.lol`,
+  `offchain.pub`, `relay.snort.social`, `relay.nostr.net`,
+  `nostr.bitcoiner.social` and `relay.primal.net`, which took an advert when
+  the list was made (`relay.damus.io` refused every WebSocket then). Relays
+  may be named beside it (`default wss://relay.example.org`), twelve in all;
+  each is published to once.
 - A relay on the internet (`wss://`) also learns this host's address, as
   with any connection; one on the mesh (`ws://<npub>.fips`) learns this
   node's npub, which the advert names anyway. Publish to more than one: a

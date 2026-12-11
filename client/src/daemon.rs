@@ -778,7 +778,8 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
             ],
         };
         for listen in listen {
-            crate::relay::spawn(state.clone(), listen).map_err(|e| format!("the DNS relay: {e}"))?;
+            crate::relay::spawn(state.clone(), listen, config.mesh_if.clone())
+                .map_err(|e| format!("the DNS relay: {e}"))?;
         }
     }
     if config.mode == crate::config::Mode::Machine {

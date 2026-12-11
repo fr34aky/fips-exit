@@ -21,9 +21,14 @@ its version, and that section becomes the release's notes
   port there with it. On an exit: `sudo systemctl restart fips-exit`, which
   runs `up`.
 - The client the same, on a network of strangers: its raw sockets took a
-  packet from its LAN as the exit's. They are bound to the mesh interface
-  now. On a client: `sudo systemctl restart fips-exit-client` (on OpenWrt
-  `/etc/init.d/fips-exit-client restart`).
+  packet from its LAN as the exit's, and its DNS relay took an answer from
+  there for whichever query waited with its ID, which it counted up from
+  one, on one port for the daemon's life. The raw sockets are bound to the
+  mesh interface; the relay asks each question from a socket of its own,
+  bound to the fips address and the mesh interface, on a port the kernel
+  picks, with a random ID, and takes only the exit's answer to that
+  question. On a client: `sudo systemctl restart fips-exit-client` (on
+  OpenWrt `/etc/init.d/fips-exit-client restart`).
 
 ## [0.12.0] - 2026-12-11
 

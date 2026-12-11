@@ -376,12 +376,15 @@ IPv4 address derived from the client's fips address.
     empty, if nscd is not running: the one thing written to the host); and
     a file is created only inside a cover.
 20. **DNS at the client's relay**, from any program in the namespace, and
-    the exit's answers. The relay reads only a message's header: a query
-    (response bit clear, at least 12 bytes) gets an ID of the relay's own,
-    at most 256 wait at once and each is forgotten after five seconds; an
-    answer is taken only from port 53 of the current exit's address, on a
-    socket bound to the node's fips address, and goes back to whoever asked
-    with that ID, with the asker's ID put back.
+    the exit's answers. The relay reads only a message's header and its
+    question: a query (response bit clear, exactly one question, read with
+    bounds) gets a random ID of the relay's own and a socket of its own,
+    bound to the node's fips address and to the mesh interface, on a port
+    the kernel picks, connected to port 53 of the current exit's address;
+    at most 256 wait at once, each for five seconds. An answer is taken only
+    on that socket, from the exit's address, with that ID and the query's
+    question (the name compared without regard to case, its type and class
+    exactly), and goes back to whoever asked, with the asker's ID put back.
 21. **`client.conf`**, root's, read by the daemon, `up`, `down`, `status`,
     `run`, `use` and `check`, and for `EXIT` alone by `fips-exit-pay`.
     Names that end up in `ip`, `nft` and paths (the namespace, the

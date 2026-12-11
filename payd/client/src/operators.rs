@@ -400,6 +400,18 @@ fn publish(
             operator::MAX_EXITS
         ))
     })?;
+    // Clients cut a name or a note that is too long: said before anyone
+    // sees it cut.
+    for (name, most) in [("name", MAX_NAME), ("about", MAX_ABOUT)] {
+        let long = held.tags.iter().find(|tag| tag[0] == name && tag[1].chars().count() > most);
+        if let Some(tag) = long {
+            return Err(Stop::Failed(format!(
+                "its {name} is {} characters long, of {most} at most: clients would cut it. A new one: \
+                 fips-exit-pay operator <npub> --exits \"<npub> ...\" --{name} ...",
+                tag[1].chars().count()
+            )));
+        }
+    }
     let ours = Known { operator: hex(&held.pubkey), created_at: held.created_at, id: hex(&held.id), list };
     let found = newest_on(asking, &ours.operator, now);
     if !said_of(failed, &found, relays, around) {
@@ -729,6 +741,14 @@ mod tests {
             (forged.to_string(), "does not hold"),
             (content.to_string(), "its content empty"),
             (three_names.to_string(), "no operator's list as clients read one"),
+            (
+                signed(55, NOW, &json!([["d", operator::D_TAG], ["name", "x".repeat(MAX_NAME + 1)]])).to_string(),
+                "its name is 41 characters long",
+            ),
+            (
+                signed(55, NOW, &json!([["d", operator::D_TAG], ["about", "é".repeat(MAX_ABOUT + 1)]])).to_string(),
+                "its about is 201 characters long",
+            ),
         ] {
             let asking: [(&Relay, Vec<SocketAddr>); 0] = [];
             let (ended, _, _) = around_of(&given, |around| publish("-", &relays, &asking, &[], NOW, around));

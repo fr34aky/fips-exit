@@ -40,7 +40,10 @@ sudo fips-exit status
 Changes apply at once; the daemon re-reads the list on SIGHUP, which the
 script sends. The list is `/etc/fips-exit/clients`. `/etc/fips-exit/config`
 takes `WAN=<interface>` (default: the interface of the default route),
-`MESH_IF=<interface>` (default `fips0`), `TUN=<name>` (default `fipsexit0`)
+`MESH_IF=<interface>` (default `fips0`) and `TUN=<name>` (default
+`fipsexit0`), for the script: `fips-exitd` takes them as `--mesh-if` and
+`--tun`, so other names go into a drop-in for `fips-exit.service` too, its
+`ExecStart` and the `fipsexit0` its `ExecStartPost` waits for;
 `BLOCK_CIDRS=<networks>` (IPv4 or IPv6, space separated: further
 destinations no client may reach), `DNS_UPSTREAMS=<addresses>` (the
 resolvers the clients' lookups are forwarded to; default: the host's
@@ -80,7 +83,9 @@ carried from it and to it. `status` then shows a line for each.
   to UDP port 53 on its exit's fips address, over the mesh, so that no name
   leaves through the phone's own network. The daemon forwards a listed
   client's query to the host's resolvers and returns the answer. Only listed
-  clients are answered, so it is not an open resolver for the mesh. It caches
+  clients are answered, and in paid mode the members of an account with
+  bytes left ([Accounts](accounts.md)), so it is not an open resolver for
+  the mesh. It caches
   nothing and validates nothing: it is as good as the resolver behind it,
   which also sees the names (from the exit, not from the client). An answer
   too large for one mesh packet is returned truncated; UDP only. At most 64
@@ -104,11 +109,14 @@ carried from it and to it. `status` then shows a line for each.
   that is not kept.
 - `fips-exit` adds its own nftables table and opens two firewalls it knows:
   fips's own (a drop-in `fips.d/fips-exit.nft` admitting next-header 4, 41
-  and 44 from the clients' addresses; `FIPS_FIREWALL=` in the config to
-  leave it alone) and ufw (runtime rules in its before-chains, tagged
-  `fips-exit`; `ufw reload` drops them and `fips-exit up` restores them).
-  Any other host firewall that drops by default must allow that input on
-  the mesh interface and forwarding for the TUN device itself.
+  and 44, and DNS queries on UDP port 53 while the daemon's resolver runs,
+  from the clients' addresses (in paid mode from any node, to this node's
+  own address), and the payment service's port while it listens;
+  `FIPS_FIREWALL=` in the config to leave it alone) and ufw (runtime rules
+  in its before-chains, tagged `fips-exit`; `ufw reload` drops them and
+  `fips-exit up` restores them). Any other host firewall that drops by
+  default must allow that input on the mesh interface and forwarding for the
+  TUN device itself.
 - `up` turns on IPv4 and IPv6 forwarding, and sets `accept_ra=2` on the
   uplink if it was 1, so an SLAAC uplink keeps its default route. `down`
   leaves forwarding as it is.

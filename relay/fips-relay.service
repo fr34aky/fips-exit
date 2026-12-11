@@ -1,0 +1,15 @@
+[Unit]
+Description=Relay on the fips mesh (strfry in Docker), at ws://<this node's npub>.fips
+Documentation=https://github.com/fr34aky/fips-exit/blob/main/docs/relay-on-the-mesh.md
+Requires=docker.service
+After=docker.service fips.service
+
+[Service]
+ExecStart=/opt/fips-relay/start
+ExecStop=/usr/bin/env docker stop fips-relay
+# Also while fips has no address yet, after a boot: tried again until it has.
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

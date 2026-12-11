@@ -1,0 +1,3 @@
+# The relay on the mesh, at port 80 of this node's fips address
+# (docs/relay-on-the-mesh.md): fips's firewall drops what nothing allows.
+tcp dport 80 accept comment "relay on the mesh"

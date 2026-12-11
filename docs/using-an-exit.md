@@ -363,7 +363,7 @@ mesh); and is a name answered. Its last line says what that means:
 | the exit answers over the mesh, nothing goes through it | it carries nothing for this node: not added, or no package (`fips-exit-pay terms`) |
 | the small ping to the exit only | large packets are lost on the way to the exit: names resolve, pages do not load |
 | the small ping through it only | fragments are lost, between here and the exit or beyond |
-| pings, and no name | the resolver does not answer: `DNS=` names another |
+| pings, and no name | the resolver does not answer: `DNS=` names another (the apps' mode, or the whole machine's with `RESOLVER=none`) |
 
 ## Settings
 

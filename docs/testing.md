@@ -7,7 +7,7 @@ What the tests are, what they need, and what each checks. The
 cargo test --workspace          # the daemon's admission and routing rules, and the client's
 cargo build --release --workspace && unshare -Urnm test/netns.sh
 cargo test --manifest-path payd/Cargo.toml   # the advert's tags, the price, the payment service, find
-python3 -I -m unittest discover -s test      # the script's advert, on Nostr and on the local network
+python3 -I -m unittest discover -s test      # the script's advert, on Nostr and on the local network; the relay on the mesh
 ```
 
 The namespace test runs the payment service too, a mint for it and a
@@ -33,7 +33,10 @@ may send as which address and where a reply goes, accounts and their
 bytes, the control socket's lines, and its DNS forwarding. Of the client,
 what needs no kernel: which packets it lets through to and from the exit,
 its config, the rules, rulesets and fw4 sections it would set up, its BPF
-program, its DNS relay, and choosing and checking an exit.
+program, its DNS relay, choosing and checking an exit, and its history of
+sessions: the line it writes (`payd/proto/vectors/history.json`), what it
+keeps, its measures, a drop counted once, and that a session ends where
+the exit changes.
 
 The second runs the daemon and the script against the real kernel, without
 root and without fips: network namespaces stand in for two clients, the
@@ -48,8 +51,10 @@ another address or fips's port, names through the relay for a program
 started with `run`, that packets made by the exit to pass for a LAN host or
 a mesh node are refused and that nothing unasked reaches a program, SIGHUP,
 `status`, `use` (by address and by npub, and refusing this node itself),
-`check` at the exit and at a node that carries nothing, that the namespace
-reaches nothing while the daemon is stopped, and `down`. The same client in
+`check` at the exit and at a node that carries nothing, that a change of
+exit ends a session in the history, reached or not, and that the session
+under way is written as the daemon stops, that the namespace reaches
+nothing while the daemon is stopped, and `down`. The same client in
 the whole machine's mode (`MODE=machine`), at a node whose own uplink
 leads straight to the internet stand-in: refused at an exit and where fips
 needs a name to come up; both families and TCP through the exit, while
@@ -95,9 +100,11 @@ The third is `payd/`, a workspace with a lockfile of its own, so that the
 daemon keeps its one dependency. `payd/proto` is a crate with no
 dependencies that the exit and its clients share: what an exit's advert on
 Nostr says (who it serves, where it is, and for a paid exit what it costs)
-and what a number of bytes costs at a price. It is checked against
-`payd/proto/vectors/advert.json`, and so is every other implementation of
-the same. `payd/payd` is the payment service: its config, its terms and
+and what a number of bytes costs at a price; an operator's list of its
+exits; and the client's history of sessions. It is checked against
+`payd/proto/vectors/advert.json`, `operator.json` and `history.json`, and
+so is every other implementation of the same.
+`payd/payd` is the payment service: its config, its terms and
 page, its HTTP server's limits over a real socket, its packages, and what
 is paid. `payd/test-mint` is a Cashu mint for the tests, in memory, with a
 Lightning backend that pays its own invoices (at once, or when a test says
@@ -108,7 +115,8 @@ paid late or never, a part of a price and more than a price arriving on
 the chain, an answer that never arrived and a service that died between a
 payment and its package among them. It is not
 installed, and nothing it gives out is worth anything. `payd/client` is
-`fips-exit-pay`, with four dependencies and none of the wallet's: what it
+`fips-exit-pay`, with four dependencies, five more for `find` (on by
+default), and the wallet's only in a build with channels: what it
 does with an answer that is not an exit's, an invoice that asks for another
 amount than the price, text that would write to the terminal, and a lost
 answer is tested against a stand-in, and what it buys is tested against the
@@ -123,7 +131,10 @@ another version, or beyond the size limit; and `find` lists and marks what
 a stand-in for the network announces while no relay answers, in its text
 and with `--json`, but not an announcement changed after it was signed;
 what is announced and not listed (another country than asked for, or
-anything with `--no-lan`) is no answer. *Run by* is tested with a stand-in
+anything with `--no-lan`) is no answer. What this node's own sessions
+say of each exit is shown under it, *worked for you* first and *avoid*
+last, and when `find` first listed it is noted (`seen`).
+*Run by* is tested with a stand-in
 relay asked the second question, for the lists of the operators its adverts
 name, on the same connection, and with a kept list: shown only where the
 advert and the list both say it, and kept newest first, never dropped for
@@ -164,7 +175,20 @@ back, Avahi's service file is XML that carries them, and a name is cut to
 fit a DNS label; the advert is announced with no relay named, and taken
 back when the exit stops or the setting is turned off; and no Avahi, no
 `systemctl` to ask, a daemon that does not run or a directory that cannot
-be written to are said, without stopping the advert on Nostr.
+be written to are said, without stopping the advert on Nostr. With
+`OPERATOR`: the advert names the operator as a key, the organization's
+newest list is read against `operator.json`, said to name the exit or not,
+and carried to the relays that lack it or have an older one, never one
+that does not hold; a relay that cannot be reached, `advert show`, and an
+`OPERATOR` that is no npub are said; and what 0.8.0's operator setting
+left is said until it is gone. Beside it, `test/test_relay.py` runs the
+relay on the mesh's write policy as strfry runs it, a line of JSON in and
+out for each event: adverts and lists taken in their form and refused out
+of it, with a reason; a list older than one pruned refused, and that one
+itself taken; anything else taken only from the keys in `authors` or from
+strfry itself. And the
+prune job against a stand-in for strfry: the lists no current advert
+names deleted and noted, the adverts left.
 
 The fifth, `test/machine-root.sh`, is what the namespace test cannot try
 without root, run as root in CI on a machine with systemd, cgroup v2 and

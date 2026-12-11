@@ -6,8 +6,10 @@ channel. Off unless you build it in, and it rests on a draft.
 ## Set up
 
 1. Set up [selling access](selling-access.md) first.
-2. Install the payment service built to take channels, and name the mints
-   of `MINTS` that are not your own:
+2. Install the payment service built to take channels, from a checkout
+   (a release is built without them: `git clone --branch v<version>
+   https://github.com/fr34aky/fips-exit`, and a Rust toolchain), and name
+   the mints of `MINTS` that are not your own:
 
    ```sh
    ./install.sh channels
@@ -40,7 +42,7 @@ A client of another revision opens no channel here, and is told which
 this exit has.
 
 ```sh
-./install.sh channels                       # the payment service, built to take channels
+./install.sh channels                       # the payment service, built to take channels (from a checkout)
 # in /etc/fips-exit/config:
 CHANNEL_MINTS="https://mint.example.org"    # of the mints in MINTS, those that are not your own
 sudo fips-exit channels                     # what was found of each mint, and the channels

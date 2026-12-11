@@ -139,17 +139,24 @@ IPv4 address derived from the client's fips address.
    address the operator named. The header is at most 8192 bytes and a
    message 65536, in one frame or in several. A relay has ten seconds to be
    reached and ten for all of its answer, however it spaces it out; the unit
-   has five minutes for all relays. The only thing acted on is an `OK` for
-   the event just sent; what is not JSON, or JSON too deep to read, is
-   passed over. What a relay says in words is printed, cut and with nothing
-   but printable characters. Whatever one relay does, the next is still
-   tried. A `wss://` relay's certificate is checked as Python checks any.
-   With `ADVERT_MDNS=on` the same signed advert goes to the local network
-   too: the script writes Avahi's service file,
+   has five minutes for all relays. What is acted on is an `OK` for the
+   event just sent and, with `OPERATOR` set, the operator's lists a relay
+   gives back to a question for them by author (20 at most): each is
+   checked as a client checks one (its id, its BIP-340 signature, its
+   author, kind, empty content and form, not dated ahead; a lone surrogate
+   makes it not hold), the newest is said in the journal, and that one is
+   sent on, unchanged, to the relays that lack it or have an older one. The
+   exit can neither change a list nor bring an older one back, since a
+   relay keeps the newest of an author's. What is not JSON, or JSON too
+   deep to read, is passed over. What a relay says in words is printed, cut
+   and with nothing but printable characters. Whatever one relay does, the
+   next is still tried. A `wss://` relay's certificate is checked as Python
+   checks any. With `ADVERT_MDNS=on` the same signed advert goes to the
+   local network too: the script writes Avahi's service file,
    `/etc/avahi/services/fips-exit.service` (0644, written whole and renamed
-   into place, its text XML-escaped), which Avahi announces; nothing is
-   read back. It takes the file away when the setting is off or the exit
-   is not running, and writes nothing else there.
+   into place, its text XML-escaped), which Avahi announces; nothing is read
+   back. It takes the file away when the setting is off or the exit is not
+   running, and writes nothing else there.
 8. **Requests to the payment service.** Anyone on the mesh may connect to
    `PAY_PORT` in paid mode; the firewalls are opened for that. A peer whose
    address is not a fips address is closed at once. A request must name
@@ -410,7 +417,22 @@ IPv4 address derived from the client's fips address.
     of a distant exit's current advert, announced here, is marked too.
     Only interfaces that broadcast are listened on (Linux's
     `/sys/class/net`): not fips's, not a tunnel, not loopback, so the
-    question does not go over the mesh or into an exit.
+    question does not go over the mesh or into an exit. **Run by:** on the
+    same connection, within the same ten seconds, a relay is asked for the
+    lists of the operators that its adverts that hold name, by author, 50
+    to a question and 10 questions at most, each a subscription of its own;
+    a list counts only by the same checks as an advert, with its content
+    empty, as `operator::List::read` reads it, and only where the exit's
+    advert names the operator too. The newest list of each operator shown
+    is kept in the state directory (`operators`, 0600, written whole and
+    renamed, under the lock `seen` takes, and read back as a relay's list
+    is read): 100 at most, besides those of exits in the history, so a
+    flood of made-up operators can push out at most the lists of exits this
+    node never used. The name in a list is shown as an advert's is, through
+    `plain`. `fips-exit-pay operator` asks the same relays for one
+    operator's lists, holds no key, and sends a list only once it holds,
+    by those checks and the relay on the mesh's limits, and no relay that
+    answered has a newer one.
 23. **`check`**, root, raw ICMP sockets: a ping to the exit the daemon
     goes through (the status file's, said beside the config's where they
     differ) over the mesh
@@ -1197,8 +1219,8 @@ IPv4 address derived from the client's fips address.
 - The advert's signature is BIP-340 as the BIP writes it, in Python, and not
   constant-time. It signs one public event an hour on the machine the key
   lives on; there is nobody to time it.
-- The advert says `allow-list` whatever `ACCESS` is, until something here
-  takes a payment: who is served is who the operator put there. The country
+- The advert says `allow-list`, also with `ACCESS=paid`, until the payment
+  service sells: who is served is who the operator put there. The country
   in it is the operator's claim and is checked only for being a country.
 - The advert tells the world that this npub is an exit, and tells each
   internet relay this host's address. That is its purpose, and it is the

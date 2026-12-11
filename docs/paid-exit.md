@@ -75,10 +75,12 @@ An exit that does not turn the mode on behaves exactly as it does now.
   `about` and a NIP-40 `expiration`, signed with the node's fips key by a
   standard-library BIP-340 signer and WebSocket client. The phone reads it in
   `shim/src/exitfind.rs` and drops an advert whose access word it does not
-  know. This repository publishes no advert yet.
+  know. This repository published no advert yet ([Being
+  found](being-found.md) has it now).
 - **The daemon sees every packet with its client's address**
-  (`from_mesh`, `from_tun`), which is where metering belongs. Today it counts
-  packets for the whole exit, not bytes per client (`Counters`).
+  (`from_mesh`, `from_tun`), which is where metering belongs. It counted
+  packets for the whole exit then, not bytes per client (`Counters`); an
+  account's bytes are metered since phase 4.
 - **fips-ui drives this repository's script.** Its helper runs
   `fips-exit add <fd-address> [name]` and `fips-exit remove <fd-address>` and
   uses their exit status; its server reads `/etc/fips-exit/clients` itself
@@ -137,18 +139,18 @@ a package serves several npubs.
 - A static client always wins over a member with the same address or the same
   inner IPv4 address.
 - A reload of the static list (SIGHUP, which every `add` and `remove` sends)
-  rebuilds only the static part. Today's reload replaces the whole table
-  (`State::reload_if_asked`); with accounts it must leave them in place.
+  rebuilds only the static part. The reload then replaced the whole table;
+  it leaves the accounts in place since phase 4 (`State::reload`).
 - Accounts live in memory. After a restart the table is empty and nobody but
   the static clients is carried, until the payment service has pushed its
   state again.
 
-**To fix before any of this:** `Clients::admits` accepts an IPv4 packet when
-its inner source equals `inner_ipv4(src)`, without checking that `src` is the
-address that owns that inner address. Today this cannot be used, because a
-second client with a clashing inner address is never on the list. A member
-admitted for IPv6 only (below) would be exactly such a client, and could then
-send as the address's real holder.
+**Fixed before any of this:** `Clients::admits` accepted an IPv4 packet when
+its inner source equalled `inner_ipv4(src)`, without checking that `src` was
+the address that owns that inner address. It could not be used then,
+because a second client with a clashing inner address was never on the
+list; but a member admitted for IPv6 only (below) is exactly such a client,
+and could have sent as the address's real holder. It checks that now.
 
 ### What is billed
 
@@ -304,10 +306,10 @@ in one JSON file. The Python publisher is tested against that file, and the
 payment service and fips2go's shim are to be, as the three implementations
 of `inner_ipv4` are held to one set of vectors today.
 
-What is published so far is the advert of an exit that sells nothing: the
-name, the note, the country, and `allow-list`, also with `ACCESS=paid`. The
-tags of a paid exit are specified and tested on both sides, and the script
-writes them once there is a payment service whose port it can name.
+The tags of a paid exit are specified and tested on both sides, and the
+script writes them while the payment service sells; until then, and with
+`ACCESS=paid` too, the advert says `allow-list`, with the name, the note
+and the country.
 
 The country is what the operator says. A client can compare it with where
 the exit's address is seen from once it is connected; nothing here does that
@@ -615,7 +617,7 @@ and `SECURITY-REVIEW.md`.
 | 6 | **Done.** Lightning: an invoice of the mint's for a package's price, in an order that is its buyer's alone; granted when the wallet has minted for it, and given up only on the mint's word after the invoice's end. |
 | 7 | **Done.** Paying out and sweeping: a token or a paid invoice on the operator's word, the wallet sent on to the operator's Lightning address above a threshold, a cap from which nothing is sold, and everything that leaves written down first. Later: a BOLT12 offer paid, and the wallet sent on to an offer or a BIP-353 name too (NUT-25). |
 | 8 | **Done.** On-chain: an address of the mint's in an order that is its buyer's alone; what is confirmed there buys at the package's rate as it arrives, until the order's end, which the page shows beside the address. |
-| 9 | **Done.** `fips-exit-pay`, a command line for a Linux node that buys: the terms, a package by token, invoice or on the chain, its order and its key, and who is in it. It holds no money, keeps the orders it made and the key in a file of its user's, and shows nothing to be paid that the exit's own terms do not name. Not in it: finding exits, and the tunnel. |
+| 9 | **Done.** `fips-exit-pay`, a command line for a Linux node that buys: the terms, a package by token, invoice or on the chain, its order and its key, and who is in it. It holds no money, keeps the orders it made and the key in a file of its user's, and shows nothing to be paid that the exit's own terms do not name. Not in it then: finding exits (`find`, since 0.2.0), and the tunnel (`fips-exit-client`, [the client's design](client.md)). |
 | 10 | Channels, in three steps. **Done:** what both ends of a channel compute (`payd/channel`), by the draft's vectors and against a real mint. **Done:** the exit takes payment by channel, in a build that asks for it (`--features channels`): at the mints named in `CHANNEL_MINTS`, each after the exit's own test of it; an update is checked without the mint and buys bytes for a package; the channel is closed at half its life, and its request written down before it is sent. **Done:** a Linux node pays by one, in a build of `fips-exit-pay` that asks for it: `channel open` locks a token at its mint and offers the channel, `pay` and `keep` sign over more of it, `close` brings home what is left as a token, and after the expiry all of it without the exit. That build holds money (a key and proofs, in the file of what it keeps) and asks the mint from the node's own address. |
 
 The tests for the payment phases run against a real Cashu mint started

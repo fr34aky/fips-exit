@@ -1,0 +1,21 @@
+#!/bin/sh
+# Runs the relay on the mesh: strfry in Docker, at port 80 of this node's
+# fips address alone, so that clients reach it as ws://<this node's npub>.fips
+# and nothing of it listens on the internet. fips-relay.service runs this.
+# See docs/relay-on-the-mesh.md.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+mesh=${MESH_IF:-fips0}
+address=$(ip -6 -o addr show dev "$mesh" 2>/dev/null | awk '$4 ~ /^fd/ { sub("/.*", "", $4); print $4; exit }')
+if [ -z "$address" ]; then
+    echo "$mesh has no fips address yet: is fips running?" >&2
+    exit 1
+fi
+mkdir -p "$here/db"
+docker rm -f fips-relay >/dev/null 2>&1 || true
+exec docker run --rm --name fips-relay --log-driver local \
+    -p "[$address]:80:7777" \
+    -v "$here/strfry.conf:/etc/strfry.conf:ro" \
+    -v "$here:/relay:ro" \
+    -v "$here/db:/app/strfry-db" \
+    dockurr/strfry:1.1.3

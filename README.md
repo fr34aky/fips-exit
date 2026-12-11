@@ -94,7 +94,8 @@ has the rest.
 | | |
 |---|---|
 | [Running an exit](docs/running-an-exit.md) | clients, settings, counting, and what the operator and the client should know |
-| [Being found](docs/being-found.md) | the advert, on Nostr and on the local network |
+| [Being found](docs/being-found.md) | the advert, on Nostr and on the local network; an organization's name on its exits (`OPERATOR`, its signed list) |
+| [Running a relay on the mesh](docs/relay-on-the-mesh.md) | a how-to: a Nostr relay of your own that fips nodes reach over fips alone, for exits' adverts |
 | [Selling access](docs/selling-access.md) | the payment service: packages for tokens, Lightning and bitcoin, the wallet, packages given away |
 | [Paying as it goes](docs/channels.md) | payment channels, on the exit's side |
 | [Using an exit from Linux](docs/using-an-exit.md) | `fips-exit-client`: programs, the whole machine, or a network behind a router through an exit; their names, what gets in |
@@ -104,7 +105,7 @@ has the rest.
 | [Testing](docs/testing.md) | what the tests check, and what they need |
 | [Design of paid exits](docs/paid-exit.md) | the design, its phases and its open questions |
 | [Design of the client](docs/client.md) | a client for Linux, OpenWrt, FreeBSD and macOS: chosen programs, the whole machine, or a network behind a router; the design and its phases |
-| [Design of the reputation of exits](docs/reputation.md) | what a client learns of each exit it used, and shows where exits are found; what others can see: buyers' reports of problems, the exit's proven age, and the operator, for organizations that want to be known (proposed) |
+| [Design of the reputation of exits](docs/reputation.md) | what a client learns of each exit it used, and shows where exits are found; what others can see: buyers' reports of problems, the exit's proven age, and the operator, for organizations that want to be known (phase 1 released in 0.10.0, phase 5 built; the others proposed) |
 | [Design of the Web of Trust](docs/web-of-trust.md) | withdrawn: who runs an exit, and whether the user's own people know them; the reputation of exits replaces it |
 | [Security review](SECURITY-REVIEW.md) | trust boundaries, known gaps, deliberate choices |
 | [The Nostr mirror](docs/nostr-mirror.md) | the repository on ngit, keeping it in step, pull requests opened there |

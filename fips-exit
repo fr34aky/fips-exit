@@ -872,7 +872,7 @@ MAX_RELAYS = 12
 # public relay's limits on a network can keep from it; then public relays
 # that took adverts when this list was made. Held equal to DEFAULT_RELAYS in
 # payd/proto/src/lib.rs, which fips-exit-pay reads, by its tests; fips2go
-# asks the same from its release after 0.14.0.
+# asks the same from 0.15.0.
 DEFAULT_RELAYS = [
     "ws://npub1lx2m36mtzpvae7caw6tphqzhuyufg82y63p8lvd8n6nvkdkw0thq08hdpz.fips",
     "wss://nos.lol",

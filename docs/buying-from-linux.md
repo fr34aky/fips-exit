@@ -29,7 +29,7 @@ your own, and an invoice or an address is paid from one. (A build that
 pays by channel does hold money: *Paying by channel*, below.)
 
 ```sh
-./install.sh client      # builds and installs fips-exit-pay, and nothing else
+./install.sh client      # fips-exit-pay, and fips-exit-client with its unit and client.conf (built first in a checkout)
 ```
 
 ```sh
@@ -116,10 +116,11 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   is the exit, wherever it was heard; everything else in it is the
   operator's word. The mark says where it was heard, not where the exit is:
   anyone on the network can announce a copy of an exit's advert. A paid
-  exit is asked for its own terms before anything is paid. It is the one
-  command that goes beyond the mesh, to relays over TLS and to the local
-  network; a build without it (`--no-default-features`) names exits by
-  their npubs alone.
+  exit is asked for its own terms before anything is paid. It and
+  `operator` (below) are the commands that go beyond the mesh, to relays
+  over TLS and to the local network (and `channel`, to a mint, in a build
+  that pays by channel); a build without `find` (`--no-default-features`)
+  has neither, and names exits by their npubs alone.
 - **What worked for you.** Under each exit `find` says what this node's own
   sessions through it were, from `fips-exit-client`'s history
   ([Reputation of exits](reputation.md)), and lists those first that
@@ -148,17 +149,26 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   ```text
     run by "Example Networks", npub1…
     run by "Example Networks", npub1… (its list of 2026-12-01; no relay reached)
+    run by "Example Networks", npub1… (its list of 2026-12-01, kept here)
   ```
+
+  The last two are lists kept here: no relay was reached, or none had a
+  list of the organization's as new.
 
   The name is the organization's word, as an exit's name is; the npub is
   what was checked, and the account behind it is for you to judge, in any
   Nostr client. Either one alone shows nothing. The newest list of each
   organization shown is kept here (`operators` in the state directory, 100
-  of them), so that a relay with an older list cannot undo an exit's
-  taking off, and the link is known without a relay, as of the list's
-  date. `--operator <npub>` lists that organization's exits alone; the
-  order does not change for it. With `--json`, `operator` (`npub`, `name`,
-  `about`, `list_at`, `current`: whether a relay gave the list now).
+  at most, beside every one that runs an exit this node used), so that a
+  relay with an older list cannot undo an exit's taking off, and the link is
+  known without a relay, as of the list's date. `--operator <npub>` lists
+  that organization's exits alone; the order does not change for it. With
+  `--json`, `operator` (`npub`, `name`, `about`, `list_at`, `current`:
+  whether a relay gave the list now).
+- **For an organization:** `fips-exit-pay operator` shows its newest list
+  of its exits, prints a new one to be signed elsewhere, and checks and
+  publishes a signed one ([The organization's
+  list](being-found.md#the-organizations-list)).
 - Not in it: the tunnel itself, which is `fips-exit-client`'s.
 
 ### Paying by channel

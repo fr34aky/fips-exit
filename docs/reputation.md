@@ -1,17 +1,17 @@
 # Reputation of exits: design
 
-**Status: phase 1 released in 0.10.0; phases 3 to 5 designed, proposed
-(2026-12-11); phase 5 built in fips-exit (the exit, `find` and
-`fips-exit-pay operator`), not released.** Decided with the
-user that day: what a client measures, states rather than a score, and no
-probing; for what is published, reports weighted by what was paid,
-anonymous unless the reporter puts their name to one, never the client's
-fips npub, the exit's age proven with OpenTimestamps, and no bond; an
-operator known by a list it signs, if it wants to be. Phase 1, *worked for
-you* from the client's own history, is built in fips-exit: the daemon
-keeps the history, `fips-exit-pay find` shows it. Where it differs from
-what was proposed, this says what was built. What is marked *to be tried*
-is what the design rests on and nobody has run yet.
+**Status: phase 1 released in 0.10.0; phase 5 built in fips-exit (the
+exit, `find` and `fips-exit-pay operator`) and on the relay on the mesh,
+not released; phases 1b, 2, 3 and 4 designed, proposed (2026-12-11).**
+Decided with the user that day: what a client measures, states rather than a
+score, and no probing; for what is published, reports weighted by what was
+paid, anonymous unless the reporter puts their name to one, never the
+client's fips npub, the exit's age proven with OpenTimestamps, and no bond;
+an operator known by a list it signs, if it wants to be. Phase 1, *worked
+for you* from the client's own history, is built in fips-exit: the daemon
+keeps the history, `fips-exit-pay find` shows it. Where it differs from what
+was proposed, this says what was built. What is marked *to be tried* is what
+the design rests on and nobody has run yet.
 
 ## What this is for
 
@@ -79,10 +79,10 @@ What it cannot show is whether an exit logs or changes what it carries.
   and npub where it is named by one; packets and bytes each way; when a
   packet last came from the exit and last went to it; DNS questions
   relayed to the exit's resolver and answers. They are counts of one run,
-  gone when it stops; and of the run, not of the exit: `fips-exit-client
-  use` changes the exit (SIGHUP) and keeps the counts and times, so the
-  status file shows the old exit's bytes under the new one's name. Phase 1
-  splits them where the exit changes.
+  gone when it stops; and of the run, not of the exit: before 0.10.0,
+  `fips-exit-client use` changed the exit (SIGHUP) and kept the counts and
+  times, so the status file showed the old exit's bytes under the new
+  one's name. Phase 1 splits them where the exit changes.
 - **The DNS relay**, with `DNS=exit`, sends programs' questions to the
   exit's resolver straight over the mesh, not through the tunnel, and
   notes when each was sent (`client/src/relay.rs`), so the time to its
@@ -506,14 +506,18 @@ then has to publish again. Nothing of it goes into the mDNS record.
 
 ### The relay on the mesh
 
-Its write policy, which lives on its host and not in this repository,
-takes adverts alone today (kind 30078, `d` = `fips-exit`, an expiration
-within 31 days, at most 30 tags and 8 KiB). Beside them it takes lists:
+Its write policy, `relay/write-policy.py` here with the job that prunes
+(how to run a relay like it: [Running a relay on the
+mesh](relay-on-the-mesh.md)), took adverts alone before phase 5 (kind
+30078, `d` = `fips-exit`, an expiration within 31 days, at most 30 tags and
+8 KiB). Beside them it now
+takes lists, and its host prunes them (both in place since 2026-12-11):
 
 - kind 30078, `d` = `fips-exit-operator-list`, from any key; the content
-  empty; no tags but `d`, at most one `name` (up to 40 characters) and one
-  `about` (up to 200), and `p` (64 lowercase hex digits, at most 100 of
-  them); at most 110 tags and 16 KiB in all; no expiration needed.
+  empty; no tags but `d`, at most one `name` and one `about` (which clients
+  cut to 40 and 200 characters, as the relay does not), and `p` (64
+  lowercase hex digits, at most 100 of them); at most 110 tags and 16 KiB
+  in all; no expiration needed.
 - **Pruned.** An advert's expiration takes it off: three hours for an
   exit's, at most 31 days by the policy. A list has none, and operator keys
   cost nothing, so lists made up by the thousand would stay for good. A
@@ -528,7 +532,9 @@ within 31 days, at most 30 tags and 8 KiB). Beside them it takes lists:
   could be sent again, by that exit, once the newer one was pruned. The job
   keeps, for each list it deletes, its author, `created_at` and id (a line
   each, kept for good), and the policy refuses a list of that author that
-  is not newer, by the order of *It says* above.
+  is older, by the order of *It says* above. The pruned list itself is
+  taken again: the exits that name its operator carry it once they are
+  back.
 - **What it does not stop.** Exit keys cost nothing either: lists of
   made-up operators, each named by a made-up advert published every day,
   stay. Pruning makes that a cost of sending, not of storing once; a cap
@@ -575,8 +581,8 @@ Public relays keep lists, or drop them, by their own rules, as any event.
   longest ago go first, but never one that runs an exit in the client's
   own history. Operator keys cost nothing, so made-up exits and operators
   that name each other could push out the list of an exit this client
-  never used; an older list counts again then only where every relay
-  reached still serves it.
+  never used; an older list counts again then where no relay reached
+  gives a newer one.
   A copy of the list in the advert was the first idea: it does not fit an
   mDNS packet once a company has more than a few exits, and a copy kept by
   an exit whose key someone else now holds would outlast the taking off.
@@ -586,7 +592,11 @@ Public relays keep lists, or drop them, by their own rules, as any event.
   ```text
     run by "Example Networks", npub1…
     run by "Example Networks", npub1… (its list of 2026-12-01; no relay reached)
+    run by "Example Networks", npub1… (its list of 2026-12-01, kept here)
   ```
+
+  The last two are kept lists: no relay was reached, or none gave a list
+  of the operator's as new.
 
   With `--json`, `operator` (`npub`, `name`, `about`, `list_at`, `current`).
   `find --operator npub1…` lists only that operator's exits. The order of
@@ -621,7 +631,7 @@ Public relays keep lists, or drop them, by their own rules, as any event.
 | 2 | The same in fips2go: its own history, the chip and the balloon | fips2go |
 | 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` | fips-exit, then fips2go |
 | 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word | fips-exit, then fips2go |
-| 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; each exit carrying its operator's list; the relay on the mesh's policy and its daily pruning. It does not wait for 3 or 4 | fips-exit and the mesh relay's host, then fips2go and fips-ui |
+| 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; each exit carrying its operator's list; the relay on the mesh's policy and its daily pruning. It does not wait for 3 or 4 (built in fips-exit and on the mesh relay's host) | fips-exit and the mesh relay's host, then fips2go and fips-ui |
 
 ## Open questions
 

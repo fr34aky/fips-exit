@@ -1300,6 +1300,22 @@ class Operator(AdvertCommand):
         self.configure(ADVERT_RELAYS=" ".join(r.url for r in relays),
                        OPERATOR=operator or bech32("npub", x.schnorr_pubkey(OPERATOR_KEY)))
 
+    def test_the_record_is_readable_whatever_the_umask(self):
+        # A hardened host's root runs with umask 077: the directory fips-exit
+        # makes for the record is still 0755, and the record 0644.
+        x.ADVERT_STATE = os.path.join(self.dir.name, "new", "state", "advert.json")
+        old = os.umask(0o077)
+        try:
+            x.write_advert_state({"at": 1})
+        finally:
+            os.umask(old)
+        self.assertEqual(os.stat(os.path.dirname(x.ADVERT_STATE)).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(x.ADVERT_STATE).st_mode & 0o777, 0o644)
+        # A directory that is there keeps the mode it has: that is its owner's.
+        os.chmod(os.path.dirname(x.ADVERT_STATE), 0o750)
+        x.write_advert_state({"at": 2})
+        self.assertEqual(os.stat(os.path.dirname(x.ADVERT_STATE)).st_mode & 0o777, 0o750)
+
     def test_each_run_keeps_what_it_did_for_anyone_to_read(self):
         relay = self.relay()
         self.configure(ADVERT_RELAYS=relay.url)

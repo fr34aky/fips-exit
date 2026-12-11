@@ -75,8 +75,9 @@ carried from it and to it. `status` then shows a line for each.
 - `status --json` says it as one line of JSON, for programs such as
   fips-ui: the daemon, the TUN's counts, each client's where they are kept,
   and with `ACCESS=paid` the accounts and the payment service, its page or
-  why it will not start (the mints are in `wallet --json`). `accounts`,
-  `wallet`, `orders` and `packages` take `--json` too.
+  why it will not start (the mints are in `wallet --json`; the payment
+  channels `status` lists are in no `--json`). `accounts`, `wallet`,
+  `orders` and `packages` take `--json` too.
 - The daemon counts or not as the config said when it started. `status` asks
   the daemon, and says so when the config has changed since.
 - It is off unless you turn it on. An operator who counts should say so to

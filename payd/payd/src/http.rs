@@ -5,7 +5,7 @@
 //! how long its header may take and how large it may be, how long the
 //! whole request may take, how long a connection may last, how large its
 //! body may be. When every place is taken, a connection that is only
-//! waiting, and has sent nothing of a request, makes room for a newcomer.
+//! waiting, and has sent nothing for a while, makes room for a newcomer.
 //! A request names this exit in its `Host` header or is refused: a page on
 //! some other site must not be able to read what this one says to a
 //! browser on the mesh. A request that changes something comes from this
@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::header::{self, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -55,6 +55,10 @@ pub struct Limits {
     pub header_time: Duration,
     pub request_time: Duration,
     pub lifetime: Duration,
+    /// How long a connection is let be, from when it was made or its last
+    /// answer written, before one that has sent nothing in that time
+    /// counts as only waiting: its request may be on its way.
+    pub settle_time: Duration,
     /// The most a request's header may be, in bytes, and its body.
     pub header_bytes: usize,
     pub body_bytes: usize,
@@ -68,6 +72,7 @@ impl Default for Limits {
             header_time: Duration::from_secs(5),
             request_time: Duration::from_secs(15),
             lifetime: Duration::from_secs(60),
+            settle_time: Duration::from_secs(1),
             header_bytes: 16 * 1024,
             // A token of many proofs, as a form sends it.
             body_bytes: 32 * 1024,
@@ -348,12 +353,15 @@ async fn body_of(body: Incoming, most: usize, time: Duration) -> Option<Bytes> {
 const ROOM_TIME: Duration = Duration::from_millis(500);
 
 /// The connections open now: when every place is taken, the one that has
-/// waited longest for a request and has sent nothing of one is asked to
-/// go. hyper closes such a connection at once when asked to (its
+/// waited longest for a request, and has sent nothing for its settle time
+/// since it was made or its last answer was written, is asked to go. hyper
+/// closes such a connection at once when asked to (its
 /// `graceful_shutdown`), and one in the middle of a request, or of its
-/// answer, only when that is over: nobody's request is cut short, or
-/// answer lost, to make room. What is in the middle of a request is held
-/// to its time instead.
+/// answer, only when that is over. A request that hyper has read, or that
+/// came while the answer before it was given, makes its connection heard;
+/// and one that is just made, or just answered, is let be for its settle
+/// time, in which hyper reads what is on its way. What is in the middle of
+/// a request is held to its time instead.
 #[derive(Default)]
 struct Open {
     next: u64,
@@ -363,11 +371,12 @@ struct Open {
 /// An open connection, as [`Open`] knows it.
 struct Held {
     /// Since when it waits for a request: since it was made, or its last
-    /// answer was given.
+    /// answer was written.
     since: Instant,
-    /// One of its requests is being answered.
+    /// One of its requests is being answered, until its answer is written.
     answering: bool,
-    /// Something of a request has come since `since`.
+    /// Something has come of a request that is not answered yet: since it
+    /// was made, or since the last request's body was read whole.
     heard: Arc<AtomicBool>,
     /// Told when it is to go.
     leave: Arc<Notify>,
@@ -375,14 +384,15 @@ struct Held {
 }
 
 impl Open {
-    /// Ask the connection that has waited longest, and heard nothing, to
-    /// go. Whether there was one.
-    fn make_room(open: &Mutex<Open>) -> bool {
+    /// Ask the connection that has waited longest, and heard nothing for
+    /// at least `settle` of that, to go. Whether there was one.
+    fn make_room(open: &Mutex<Open>, settle: Duration) -> bool {
         let mut open = open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let quiet = open
             .all
             .values_mut()
             .filter(|held| !held.answering && !held.leaving && !held.heard.load(Ordering::Relaxed))
+            .filter(|held| held.since.elapsed() >= settle)
             .min_by_key(|held| held.since);
         let Some(held) = quiet else { return false };
         held.leaving = true;
@@ -414,14 +424,53 @@ impl Entry {
         held.since
     }
 
-    /// Its answer is given: the next request is waited for.
+    /// The request's body is read whole: what came so far was this
+    /// request. What comes from now on is another's.
+    fn read_whole(&self) {
+        let open = self.open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(held) = open.all.get(&self.id) {
+            held.heard.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Its answer is written (hyper is done with its body): the next
+    /// request is waited for.
     fn answered(&self) {
         let mut open = self.open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(held) = open.all.get_mut(&self.id) {
             held.answering = false;
             held.since = Instant::now();
-            held.heard.store(false, Ordering::Relaxed);
         }
+    }
+}
+
+/// An answer's body, which tells its connection's [`Entry`] when hyper is
+/// done with it: the answer is written then.
+struct Answering<B> {
+    body: B,
+    entry: Arc<Entry>,
+}
+
+impl<B: Body + Unpin> Body for Answering<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<B::Data>, B::Error>>> {
+        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+impl<B> Drop for Answering<B> {
+    fn drop(&mut self) {
+        self.entry.answered();
     }
 }
 
@@ -531,7 +580,7 @@ pub async fn serve(listener: TcpListener, site: Arc<Site>, limits: Limits, admit
         let Some(peer_place) = PeerPlace::take(&peers, peer, limits.per_peer) else { continue };
         let place = match all.clone().try_acquire_owned() {
             Ok(place) => place,
-            Err(_) if Open::make_room(&open) => {
+            Err(_) if Open::make_room(&open, limits.settle_time) => {
                 match tokio::time::timeout(ROOM_TIME, all.clone().acquire_owned()).await {
                     Ok(Ok(place)) => place,
                     _ => continue,
@@ -559,16 +608,20 @@ pub async fn serve(listener: TcpListener, site: Arc<Site>, limits: Limits, admit
                     let left = (waited_since + limits.request_time).saturating_duration_since(Instant::now());
                     let (parts, body) = request.into_parts();
                     let response = match body_of(body, limits.body_bytes, left).await {
-                        Some(body) => match route(&site, mesh_peer, &Request::from_parts(parts, ()), &body) {
-                            Answer::Now(response) => response,
-                            Answer::Buy(asked, kind) => orders::respond(&site, mesh_peer, &asked, kind, until).await,
-                            #[cfg(feature = "channels")]
-                            Answer::Channel(asked) => crate::channels::respond(&site, mesh_peer, &asked).await,
-                        },
+                        Some(body) => {
+                            entry.read_whole();
+                            match route(&site, mesh_peer, &Request::from_parts(parts, ()), &body) {
+                                Answer::Now(response) => response,
+                                Answer::Buy(asked, kind) => {
+                                    orders::respond(&site, mesh_peer, &asked, kind, until).await
+                                }
+                                #[cfg(feature = "channels")]
+                                Answer::Channel(asked) => crate::channels::respond(&site, mesh_peer, &asked).await,
+                            }
+                        }
                         None => plain(StatusCode::PAYLOAD_TOO_LARGE, "a body too large, or too slow"),
                     };
-                    entry.answered();
-                    Ok::<_, Infallible>(response)
+                    Ok::<_, Infallible>(response.map(|body| Answering { body, entry }))
                 }
             });
             let connection = http1::Builder::new()
@@ -960,7 +1013,12 @@ mod tests {
     /// left to finish it.
     #[tokio::test]
     async fn a_newcomer_has_room_made_by_one_that_only_waits() {
-        let limits = Limits { connections: 2, header_time: Duration::from_secs(30), ..Limits::default() };
+        let limits = Limits {
+            connections: 2,
+            header_time: Duration::from_secs(30),
+            settle_time: Duration::from_millis(100),
+            ..Limits::default()
+        };
         let at = server(limits, |_| true).await;
         let request = b"GET /v1/terms HTTP/1.1\r\nHost: npub1example.fips:5170\r\nConnection: close\r\n\r\n";
         let mut busy = TcpStream::connect(at).await.unwrap();
@@ -987,6 +1045,35 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(exchange(at, request).await, "", "no room");
+    }
+
+    /// A connection just made is let be for its settle time, though it has
+    /// sent nothing yet: its request may be on its way. Then it makes room.
+    #[tokio::test]
+    async fn a_connection_just_made_is_let_be() {
+        let limits = Limits {
+            connections: 1,
+            header_time: Duration::from_secs(30),
+            settle_time: Duration::from_millis(500),
+            ..Limits::default()
+        };
+        let at = server(limits, |_| true).await;
+        let request = b"GET /v1/terms HTTP/1.1\r\nHost: npub1example.fips:5170\r\nConnection: close\r\n\r\n";
+        let mut first = TcpStream::connect(at).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(exchange(at, request).await, "", "no room: the first is let be");
+        first.write_all(request).await.unwrap();
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(10), first.read_to_end(&mut answer)).await;
+        assert!(String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 200"), "{answer:.40?}");
+        // One that has sent nothing for longer makes room.
+        let mut second = TcpStream::connect(at).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let answer = exchange(at, request).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "room was made: {answer:.40}");
+        let mut rest = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(1), second.read_to_end(&mut rest)).await;
+        assert!(matches!(closed, Ok(Ok(0))), "the second went: {closed:?}");
     }
 
     #[tokio::test]

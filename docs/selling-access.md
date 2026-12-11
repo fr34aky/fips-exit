@@ -105,7 +105,7 @@ sudo systemctl enable --now fips-exit-payd
   16 KiB within 5 seconds (and a connection that sends nothing, after an
   answer too, is closed then), the whole request with a body of 32 KiB
   within 15, a minute for a connection. When all 64 are taken, one that
-  only waits is closed for a newcomer.
+  has sent nothing for a second is closed for a newcomer.
 
 ### Which mints
 

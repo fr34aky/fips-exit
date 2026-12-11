@@ -11,10 +11,11 @@ its version, and that section becomes the release's notes
 
 - The payment service gives a request 15 seconds in all, its header and
   body together, where the body alone had 15 after the header's 5. When its
-  64 connections are all taken, the one that has waited longest without
-  sending anything of a request is closed to let the newcomer in, where the
-  newcomer was turned away: peers that open connections and say nothing no
-  longer keep everyone else out. A request being answered is never cut
+  64 connections are all taken, the one that has waited longest, and sent
+  nothing for a second since it was made or last answered, is closed to let
+  the newcomer in, where the newcomer was turned away: peers that open
+  connections and say nothing no longer keep everyone else out. A request
+  being answered, or one sent while the answer before it is, is never cut
   short for it.
 
 ### Fixed

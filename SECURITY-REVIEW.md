@@ -179,11 +179,14 @@ IPv4 address derived from the client's fips address.
    after an answer too; the whole request, its body of 32 KiB at most
    with it, has 15 seconds from when it is waited for; a connection has a
    minute. There are 64 connections at once and 8 from one address. When
-   all 64 are taken, the one that has waited longest and sent nothing of a
-   request is closed to let a newcomer in (hyper's graceful shutdown,
-   which closes only such a connection at once; one in the middle of a
-   request, or of its answer, would be closed after it); where there is
-   none, the newcomer is closed.
+   all 64 are taken, the one that has waited longest, and has sent nothing
+   for a second since it was made or its last answer was written, is
+   closed to let a newcomer in (hyper's graceful shutdown, which closes
+   only such a connection at once; one in the middle of a request, or of
+   its answer, would be closed after it). What comes while an answer is
+   given counts as sent; in the second, hyper reads what is on its way.
+   A request that starts after it can meet a connection that is closing,
+   as at any idle timeout. Where there is none, the newcomer is closed.
    What changes something is JSON (`application/json`, from a program or
    this page, never with another site's `Origin` or `Sec-Fetch-Site`), or a
    form from this exit's own page: its `Origin`, or the browser's own

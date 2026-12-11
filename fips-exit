@@ -375,19 +375,71 @@ def pay_port(config, strict=True):
     return None
 
 
+PAYD_UNIT = "fips-exit-payd.service"
+
+
+def payd_pid():
+    """The payment service's process, as systemd says (its unit's MainPID),
+    or 0 when it does not run or nobody can say. Not by a process's name:
+    any user can start a program called fips-exit-payd."""
+    try:
+        shown = run("systemctl", "show", "-p", "MainPID", "--value", PAYD_UNIT, check=False).stdout.strip()
+    except OSError:  # no systemctl
+        return 0
+    return int(shown) if shown.isdigit() else 0
+
+
+def listening_inodes(port):
+    """The sockets that listen on TCP `port` in this network namespace, by
+    their inodes, as the kernel lists them (/proc/net/tcp6 and tcp)."""
+    inodes = set()
+    for table in ("/proc/net/tcp6", "/proc/net/tcp"):
+        try:
+            with open(table) as file:
+                lines = file.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            # local address:port, remote, state (0A: listening), ..., inode
+            if len(fields) > 9 and fields[3] == "0A" and fields[1].rpartition(":")[2] == f"{port:04X}":
+                inodes.add(fields[9])
+    return inodes
+
+
+def holds_socket(pid, inodes):
+    """Does process `pid` hold one of the sockets `inodes`?"""
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return False
+    for fd in fds:
+        try:
+            target = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target[8:-1] in inodes:
+            return True
+    return False
+
+
 def payd_listens(port, wait=10.0):
-    """Is the payment service listening on `port`? Asked of the kernel, in
-    this network namespace, so that the port is opened to the mesh for the
-    service and for nothing else that might listen there. While its process
-    runs and has not bound yet (it waits for fips's address, as the daemon
-    does) it is waited for, `wait` seconds at most."""
+    """Is the payment service listening on `port`? The service is the
+    process systemd runs for its unit, and the kernel says whether that
+    process holds a socket that listens there, in this network namespace:
+    so the port is opened to the mesh for the service and for nothing else
+    that might listen there, whatever it calls itself. While the service's
+    process runs and has not bound yet (it waits for fips's address, as the
+    daemon does) it is waited for, `wait` seconds at most."""
     deadline = time.monotonic() + wait
     while True:
-        shown = run("ss", "-Hltnp", f"sport = :{port}", check=False).stdout
-        if '"fips-exit-payd"' in shown:
+        pid = payd_pid()
+        if not pid:
+            return False
+        inodes = listening_inodes(port)
+        if inodes and holds_socket(pid, inodes):
             return True
-        running = run("pgrep", "-x", "fips-exit-payd", check=False).returncode == 0
-        if not running or time.monotonic() >= deadline:
+        if not os.path.exists(f"/proc/{pid}") or time.monotonic() >= deadline:
             return False
         time.sleep(0.25)
 

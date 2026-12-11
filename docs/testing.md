@@ -77,7 +77,9 @@ leaves; `LAN_ACCESS`, set by a reload, lets it reach the second network;
 with `KILL_SWITCH=off` it uses the router's own connection meanwhile; and
 `down` leaves a rule of someone else's. Then
 the same exit with `ACCESS=paid`, behind a stand-in for fips's firewall: no
-node without an account is carried, two members share an account counted to
+node without an account is carried, the payment service's port is opened
+for the process systemd says is the service (a stand-in for `systemctl`
+says it) and not for one that only calls itself so, two members share an account counted to
 the byte and are cut off at the grant, a member reaches the internet and
 neither the uplink's LAN nor port 25, the payment service tells a node that
 is no client what the exit costs and who it is, a node that is nobody's buys

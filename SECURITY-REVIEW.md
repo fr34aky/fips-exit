@@ -685,8 +685,11 @@ IPv4 address derived from the client's fips address.
   writable path outside its own, the control socket (before that is meant,
   with accounts), or the node's key. And its port must be opened in paid
   mode only, to this node's address only, and only while the service
-  itself listens there (`up` asks the kernel which process does): leaving
-  paid mode, or the service stopping, closes it.
+  itself listens there: `up` asks systemd which process the service is
+  (its unit's `MainPID`), and the kernel whether that process holds a
+  socket that listens there, never a process's name, which any user can
+  give a program that binds the port first. Leaving paid mode, or the
+  service stopping, closes it; without systemd it is not opened.
 - **The payment service naming another node.** It answers to
   `<npub>.fips`, and starts at all, only when that npub's fips address is
   one this node has; a stale key file is not believed.

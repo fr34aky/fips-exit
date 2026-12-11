@@ -12,9 +12,10 @@ Wants=network-online.target
 # BIP-353 name (₿name@domain), Google's public resolvers 8.8.8.8 and 8.8.4.4
 # on port 53, for the name's DNSSEC proof. Nobody else.
 ExecStart=/usr/local/sbin/fips-exit-payd
-# The exit opens the service's port to the mesh while it listens there, and
-# closes it when it stops: `up` looks, as root ("+"), and its failure (the
-# exit not running) is not the service's ("-").
+# The exit opens the service's port to the mesh while this unit's process
+# (its MainPID) listens there, and closes it when it stops: `up` looks, as
+# root ("+"), and its failure (the exit not running) is not the service's
+# ("-").
 ExecStartPost=-+/usr/local/sbin/fips-exit up
 ExecStopPost=-+/usr/local/sbin/fips-exit up
 Restart=on-failure

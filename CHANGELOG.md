@@ -17,6 +17,13 @@ its version, and that section becomes the release's notes
   traffic around the exit. Such a process counts now only where it runs
   the file fips's unit runs, as root or as the user the unit's fips runs
   as. Restart `fips-exit-client` after installing.
+- `fips-exit up` opened the payment service's port to the mesh for any
+  process called `fips-exit-payd` that listened there: a user of the exit
+  who bound the port while the service was stopped, or before it had
+  bound, had it opened to the whole mesh and could take buyers' tokens.
+  The service is now the process systemd runs for `fips-exit-payd.service`
+  (its `MainPID`), and the port is opened only while that process holds
+  the listening socket; without systemd it stays closed.
 
 ## [0.12.0] - 2026-12-11
 

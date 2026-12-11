@@ -520,8 +520,9 @@ class Command(unittest.TestCase):
         with open(self.key, "w") as f:
             f.write(bech32("nsec", KEY) + "\n")
         self.config = os.path.join(self.dir.name, "config")
-        self.saved = (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN)
+        self.saved = (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT)
         x.CONFIG = self.config
+        x.OPERATOR_LEFT = os.path.join(self.dir.name, "operator.json")
         # No payment service, unless a test stands one in.
         x.PAYD_ADMIN = os.path.join(self.dir.name, "admin.sock")
         x.mesh_address = lambda config: x.key_address(x.schnorr_pubkey(KEY))
@@ -529,7 +530,7 @@ class Command(unittest.TestCase):
         self.addCleanup(self.restore)
 
     def restore(self):
-        x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN = self.saved
+        x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT = self.saved
 
     def service(self, answers):
         """A payment service's socket for the operator: `answers` by command."""
@@ -570,6 +571,22 @@ class Command(unittest.TestCase):
         self.assertEqual(
             self.run_advert(),
             (0, f"fips-exit: no advert: neither ADVERT_RELAYS nor ADVERT_MDNS=on is set in {self.config}\n"))
+
+    def test_the_operator_left_from_0_8_0_is_said_until_it_is_gone(self):
+        self.configure(COUNTRY="DE")
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(self.run_advert()[0], 0)
+        self.assertEqual(said.getvalue(), "")
+        with open(x.OPERATOR_LEFT, "w") as file:
+            file.write("{}\n")
+        for what in ("publish", "show"):
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                self.run_advert(what)
+            self.assertEqual(said.getvalue(), f"fips-exit: {x.OPERATOR_LEFT} is left from 0.8.0, which named the "
+                             f"operator it holds in each advert; nothing reads it now: delete it "
+                             f"(sudo rm {x.OPERATOR_LEFT})\n")
 
     def test_on_the_local_network_alone_and_taken_back(self):
         services = os.path.join(self.dir.name, "services")

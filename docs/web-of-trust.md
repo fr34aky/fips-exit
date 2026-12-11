@@ -6,9 +6,10 @@ identity to an exit: the operator's, named in each advert (phase 1, in
 list went to public relays to count who follows an operator (phase 2,
 never merged). Neither is to come back. A reputation built on the exit's
 fips key alone, from anonymous but verifiable reports of clients that used
-the exit, is to replace this document. It stays as it was, for what it
-found about Nostr (*What Nostr has*), and as the record of what was given
-up.
+the exit, is to replace this document. What follows is the proposal as
+it stood before 0.8.0, kept for what it found about Nostr (*What Nostr
+has*); the rules 0.8.0 shipped are in [its
+version](https://github.com/fr34aky/fips-exit/blob/v0.8.0/docs/web-of-trust.md).
 
 ## What this is for
 

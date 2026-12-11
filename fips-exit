@@ -72,6 +72,10 @@ import time
 DIR = os.environ.get("FIPS_EXIT_DIR", "/etc/fips-exit")
 CLIENTS = os.path.join(DIR, "clients")
 CONFIG = os.path.join(DIR, "config")
+# 0.8.0 kept the operator's signed event here and named them, by their own
+# Nostr key, in each advert. Nothing reads it now; `advert` says so while it
+# is there, since it names a person.
+OPERATOR_LEFT = os.path.join(DIR, "operator.json")
 
 # The daemon's socket: for accounts when the config says ACCESS=paid, and
 # for the counts of the clients on the list when it says CLIENT_COUNTS=on.
@@ -1400,6 +1404,9 @@ def cmd_advert(what="publish"):
     if what not in ("publish", "show"):
         raise TypeError(what)
     config = load_config()
+    if os.path.exists(OPERATOR_LEFT):
+        print(f"fips-exit: {OPERATOR_LEFT} is left from 0.8.0, which named the operator it holds in each "
+              f"advert; nothing reads it now: delete it (sudo rm {OPERATOR_LEFT})", file=sys.stderr)
     relays = config.get("ADVERT_RELAYS", "")
     lan = config.get("ADVERT_MDNS", "off").lower()
     if lan not in ("on", "off"):

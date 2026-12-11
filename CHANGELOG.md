@@ -19,11 +19,14 @@ verifiable reports of clients that used the exit, is to replace it.
 If you signed on an exit: install 0.9.0 there as you installed 0.8.0 (an
 exit whose payment service takes channels runs `./install.sh channels`
 from a checkout of `v0.9.0`), and delete `/etc/fips-exit/operator.json`,
-which nothing reads any more. The last advert that names you runs out
-within three hours. Copies of the adverts before it, kept by a relay or
-by anyone else, stay. Clients from 0.9.0 on pass over the tag, as those
-before 0.8.0 did; a client on 0.8.0 still shows it, of an exit that still
-sends it.
+which nothing reads any more; until it is gone, each advert run says so.
+The last advert that names you runs out within three hours. Only the exit
+itself can end it that soon: whoever else holds the exit's key (a leaked
+backup, a machine sold unwiped) can go on sending your signature, which a
+client on 0.8.0 shows, until the date you signed for. Copies of the
+adverts before it, kept by a relay or by anyone else, stay. Clients from
+0.9.0 on pass over the tag, as those before 0.8.0 did; a client on 0.8.0
+still shows it, of an exit that still sends it.
 
 The daemons (`fips-exitd`, `fips-exit-client`) and the payment service
 (`fips-exit-payd`) do what they did; the daemons' versions move with the
@@ -33,7 +36,9 @@ release. What changed is the `fips-exit` script and `fips-exit-pay`
 ### Removed
 
 - **Who runs an exit** (0.8.0): `fips-exit operator`, `operator.json` and
-  the operator's tag in each advert, with the warning before it ran out;
+  the operator's tag in each advert, with the warning before it ran out
+  (`fips-exit advert` now says, while `operator.json` is there, to delete
+  it);
   in `fips-exit-pay find`, the *run by* line and the `--json` fields
   `operator`, `operator_name`, `operator_until` and `operator_confirmed`;
   the tag's rules and cases in `fips-exit-proto` (0.3.0).

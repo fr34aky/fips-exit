@@ -1019,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "fips-exit-pay"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cashu",
  "fips-exit-channel",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "fips-exit-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
 ]

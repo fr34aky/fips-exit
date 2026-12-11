@@ -7,6 +7,29 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-11
+
+Worked for you: under each exit `fips-exit-pay find` (0.7.0) lists, what
+this node's own sessions through it were, those that worked first and
+those to avoid last. Phase 1 of the [reputation of
+exits](https://github.com/fr34aky/fips-exit/blob/v0.10.0/docs/reputation.md),
+from the client's own history alone: nothing of it is published, and an
+exit this node never used shows nothing. fips2go does not show it yet.
+
+To have it, on a client: install 0.10.0 (a node installed with payment
+channels runs `./install.sh client channels` from a checkout of
+`v0.10.0`), or its OpenWrt package, and restart the client (`sudo
+systemctl restart fips-exit-client`; on OpenWrt
+`/etc/init.d/fips-exit-client restart`). Its history starts then: `find`
+says something of an exit once this node has had a session through it.
+[What worked for
+you](https://github.com/fr34aky/fips-exit/blob/v0.10.0/docs/buying-from-linux.md#in-detail).
+
+The exit (`fips-exitd`, the `fips-exit` script) and the payment service
+(`fips-exit-payd`) do what they did; the exit daemon's version moves with
+the release. What changed is `fips-exit-client`, `fips-exit-pay` and
+`fips-exit-proto` (0.4.0, with the history's reader and its vectors).
+
 ### Added
 
 - `fips-exit-pay find` says, under each exit, what this node's own sessions

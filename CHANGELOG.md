@@ -7,6 +7,38 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- `fips-exit-pay find` says, under each exit, what this node's own sessions
+  through it were: *worked for you* (some session in the last 90 days
+  reached it), *avoid* (its last three did not, on two days at least) or
+  *used*, with how often, how soon its resolver answered, how fast it was,
+  its drops, and when `find` first listed it (*known since*). It lists those
+  that worked first and those to avoid last. `--json` gives the same as
+  `history` and `known_since`; `--history <file>` reads another history.
+  Nothing of it is published: it is the first phase of the reputation of
+  exits (docs/reputation.md).
+- `fips-exit-client`'s daemon keeps that history: a line for each session
+  with an exit, written when the session ends (the exit changes, the daemon
+  stops, the exit has not answered for ten minutes, or a day ends in which
+  nothing came back from it) and every hour of a long session (six on
+  OpenWrt), in
+  `/var/lib/fips-exit-client/history` (on OpenWrt
+  `/etc/fips-exit/client-history`, which an upgrade keeps). `HISTORY=` in
+  the client's config moves it, or empty keeps none; `HISTORY_EVERY=` says
+  how often a long session is written, in seconds. It names the exits this
+  machine used, to anyone on it, as the status file names the exit of the
+  moment. The systemd unit gains `StateDirectory=fips-exit-client`; under
+  an older unit the daemon makes the directory itself.
+- The daemon ends its session and writes the history when it is stopped
+  (SIGTERM, SIGINT), and exits with 0 then.
+
+### Fixed
+
+- After another exit was chosen (`fips-exit-client use`, or a reload),
+  `fips-exit-client status` showed the old exit's bytes and packets under
+  the new exit's name: the counts start again with each exit now.
+
 ## [0.9.0] - 2026-12-11
 
 Who runs an exit is taken out again. 0.8.0 let an operator name

@@ -334,7 +334,20 @@ to it, it says to run `check`. The daemon writes its counts to
 `/run/fips-exit-client/status` every few seconds. At a paid exit, its bytes
 can be held against what the exit says the package used (`fips-exit-pay
 package`: with no npub named, `fips-exit-pay` asks the exit the client goes
-through).
+through). A change of exit starts the counts again.
+
+**History.** The daemon keeps a history of this node's sessions through
+each exit, in `/var/lib/fips-exit-client/history`: whether the exit
+answered, how soon, how fast, its drops, and how long and how much each
+session carried, nothing of what went through it. `fips-exit-pay find`
+shows it under each exit it lists, *worked for you* first and *avoid* (its
+last three sessions did not reach it, on two days at least) last
+([Reputation of exits](reputation.md)). It is written when a session ends
+(another exit, the daemon stopped, ten minutes without an answer from the
+exit, or a day without one) and every hour of a long one, and is
+as readable as the status file, which names the exit of the moment
+already: anyone on the machine can see which exits it used. `HISTORY=` in
+the config, empty, keeps none.
 
 **`check`** asks, as root: does the exit answer a ping over the mesh, and
 one of 1280 bytes; through the exit, from inside the namespace, does
@@ -373,6 +386,8 @@ anything but `EXIT`.
 | `FIPS_FIREWALL` | `/etc/fips/fips.nft` | fips's own firewall; the drop-in goes into `fips.d/` beside it. Empty for none. |
 | `NETNS_ETC` | `/etc/netns` | Where the namespace's `resolv.conf` and `nsswitch.conf` are kept. |
 | `STATUS` | `/run/fips-exit-client/status` | Where the daemon writes its counts. |
+| `HISTORY` | `/var/lib/fips-exit-client/history` (OpenWrt: `/etc/fips-exit/client-history`) | Where the daemon keeps its history of sessions through exits, which `fips-exit-pay find` shows. Empty to keep none. |
+| `HISTORY_EVERY` | `3600` (OpenWrt: `21600`) | How often, in seconds, a long session is written meanwhile (60 to 86400). On OpenWrt the history is on flash. |
 | `CHECK_TO` | `1.1.1.1` | What `check` pings through the exit: a public address. |
 
 ## What to know

@@ -1,10 +1,12 @@
 # Reputation of exits: design
 
-**Status: proposed (2026-12-11).** Decided with the user that day: what a
-client measures, states rather than a score, no weighting by payment, and
-no probing. Phase 1, *worked for you* from the client's own history, is
-the first to be built; nothing of it is built yet. What is marked *to be
-tried* is what the design rests on and nobody has run yet.
+**Status: phase 1 built (2026-12-11); the rest proposed.** Decided with
+the user that day: what a client measures, states rather than a score, no
+weighting by payment, and no probing. Phase 1, *worked for you* from the
+client's own history, is built in fips-exit (not released yet): the daemon
+keeps the history, `fips-exit-pay find` shows it. Where it differs from what
+was proposed, this says what was built. What is marked *to be tried* is
+what the design rests on and nobody has run yet.
 
 ## What this is for
 
@@ -75,39 +77,57 @@ What it cannot show is whether an exit logs or changes what it carries.
 `fips-exit-client`'s daemon keeps a history of sessions, by the exit's
 fips address. A session is the daemon carrying traffic to one exit: from
 its start, or from the exit being changed, to its stop, or the next
-change. What the relay sends to the exit is traffic of the session, as
+change. It ends too, the exit unchanged, when the exit has not answered
+for ten minutes while this node sent to it (a drop that long), and when
+nothing came back from it by the end of the day (UTC) this node first sent
+to it, ten minutes after that at least; the next session begins there, and
+the status's counts go on. A router's daemon that runs for months then
+has sessions that did not reach an exit which still advertises and no
+longer carries (its own uplink down, the mesh's way from this node to it
+broken), as *avoid* needs. An exit that stops altogether leaves `find`'s
+list by itself within three hours: its advert is valid for three
+([Being found](being-found.md)). What the relay sends to the exit is traffic of the session, as
 what goes through the tunnel is: with `DNS=exit`, a dead exit fails the
 names first, and programs then send almost nothing into the tunnel. A
 session in which this node sent nothing either way is not kept.
 
 | What | How |
 | --- | --- |
-| Reached | A packet came back from the exit, or an answer from its resolver, within 30 s of the first that went to it. A session that sent and got nothing back is *not reached*. |
+| Reached | A packet came back from the exit, or an answer from its resolver, at any time in the session; how long that took is the connect time. A session that sent and got nothing back is *not reached*. (Proposed: within 30 s. Built without the limit: an exit that answers late answered, and its connect time says how late.) |
 | Connect time | From the first packet or question to the exit to the first back. |
 | Latency | The lowest tenth of the times the exit's resolver took to answer through the relay, in ms: mostly its cache, so mostly the way there and back. Only with `DNS=exit`, the relay's; none when nothing was asked. |
-| Speed | The most bytes that came from the exit in any 10 s, in Mbit/s: what it gave when much was asked of it. None when no 10 s held more than 1 MB. |
-| Drops | Times when packets went to the exit for 20 s and none came back, after some had. |
+| Speed | The most bytes that came from the exit in about 10 s (the daemon looks every 3 s, over 9 to 12 s), in Mbit/s: what it gave when much was asked of it. None when none of those held more than 1 MB. |
+| Drops | Times when packets went to the exit for 20 s and none came back, after some had, and in that time a question to its resolver went unanswered or 20 packets did: one connection to a host that is down sends a few, and is not the exit's. Not across a sleep of the machine's (its wall clock jumped), after which the mesh comes back. What this node's own network lost counts too: the daemon cannot tell it apart. |
 | Length | How long the session carried traffic, and the bytes each way. |
 
 - The fips address follows from the npub, so `find` matches an exit it
   found to its history either way, and an exit named in the config by its
   address alone has one too.
-- **Where:** `/var/lib/fips-exit-client/history.json`, written by the
-  daemon when a session ends, and every hour of a long one, whole and
-  renamed into place. It is as readable as the status file, which names the
-  exit of the moment already: anyone on the machine learns which exits it
-  used. On OpenWrt `/var` is in memory and gone at a reboot, so the file
-  is `/etc/fips-exit/client-history.json`, which an upgrade keeps (as
-  `keep.d` keeps `/etc/fips-exit/`); that is flash, so it is written
-  seldom, at the end of a session and every six hours of a long one, and
-  what a power cut takes is at most those hours. Assumed: `HISTORY=` in
-  the client's config, empty to keep none.
+- A packet or a question counts as sent to the exit when the daemon tried
+  to send it: a session whose sends all failed, the exit gone from the
+  mesh, did not reach it.
+- **Where:** `/var/lib/fips-exit-client/history`, written by the daemon
+  when a session ends (a change of exit, SIGTERM), and every hour of a long
+  one, whole and renamed into place. One session a line of `key=value`
+  words, so that the daemon, whose one dependency is libc, writes it
+  without a JSON library; a word a reader does not know is passed over
+  (`payd/proto/src/history.rs`, held to `payd/proto/vectors/history.json`).
+  It is as readable as the status file, which names the exit of the moment
+  already: anyone on the machine learns which exits it used. On OpenWrt
+  `/var` is in memory and gone at a reboot, so the file is
+  `/etc/fips-exit/client-history`, which an upgrade keeps (as `keep.d`
+  keeps `/etc/fips-exit/`); that is flash, so it is written seldom, at the
+  end of a session and every six hours of a long one, and what a power cut
+  takes is at most those hours. `HISTORY=` in the client's config, empty to
+  keep none; `HISTORY_EVERY=` the seconds between writes of a long one.
 - **How much:** the newest 50 sessions of each exit, for 200 exits, the
   exits used longest ago dropped first; nothing older than a year.
-- **Known since:** `find` notes, in `fips-exit-pay`'s state directory,
-  when it first read each exit's advert (1000 exits, the newest). It says
-  how long the exit has been around for this client, which for a new user
-  is nothing yet.
+- **Known since:** `find` notes, in `fips-exit-pay`'s state directory
+  (`seen`), when it first listed each exit and when last; of 1000 exits at
+  most, those listed longest ago dropped first, so that an exit known long
+  and still listed keeps its date. It says how long the exit has been
+  around for this client, which for a new user is nothing yet, and is not
+  shown on the day it was first listed.
 - **Served as paid** (phase 1b): whether the exit stopped carrying this
   node while the package it bought still had bytes and time, by the exit's
   own account: the exit answering its payment service (`fips-exit-pay
@@ -144,14 +164,19 @@ Decided on the last 90 days of the client's own history:
 `fips-exit-pay find`, under each exit it lists, as a line of its own:
 
 ```text
-npub1… "An exit"  DE  paid, 1.5 sat/MB
+An exit, said to be in DE: paid, 1.5 sat a GB
+  npub1…
   worked for you: 12 sessions, last 3 days ago; reached 11 of 12, 42 ms, 18 Mbit/s, no drops
   known since 2026-10-02
 ```
 
 ```text
-  avoid: the last 3 sessions did not reach it (last 2026-12-09)
+  avoid: the last 3 sessions did not reach it (last 2026-12-09); reached 4 of 7
+  used: 2 sessions, last within a day; none reached it
 ```
+
+*Used* is an exit with sessions and neither state. Below the list, when
+any line was shown, a line says these are this node's own sessions.
 
 With `--json`, each exit has `history` (`state`, `sessions`, `reached`,
 `last`, `connect_ms`, `latency_ms`, `mbit_s`, `drops`, `hours`,
@@ -236,7 +261,7 @@ None of these is decided.
 
 | | What | Where |
 | --- | --- | --- |
-| 1 | The daemon's history, its counts split where the exit changes; `find` shows it, *worked for you* and *avoid*, sorts by it, and notes *known since* | fips-exit |
+| 1 | The daemon's history, its counts split where the exit changes; `find` shows it, *worked for you* and *avoid*, sorts by it, and notes *known since* (built) | fips-exit |
 | 1b | *Served as paid*, and *avoid* for it | fips-exit |
 | 2 | The same in fips2go: its own history, the chip and the balloon | fips2go |
 | 3 | Tokens at purchase, the exit's token key in its advert; reports, and *N reports* | fips-exit, then fips2go |

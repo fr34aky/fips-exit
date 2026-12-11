@@ -30,18 +30,20 @@
 //! broadcast (not fips's, not a tunnel), says on the network that something
 //! here looks.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use fips_exit_proto::{Access, Advert, D_TAG, KIND, bytes_shown, is_country};
+use fips_exit_proto::history::{self, Session, Standing, Summary};
+use fips_exit_proto::{Access, Advert, D_TAG, KIND, bytes_shown, date, is_country};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tungstenite::Message;
 
 use crate::show::{ascii, plain};
-use crate::{Around, Asked, DONE, Stop, identity, now};
+use crate::{Around, Asked, DONE, Kept, Stop, identity, now};
 
 /// Asked where `--relays` names none, and what `default` stands for in it:
 /// the relays exits publish to by default, and fips2go asks.
@@ -325,9 +327,17 @@ pub struct Found {
 }
 
 /// The newest advert of each exit, as it reads at `now`, of those that say
-/// they are in `country` and serve as `access` says, where asked: by name,
-/// [`MAX_LISTED`] at most, and how many there were.
-pub fn select(events: &[Event], now: u64, country: Option<&str>, access: Option<Access>) -> (Vec<Found>, usize) {
+/// they are in `country` and serve as `access` says, where asked: by what
+/// this node's history says of each (`standing`: *worked for you* first,
+/// *avoid* last), then by name; [`MAX_LISTED`] at most, and how many there
+/// were.
+pub fn select(
+    events: &[Event],
+    now: u64,
+    country: Option<&str>,
+    access: Option<Access>,
+    standing: &dyn Fn(&str) -> Standing,
+) -> (Vec<Found>, usize) {
     let mut newest: std::collections::HashMap<[u8; 32], &Event> = std::collections::HashMap::new();
     let marked = |event: &&Event| {
         event.kind == u64::from(KIND)
@@ -352,7 +362,7 @@ pub fn select(events: &[Event], now: u64, country: Option<&str>, access: Option<
         .filter(|found| country.is_none_or(|country| found.advert.country.as_deref() == Some(country)))
         .filter(|found| access.is_none_or(|access| found.advert.access == access))
         .collect();
-    found.sort_by(|a, b| (a.advert.name.to_lowercase(), &a.npub).cmp(&(b.advert.name.to_lowercase(), &b.npub)));
+    found.sort_by_cached_key(|found| (standing(&found.npub), found.advert.name.to_lowercase(), found.npub.clone()));
     let all = found.len();
     found.truncate(MAX_LISTED);
     (found, all)
@@ -506,7 +516,99 @@ fn described(advert: &Advert) -> String {
     }
 }
 
-/// `find [--country CC] [--free | --paid] [--relays "<url> ..."] [--no-lan] [--json]`.
+/// Where this node's history of sessions through exits is
+/// (docs/reputation.md): where `fips-exit-client`'s config at
+/// `client_config` says (`HISTORY`, the last it gives), or where the daemon
+/// keeps it unless told; none where it keeps none.
+fn history_path(client_config: &str) -> Option<String> {
+    let said = std::fs::read_to_string(client_config).ok().and_then(|text| {
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once('=').filter(|(key, _)| key.trim() == "HISTORY"))
+            .map(|(_, value)| {
+                let value = value.trim();
+                value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value).to_string()
+            })
+            .next_back()
+    });
+    match said {
+        Some(path) if path.is_empty() => None,
+        Some(path) => Some(path),
+        None if std::path::Path::new("/etc/openwrt_release").exists() => Some(history::OPENWRT_PATH.into()),
+        None => Some(history::PATH.into()),
+    }
+}
+
+/// The day of `unix`, as `2026-12-11`.
+fn day(unix: u64) -> String {
+    date(unix).chars().take(10).collect()
+}
+
+/// Bits a second, in Mbit/s.
+fn mbit_shown(bps: u64) -> String {
+    let mbit = bps as f64 / 1e6;
+    if mbit >= 10.0 { format!("{mbit:.0} Mbit/s") } else { format!("{mbit:.1} Mbit/s") }
+}
+
+/// What this node's own history says of an exit, at `now`, on a line of its
+/// own.
+fn history_line(summary: &Summary, now: u64) -> String {
+    let sessions = match summary.sessions {
+        1 => "1 session".to_string(),
+        n => format!("{n} sessions"),
+    };
+    let last = match now.saturating_sub(summary.last) / history::DAY {
+        0 => "last within a day".to_string(),
+        1 => "last 1 day ago".to_string(),
+        days => format!("last {days} days ago"),
+    };
+    match summary.standing {
+        Standing::Worked => {
+            let mut said = vec![format!("reached {} of {}", summary.reached, summary.sessions)];
+            said.extend(summary.latency_ms.map(|ms| format!("{ms} ms")));
+            said.extend(summary.peak_bps.map(mbit_shown));
+            said.push(match summary.drops {
+                0 => "no drops".into(),
+                1 => "1 drop".into(),
+                n => format!("{n} drops"),
+            });
+            format!("worked for you: {sessions}, {last}; {}", said.join(", "))
+        }
+        Standing::Avoid => {
+            let before = match summary.reached {
+                0 => String::new(),
+                reached => format!("; reached {reached} of {}", summary.sessions),
+            };
+            format!(
+                "avoid: the last {} sessions did not reach it (last {}){before}",
+                history::AVOID_AFTER,
+                day(summary.last)
+            )
+        }
+        Standing::None => format!("used: {sessions}, {last}; none reached it"),
+    }
+}
+
+/// What this node's own history says of an exit, for `--json`.
+fn history_json(summary: &Summary) -> Value {
+    json!({
+        "state": summary.standing.word(),
+        "sessions": summary.sessions,
+        "reached": summary.reached,
+        "last": summary.last,
+        "connect_ms": summary.connect_ms,
+        "latency_ms": summary.latency_ms,
+        "mbit_s": summary.peak_bps.map(|bps| (bps as f64 / 1e5).round() / 10.0),
+        "drops": summary.drops,
+        "hours": (summary.seconds as f64 / 360.0).round() / 10.0,
+        "bytes_to": summary.bytes_to,
+        "bytes_from": summary.bytes_from,
+    })
+}
+
+/// `find [--country CC] [--free | --paid] [--relays "<url> ..."] [--no-lan] [--history <file>] [--state <dir>]
+/// [--json]`.
 pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     let mut relays: Vec<Relay> = Vec::new();
     for url in named_relays(asked.value("--relays").unwrap_or("default")) {
@@ -599,7 +701,38 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     for (url, why) in &failed {
         note!(around, "fips-exit-pay: {}: {}", plain(url, 80), plain(why, 160));
     }
-    let (found, all) = select(&events, now(), country.as_deref(), access);
+    // What this node's own history says of each (docs/reputation.md): no
+    // file, nothing said.
+    let sessions: Vec<Session> =
+        match asked.value("--history").map(str::to_string).or_else(|| history_path(around.client_config)) {
+            None => Vec::new(),
+            Some(path) => match std::fs::read_to_string(&path) {
+                Ok(text) => history::parse(&text),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => {
+                    note!(around, "fips-exit-pay: {}: {e}", plain(&path, 120));
+                    Vec::new()
+                }
+            },
+        };
+    let at = now();
+    let summary_of = |npub: &str| {
+        identity::npub_key(npub).and_then(|key| history::summary(&sessions, identity::key_address(&key), at))
+    };
+    let (found, all) = select(&events, at, country.as_deref(), access, &|npub| {
+        summary_of(npub).map_or(Standing::None, |summary| summary.standing)
+    });
+    let summaries: Vec<Option<Summary>> = found.iter().map(|exit| summary_of(&exit.npub)).collect();
+    // When each was first listed here: how long it has been around, for
+    // this node.
+    let listed: Vec<&str> = found.iter().map(|exit| exit.npub.as_str()).collect();
+    let known = match Kept::at(asked.value("--state"), around.env).seen(&listed, at) {
+        Ok(known) => known,
+        Err(why) => {
+            note!(around, "fips-exit-pay: when exits were first listed is not noted: {}", plain(&why, 200));
+            HashMap::new()
+        }
+    };
     // Of those listed, the ones announced here: what the count says, and
     // what keeps an answer from no relay from being a failure.
     let here: Vec<&String> = found.iter().map(|exit| &exit.npub).filter(|npub| announced_here.contains(npub)).collect();
@@ -616,7 +749,7 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         );
     }
     if asked.has("--json") {
-        for exit in &found {
+        for (exit, summary) in found.iter().zip(&summaries) {
             let advert = &exit.advert;
             let terms = advert.terms.as_ref().map(|terms| {
                 json!({
@@ -633,6 +766,7 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
                 "npub": exit.npub, "name": advert.name, "about": advert.about, "access": advert.access.word(),
                 "country": advert.country, "created_at": exit.created_at, "expires": advert.expires, "terms": terms,
                 "announced_on_this_network": here.contains(&&exit.npub),
+                "history": summary.as_ref().map(history_json), "known_since": known.get(&exit.npub),
             });
             say!(around, "{}", ascii(&line));
         }
@@ -650,7 +784,7 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         (true, n) => format!(", {n} announced on this network"),
     };
     say!(around, "{all} exit(s){of}, from {answered} of {} relay(s){lan}", relays.len());
-    for exit in &found {
+    for (exit, summary) in found.iter().zip(&summaries) {
         let advert = &exit.advert;
         let name = if advert.name.is_empty() { "(no name)".to_string() } else { plain(&advert.name, 40) };
         let place = advert.country.as_deref().map(|c| format!(", said to be in {c}")).unwrap_or_default();
@@ -660,12 +794,24 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         }
         let lan = if here.contains(&&exit.npub) { " (announced on this network)" } else { "" };
         say!(around, "  {}{lan}", exit.npub);
+        if let Some(summary) = summary {
+            say!(around, "  {}", history_line(summary, at));
+        }
+        // Not on the day it was first listed: that says nothing yet.
+        if let Some(&first) = known.get(&exit.npub).filter(|&&first| at.saturating_sub(first) >= history::DAY) {
+            say!(around, "  known since {}", day(first));
+        }
     }
     if !found.is_empty() {
+        let own = if summaries.iter().any(Option::is_some) {
+            "\nWorked for you, avoid and used: this node's own sessions through it (docs/reputation.md)."
+        } else {
+            ""
+        };
         say!(
             around,
             "\nWhat each says is its operator's word. To go through one: sudo fips-exit-client use <npub>.\n\
-             At a paid one, first: fips-exit-pay terms <npub>, and buy."
+             At a paid one, first: fips-exit-pay terms <npub>, and buy.{own}"
         );
     }
     Ok(DONE)
@@ -791,14 +937,153 @@ mod tests {
             assert_eq!(found.len(), all);
             found.into_iter().map(|f| f.advert.name).collect::<Vec<_>>()
         };
-        assert_eq!(names(select(&events, NOW, None, None)), ["Alpha", "beta", "Café \"Ünï\" \\ exit"]);
-        assert_eq!(names(select(&events, NOW, Some("DE"), None)), ["beta"]);
-        assert_eq!(names(select(&events, NOW, None, Some(Access::Paid))), ["Café \"Ünï\" \\ exit"]);
-        assert_eq!(names(select(&events, NOW, None, Some(Access::Open))), ["beta"]);
-        let (paid, _) = select(&events, NOW, Some("IE"), None);
+        assert_eq!(
+            names(select(&events, NOW, None, None, &|_| Standing::None)),
+            ["Alpha", "beta", "Café \"Ünï\" \\ exit"]
+        );
+        assert_eq!(names(select(&events, NOW, Some("DE"), None, &|_| Standing::None)), ["beta"]);
+        assert_eq!(
+            names(select(&events, NOW, None, Some(Access::Paid), &|_| Standing::None)),
+            ["Café \"Ünï\" \\ exit"]
+        );
+        assert_eq!(names(select(&events, NOW, None, Some(Access::Open), &|_| Standing::None)), ["beta"]);
+        let (paid, _) = select(&events, NOW, Some("IE"), None, &|_| Standing::None);
         assert_eq!(paid[0].npub, npub_of(&unhex::<32>(&published()["pubkey"]).unwrap()));
         assert_eq!(paid[0].advert.terms.as_ref().unwrap().price_msat_per_gb, 50_000);
         assert_eq!(described(&paid[0].advert), "paid, 50 sat a GB; packages: 1 GB for 1 day(s) 50 sat");
+    }
+
+    #[test]
+    fn what_worked_comes_first_and_what_to_avoid_last() {
+        let secp = secp256k1::Secp256k1::verification_only();
+        let events: Vec<Event> = [
+            signed(1, NOW - 10, &advert_tags("Alpha", "open", "DE", NOW + 3600)),
+            signed(2, NOW - 10, &advert_tags("beta", "open", "DE", NOW + 3600)),
+            signed(3, NOW - 10, &advert_tags("gamma", "open", "DE", NOW + 3600)),
+        ]
+        .iter()
+        .filter_map(|event| verified(&secp, event))
+        .collect();
+        let standing = |npub: &str| {
+            let secret = identity::npub_key(npub).and_then(|key| {
+                (1..=3u8)
+                    .find(|&s| npub_of(&unhex::<32>(&signed(s, 0, &json!([]))["pubkey"]).unwrap()) == npub_of(&key))
+            });
+            match secret {
+                Some(1) => Standing::Avoid,
+                Some(3) => Standing::Worked,
+                _ => Standing::None,
+            }
+        };
+        let (found, _) = select(&events, NOW, None, None, &standing);
+        let names: Vec<&str> = found.iter().map(|f| f.advert.name.as_str()).collect();
+        assert_eq!(names, ["gamma", "beta", "Alpha"]);
+    }
+
+    /// A history line, as the daemon writes one.
+    fn session_line(exit: std::net::Ipv6Addr, start: u64, reached: bool, more: &str) -> String {
+        format!("start={start} end={} exit={exit} reached={} {more}\n", start + 3600, u8::from(reached))
+    }
+
+    #[test]
+    fn what_this_node_had_through_each_is_shown() {
+        let now = crate::now();
+        let day = history::DAY;
+        let heard = vec![
+            signed(21, now, &advert_tags("Alpha", "open", "DE", now + 3600)),
+            signed(22, now, &advert_tags("beta", "open", "DE", now + 3600)),
+            signed(23, now, &advert_tags("gamma", "open", "DE", now + 3600)),
+        ];
+        let address = |event: &Value| identity::key_address(&unhex::<32>(&event["pubkey"]).unwrap());
+        let npub = |event: &Value| npub_of(&unhex::<32>(&event["pubkey"]).unwrap());
+        let dir = std::env::temp_dir().join(format!("fips-exit-pay-test-{}-find-history", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // gamma worked; Alpha's newest three did not reach it, on two days.
+        let mut text = String::from("# fips-exit-client\n");
+        text += &session_line(
+            address(&heard[2]),
+            now - 3 * day - 7200,
+            true,
+            "connect_ms=150 latency_ms=42 peak_bps=18000000 drops=1 seconds=3600 bytes_to=10 bytes_from=20",
+        );
+        for back in [2 * day, day, 2 * 3600] {
+            text += &session_line(address(&heard[0]), now - back - 3600, false, "seconds=60");
+        }
+        std::fs::write(dir.join("history"), text).unwrap();
+        // Alpha was first listed here long ago.
+        std::fs::write(dir.join("seen"), format!("{} 1764000000 1764000000\n", npub(&heard[0]))).unwrap();
+        let find = |json: bool, config: &str| {
+            let config_path = dir.join("client.conf");
+            std::fs::write(&config_path, config).unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut line: Vec<String> =
+                ["find", "--relays", &format!("ws://{NODE}.fips"), "--state"].iter().map(|w| w.to_string()).collect();
+            line.push(dir.to_str().unwrap().into());
+            if json {
+                line.push("--json".into());
+            }
+            let ended = crate::run(
+                &line,
+                &mut Around {
+                    out: &mut out,
+                    err: &mut err,
+                    input: &mut std::io::empty(),
+                    env: &|_| None,
+                    resolve: &|_, _| Err(io::Error::other("no such host")),
+                    tty: false,
+                    pace: None,
+                    client_config: config_path.to_str().unwrap(),
+                    lan: &|_| Ok(heard.clone()),
+                },
+            );
+            assert_eq!(ended, DONE, "{}", String::from_utf8_lossy(&err));
+            String::from_utf8(out).unwrap()
+        };
+        let history = format!("HISTORY={}\n", dir.join("history").display());
+        let out = find(false, &history);
+        let at = |name: &str| out.find(&format!("\n{name}, said to be in DE")).unwrap_or_else(|| panic!("{out}"));
+        assert!(at("gamma") < at("beta") && at("beta") < at("Alpha"), "{out}");
+        assert!(
+            out.contains(&format!(
+                "  {} (announced on this network)\n  worked for you: 1 session, last 3 days ago; reached 1 of 1, 42 ms, 18 Mbit/s, 1 drop\n",
+                npub(&heard[2])
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!(
+                "  {} (announced on this network)\n  avoid: the last 3 sessions did not reach it (last {})\n  known since 2025-11-24\n",
+                npub(&heard[0]),
+                day_of(now - 2 * 3600)
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("  {} (announced on this network)\n\nAlpha,", npub(&heard[1]))),
+            "nothing of beta: {out}"
+        );
+        assert!(out.contains("this node's own sessions"), "{out}");
+        let json = find(true, &history);
+        let lines: Vec<Value> = json.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(lines[0]["name"], "gamma");
+        assert_eq!(lines[0]["history"]["state"], "worked");
+        assert_eq!(lines[0]["history"]["mbit_s"], 18.0);
+        assert_eq!(lines[0]["history"]["hours"], 1.0);
+        assert_eq!(lines[0]["history"]["connect_ms"], 150);
+        assert_eq!(lines[1]["history"], Value::Null);
+        assert_eq!(lines[2]["history"]["state"], "avoid");
+        assert_eq!(lines[2]["known_since"], 1764000000);
+        assert!(lines[0]["known_since"].as_u64().is_some_and(|first| first + 60 > now), "noted now");
+        // No history kept: nothing said, the list by name.
+        let out = find(false, "HISTORY=\n");
+        assert!(!out.contains("worked for you") && !out.contains("this node's own"), "{out}");
+        assert!(out.find("\nAlpha,").unwrap() < out.find("\ngamma,").unwrap(), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn day_of(unix: u64) -> String {
+        day(unix)
     }
 
     /// The TXT record of an announcement as a map, and its value of a key.
@@ -994,7 +1279,7 @@ mod tests {
             })
             .filter_map(|event| verified(&secp, &event))
             .collect();
-        let (found, all) = select(&events, NOW, None, None);
+        let (found, all) = select(&events, NOW, None, None, &|_| Standing::None);
         assert_eq!((found.len(), all), (MAX_LISTED, MAX_LISTED + 5));
     }
 

@@ -45,6 +45,9 @@
 
 use std::fmt;
 
+/// What a client learnt of each exit it used, and what is shown of it.
+pub mod history;
+
 /// NIP-78 application data: addressable, one per author and `d` tag.
 pub const KIND: u16 = 30078;
 /// The `d` tag that marks an exit's advert.

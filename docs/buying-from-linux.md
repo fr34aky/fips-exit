@@ -102,7 +102,7 @@ fips-exit-pay leave npub1…                       # take this node out of the p
 - Whatever an exit says is shown as plain words on one line: an exit's
   name cannot move the cursor or hide what is next to it.
 - **Finding exits:** `fips-exit-pay find [--country CC] [--free | --paid]
-  [--relays "<url> ..."] [--no-lan] [--json]` lists the exits that
+  [--relays "<url> ..."] [--no-lan] [--history <file>] [--json]` lists the exits that
   advertise on Nostr, asked of the relays exits publish to by default (a
   relay on the mesh, and six public ones; [Being found](being-found.md)) or
   of the relays named (`wss://`, or `ws://<npub>.fips` on the mesh;
@@ -119,6 +119,27 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   command that goes beyond the mesh, to relays over TLS and to the local
   network; a build without it (`--no-default-features`) names exits by
   their npubs alone.
+- **What worked for you.** Under each exit `find` says what this node's own
+  sessions through it were, from `fips-exit-client`'s history
+  ([Reputation of exits](reputation.md)), and lists those first that
+  worked, and last those to avoid:
+
+  ```text
+  An exit, said to be in DE: paid, 1.5 sat a GB
+    npub1…
+    worked for you: 12 sessions, last 3 days ago; reached 11 of 12, 42 ms, 18 Mbit/s, no drops
+    known since 2026-10-02
+  ```
+
+  *Worked for you*: some session in the last 90 days reached it, and it is
+  not to be avoided. *Avoid*: its last three sessions did not reach it, on
+  two days at least. *Used*: sessions that did not reach it, too few for
+  *avoid*. The ms are its resolver's answers (the lowest tenth), the Mbit/s
+  the most that came from it in about ten seconds, when much was asked of
+  it. *Known since*: the day `find` first listed it here. Nobody else's
+  sessions count, and nothing of it is published. With `--json`, `history`
+  and `known_since` say the same. The history is where `HISTORY` in
+  `/etc/fips-exit/client.conf` says, or `--history <file>`.
 - Not in it: the tunnel itself, which is `fips-exit-client`'s.
 
 ### Paying by channel

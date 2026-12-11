@@ -101,6 +101,12 @@ pub struct Config {
     pub fips_ports: Vec<u16>,
     /// Where the daemon writes its counts (`STATUS`).
     pub status: String,
+    /// The history of sessions (`HISTORY`): unset for the default, empty
+    /// for none kept, or a path. See [`Config::history`].
+    pub history: Option<Option<String>>,
+    /// How often the session under way is written (`HISTORY_EVERY`,
+    /// seconds); unset for the default.
+    pub history_every: Option<u64>,
     pub dns: Dns,
     /// fips's own nftables file (`FIPS_FIREWALL`); empty for none. A drop-in
     /// beside it, in `fips.d/`, lets the exit's tunnel packets in.
@@ -131,6 +137,23 @@ pub struct Config {
 }
 
 impl Config {
+    /// Where the history of sessions is kept, if anywhere, and how often the
+    /// session under way is written: as `HISTORY` and `HISTORY_EVERY` say,
+    /// or by default where this is. On OpenWrt `/var` is in memory, so the
+    /// history is in `/etc/fips-exit/`, which an upgrade keeps, and is
+    /// written seldom: that is flash.
+    pub fn history(&self) -> (Option<String>, u64) {
+        let openwrt = crate::openwrt::is_openwrt();
+        let path = match &self.history {
+            Some(path) => path.clone(),
+            None if openwrt => Some(crate::history::OPENWRT.into()),
+            None => Some(crate::history::DEFAULT.into()),
+        };
+        let every =
+            self.history_every.unwrap_or(if openwrt { crate::history::OPENWRT_EVERY } else { crate::history::EVERY });
+        (path, every)
+    }
+
     pub fn exit(&self) -> Result<[u8; 16], String> {
         self.exit.ok_or_else(|| "no EXIT in the config: which exit to send to (its npub)".to_string())
     }
@@ -177,6 +200,8 @@ pub fn parse(text: &str) -> Result<Config, String> {
         tun: "fipsexitc0".into(),
         fips_ports: vec![2121],
         status: "/run/fips-exit-client/status".into(),
+        history: None,
+        history_every: None,
         dns: Dns::Exit,
         fips_firewall: "/etc/fips/fips.nft".into(),
         netns_etc: "/etc/netns".into(),
@@ -296,6 +321,12 @@ pub fn parse(text: &str) -> Result<Config, String> {
             "MESH_IF" if !value.is_empty() => config.mesh_if = interface_name(key, value)?,
             "TUN" if !value.is_empty() => config.tun = interface_name(key, value)?,
             "STATUS" if !value.is_empty() => config.status = absolute_path(key, value)?,
+            "HISTORY" => config.history = Some(if value.is_empty() { None } else { Some(absolute_path(key, value)?) }),
+            "HISTORY_EVERY" if !value.is_empty() => {
+                let every = value.parse::<u64>().ok().filter(|every| (60..=86_400).contains(every));
+                config.history_every =
+                    Some(every.ok_or_else(|| format!("HISTORY_EVERY={value}: seconds, 60 to 86400"))?);
+            }
             "NETNS_ETC" if !value.is_empty() => config.netns_etc = absolute_path(key, value)?,
             "FIPS_FIREWALL" => {
                 config.fips_firewall = if value.is_empty() { String::new() } else { absolute_path(key, value)? }
@@ -365,6 +396,23 @@ mod tests {
 
     fn a6(s: &str) -> [u8; 16] {
         s.parse::<std::net::Ipv6Addr>().unwrap().octets()
+    }
+
+    #[test]
+    fn the_history_where_it_is_said() {
+        let c = parse("").unwrap();
+        assert_eq!((c.history.clone(), c.history_every), (None, None), "unset: where this is says");
+        if !crate::openwrt::is_openwrt() {
+            assert_eq!(c.history(), (Some(crate::history::DEFAULT.into()), crate::history::EVERY));
+        }
+        let none = parse("HISTORY=\n").unwrap();
+        assert_eq!(none.history().0, None, "empty: none kept");
+        let said = parse("HISTORY=/srv/history\nHISTORY_EVERY=600\n").unwrap();
+        assert_eq!(said.history(), (Some("/srv/history".into()), 600));
+        assert!(parse("HISTORY=history\n").unwrap_err().contains("not an absolute path"));
+        for every in ["59", "86401", "hourly", "-1"] {
+            assert!(parse(&format!("HISTORY_EVERY={every}\n")).unwrap_err().contains("60 to 86400"), "{every}");
+        }
     }
 
     #[test]

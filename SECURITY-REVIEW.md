@@ -175,8 +175,15 @@ IPv4 address derived from the client's fips address.
    says to a browser on the mesh. Three paths are `GET`/`HEAD` (the terms,
    the page, its stylesheet) and eight are `POST` (a package by its key, its
    members, leave, a purchase; each as JSON and as a form). A header has 5
-   seconds and 16 KiB, a body 15 seconds and 32 KiB, a connection a minute;
-   there are 64 connections at once and 8 from one address.
+   seconds and 16 KiB, and a connection that sends nothing is closed then,
+   after an answer too; the whole request, its body of 32 KiB at most
+   with it, has 15 seconds from when it is waited for; a connection has a
+   minute. There are 64 connections at once and 8 from one address. When
+   all 64 are taken, the one that has waited longest and sent nothing of a
+   request is closed to let a newcomer in (hyper's graceful shutdown,
+   which closes only such a connection at once; one in the middle of a
+   request, or of its answer, would be closed after it); where there is
+   none, the newcomer is closed.
    What changes something is JSON (`application/json`, from a program or
    this page, never with another site's `Origin` or `Sec-Fetch-Site`), or a
    form from this exit's own page: its `Origin`, or the browser's own

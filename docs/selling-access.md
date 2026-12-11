@@ -102,8 +102,10 @@ sudo systemctl enable --now fips-exit-payd
 - The service reads the config when it starts: restart it after a change.
   With `ACCESS` other than `paid` it says so and stops.
 - Only so much at a time: 64 connections, 8 from one address, a header of
-  16 KiB within 5 seconds, a body of 32 KiB within 15, a minute for a
-  connection.
+  16 KiB within 5 seconds (and a connection that sends nothing, after an
+  answer too, is closed then), the whole request with a body of 32 KiB
+  within 15, a minute for a connection. When all 64 are taken, one that
+  only waits is closed for a newcomer.
 
 ### Which mints
 

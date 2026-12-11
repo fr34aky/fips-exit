@@ -710,12 +710,13 @@ impl State {
 /// Of every interface but the TUN, whose routes are the clients': what
 /// would leave by another interface than the uplink the script's table
 /// drops anyway, so the daemon need not know which one is the uplink. Of
-/// each address, the address and its network; and every route without a
-/// gateway that is not a default route (IPv4 from the main table, IPv6
-/// from all), which is how an on-link prefix is known that no address of
-/// this host's is in (DHCPv6 gives a /128, the router's advertisement the
-/// /64). Read from the kernel when the daemon starts and again whenever it
-/// says something changed ([`watch_networks`]).
+/// each address, the address and its network; and the routes without a
+/// gateway that the kernel made or a router announced ([`on_link`]), which
+/// is how an on-link prefix is known that no address of this host's is in
+/// (DHCPv6 gives a /128, the router's advertisement the /64). And of a
+/// global IPv6 network, the /56 around it ([`SITE`]). Read from the kernel
+/// when the daemon starts and again whenever it says something changed
+/// ([`watch_networks`]).
 #[derive(Default, PartialEq)]
 struct Networks {
     /// (network, mask)
@@ -732,6 +733,21 @@ impl Networks {
     fn add_v6(&mut self, addr: u128, len: u32) {
         let mask = if len == 0 { 0 } else { u128::MAX << (128 - len.min(128)) };
         self.v6.push((addr & mask, mask));
+    }
+
+    /// With the site around each global IPv6 network ([`SITE`]): a network,
+    /// a /64 or wider, and not an address alone (a /128, or a /127 between
+    /// two routers), which says nothing of a site.
+    fn and_sites(mut self) -> Self {
+        let site = u128::MAX << (128 - SITE);
+        let global = |net: u128| net >> 125 == 1; // 2000::/3
+        let network = |mask: u128| mask & site == site && mask.count_ones() <= 64;
+        let sites: Vec<u128> =
+            self.v6.iter().filter(|&&(net, mask)| global(net) && network(mask)).map(|&(net, _)| net).collect();
+        for net in sites {
+            self.add_v6(net, SITE);
+        }
+        self
     }
 
     /// Each network once, and none that another holds.
@@ -778,52 +794,138 @@ impl fmt::Display for Networks {
     }
 }
 
-const RTF_GATEWAY: u32 = 0x0002;
-const RTF_REJECT: u32 = 0x0200;
+/// How much of a global IPv6 network is the site it belongs to: a home's
+/// router is delegated a /56 and gives each of its networks (the LAN, a
+/// guest Wi-Fi, the cameras') a /64 of it, and forwards between them. A
+/// client's packet to a sibling of the exit's /64 would leave by the
+/// default route, and the router would pass it from the exit's address,
+/// LAN to LAN. A site delegated a /48 has to name it in `BLOCK_CIDRS`.
+const SITE: u32 = 56;
 
-/// The routes without a gateway in `/proc/net/route` (IPv4, the main
-/// table), but default routes and those of the interface `skip`.
-fn routes_v4(text: &str, skip: &str, into: &mut Networks) -> Result<(), String> {
-    for line in text.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.is_empty() {
+/// Who made a route: the kernel, for an address's network ...
+const RTPROT_KERNEL: u8 = libc::RTPROT_KERNEL;
+/// ... or a router's advertisement, by the kernel or a network manager.
+const RTPROT_RA: u8 = 9;
+/// A route's attributes that say it goes by a gateway, and its destination
+/// and interface.
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_GATEWAY: u16 = 5;
+const RTA_MULTIPATH: u16 = 9;
+const RTA_VIA: u16 = 18;
+const RTA_NH_ID: u16 = 30;
+
+/// From a dump of the kernel's routes (netlink, `RTM_NEWROUTE` messages),
+/// those that say a network is on a link of this host's: unicast, not a
+/// default, without a gateway, not out of the interface numbered `skip`,
+/// and made by the kernel or from a router's advertisement. A route someone
+/// added by hand or by a program is not one, whatever it says: a VPN sends
+/// the whole internet out of its own interface without a gateway
+/// (`0.0.0.0/1`, `::/1` and their halves, from wg-quick or OpenVPN), and
+/// none of that is on a link. True once the dump is done.
+fn on_link(messages: &[u8], skip: u32, into: &mut Networks) -> Result<bool, String> {
+    let u16_at = |b: &[u8], at: usize| u16::from_ne_bytes([b[at], b[at + 1]]);
+    let u32_at = |b: &[u8], at: usize| u32::from_ne_bytes(b[at..at + 4].try_into().unwrap());
+    let mut at = 0;
+    while at < messages.len() {
+        let rest = &messages[at..];
+        let len = if rest.len() >= 16 { u32_at(rest, 0) as usize } else { 0 };
+        if len < 16 || len > rest.len() {
+            return Err("netlink: a message cut short".into());
+        }
+        let (kind, body) = (u16_at(rest, 4), &rest[16..len]);
+        at += (len + 3) & !3;
+        match i32::from(kind) {
+            libc::NLMSG_DONE => return Ok(true),
+            libc::NLMSG_ERROR => {
+                let code = if body.len() >= 4 { i32::from_ne_bytes(body[..4].try_into().unwrap()) } else { -libc::EIO };
+                if code != 0 {
+                    return Err(format!("netlink: {}", io::Error::from_raw_os_error(-code)));
+                }
+                continue;
+            }
+            _ if kind == libc::RTM_NEWROUTE && body.len() >= 12 => {}
+            _ => continue,
+        }
+        let (family, dst_len, protocol, route_type) = (body[0], u32::from(body[1]), body[5], body[7]);
+        if route_type != libc::RTN_UNICAST || dst_len == 0 || !matches!(protocol, RTPROT_KERNEL | RTPROT_RA) {
             continue;
         }
-        let hex = |i: usize| fields.get(i).and_then(|field| u32::from_str_radix(field, 16).ok());
-        let (Some(to), Some(flags), Some(mask)) = (hex(1), hex(3), hex(7)) else {
-            return Err(format!("/proc/net/route says what is not a route: {line}"));
-        };
-        if fields[0] == skip || mask == 0 || flags & (RTF_GATEWAY | RTF_REJECT) != 0 {
+        let (mut dst, mut oif, mut by_gateway) = (None, None, false);
+        let mut attrs = &body[12..];
+        while attrs.len() >= 4 {
+            let attr_len = usize::from(u16_at(attrs, 0));
+            if attr_len < 4 || attr_len > attrs.len() {
+                return Err("netlink: a route's attribute cut short".into());
+            }
+            let data = &attrs[4..attr_len];
+            match u16_at(attrs, 2) & 0x3fff {
+                RTA_DST => dst = Some(data),
+                RTA_OIF if data.len() == 4 => oif = Some(u32_at(data, 0)),
+                RTA_GATEWAY | RTA_MULTIPATH | RTA_VIA | RTA_NH_ID => by_gateway = true,
+                _ => {}
+            }
+            attrs = &attrs[((attr_len + 3) & !3).min(attrs.len())..];
+        }
+        if by_gateway || oif == Some(skip) {
             continue;
         }
-        // An address is written as the number its bytes make in this
-        // machine's order.
-        into.add_v4(u32::from_be_bytes(to.to_ne_bytes()), u32::from_be_bytes(mask.to_ne_bytes()).count_ones());
+        match (i32::from(family), dst) {
+            (libc::AF_INET, Some(dst)) if dst.len() == 4 && dst_len <= 32 => {
+                into.add_v4(u32::from_be_bytes(dst.try_into().unwrap()), dst_len)
+            }
+            (libc::AF_INET6, Some(dst)) if dst.len() == 16 && dst_len <= 128 => {
+                into.add_v6(u128::from_be_bytes(dst.try_into().unwrap()), dst_len)
+            }
+            _ => return Err("netlink: a route without its destination".into()),
+        }
     }
-    Ok(())
+    Ok(false)
 }
 
-/// The same from `/proc/net/ipv6_route` (IPv6, every table).
-fn routes_v6(text: &str, skip: &str, into: &mut Networks) -> Result<(), String> {
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.is_empty() {
-            continue;
+/// The routes of both families, of every table, asked of the kernel: those
+/// [`on_link`] takes. A change while it answers is no matter: it is also
+/// told to [`watch_networks`], which asks again.
+fn routes(skip: u32, into: &mut Networks) -> io::Result<()> {
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
+    if fd < 0 {
+        return Err(last_error("netlink socket"));
+    }
+    let _socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    let ten = libc::timeval { tv_sec: 10, tv_usec: 0 };
+    let len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+    if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&raw const ten).cast(), len) } < 0 {
+        return Err(last_error("netlink timeout"));
+    }
+    let mut buf = vec![0u8; 65536];
+    for family in [libc::AF_INET, libc::AF_INET6] {
+        // A header (length, type, flags, sequence, port) and a struct
+        // rtmsg that names nothing but the family.
+        let mut ask = [0u8; 28];
+        ask[0..4].copy_from_slice(&28u32.to_ne_bytes());
+        ask[4..6].copy_from_slice(&libc::RTM_GETROUTE.to_ne_bytes());
+        ask[6..8].copy_from_slice(&((libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16).to_ne_bytes());
+        ask[8..12].copy_from_slice(&1u32.to_ne_bytes());
+        ask[16] = family as u8;
+        let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        let len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        if unsafe { libc::sendto(fd, ask.as_ptr().cast(), ask.len(), 0, (&raw const kernel).cast(), len) } < 0 {
+            return Err(last_error("netlink: asking for the routes"));
         }
-        let parsed = (fields.len() == 10)
-            .then(|| {
-                let to = u128::from_str_radix(fields[0], 16).ok()?;
-                let len = u32::from_str_radix(fields[1], 16).ok().filter(|&len| len <= 128)?;
-                Some((to, len, u32::from_str_radix(fields[8], 16).ok()?))
-            })
-            .flatten();
-        let Some((to, len, flags)) = parsed else {
-            return Err(format!("/proc/net/ipv6_route says what is not a route: {line}"));
-        };
-        if fields[9] == skip || len == 0 || flags & (RTF_GATEWAY | RTF_REJECT) != 0 {
-            continue;
+        loop {
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(io::Error::new(e.kind(), format!("netlink: the routes: {e}")));
+            }
+            if on_link(&buf[..n as usize], skip, into).map_err(io::Error::other)? {
+                break;
+            }
         }
-        into.add_v6(to, len);
     }
     Ok(())
 }
@@ -876,12 +978,15 @@ fn addresses(skip: &str, into: &mut Networks) -> io::Result<()> {
 /// The networks this host is on now, as the kernel says them; `tun` is the
 /// daemon's own device.
 fn local_networks(tun: &str) -> Result<Networks, String> {
+    let name = std::ffi::CString::new(tun).map_err(|_| format!("{tun}: not an interface name"))?;
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index == 0 {
+        return Err(format!("{tun}: {}", io::Error::last_os_error()));
+    }
     let mut networks = Networks::default();
     addresses(tun, &mut networks).map_err(|e| e.to_string())?;
-    let read = |path: &str| std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"));
-    routes_v4(&read("/proc/net/route")?, tun, &mut networks)?;
-    routes_v6(&read("/proc/net/ipv6_route")?, tun, &mut networks)?;
-    Ok(networks.tidy())
+    routes(index, &mut networks).map_err(|e| e.to_string())?;
+    Ok(networks.and_sites().tidy())
 }
 
 /// A socket that wakes when an address, a route or a link of this host
@@ -1947,55 +2052,91 @@ mod tests {
         p
     }
 
-    /// `/proc/net/route` as the kernel writes it: an address is the number
-    /// its bytes make in this machine's order.
-    fn route_v4(iface: &str, to: [u8; 4], via: [u8; 4], flags: u32, len: u32) -> String {
-        let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
-        format!(
-            "{iface}\t{:08X}\t{:08X}\t{flags:04X}\t0\t0\t0\t{:08X}\t0\t0\t0\n",
-            u32::from_ne_bytes(to),
-            u32::from_ne_bytes(via),
-            u32::from_ne_bytes(mask.to_be_bytes())
-        )
+    /// A route as the kernel tells it over netlink (`RTM_NEWROUTE`), with
+    /// its destination, interface and, if it has one, gateway.
+    fn route(to: &str, len: u8, protocol: u8, route_type: u8, oif: u32, via: Option<&str>) -> Vec<u8> {
+        let bytes = |a: &str| match a.parse::<IpAddr>().unwrap() {
+            IpAddr::V4(a) => (libc::AF_INET as u8, a.octets().to_vec()),
+            IpAddr::V6(a) => (libc::AF_INET6 as u8, a.octets().to_vec()),
+        };
+        let (family, dst) = bytes(to);
+        let mut attrs = Vec::new();
+        let mut attr = |kind: u16, data: &[u8]| {
+            attrs.extend_from_slice(&(4 + data.len() as u16).to_ne_bytes());
+            attrs.extend_from_slice(&kind.to_ne_bytes());
+            attrs.extend_from_slice(data);
+            attrs.resize((attrs.len() + 3) & !3, 0);
+        };
+        attr(15, &254u32.to_ne_bytes()); // RTA_TABLE, which is no matter
+        if len > 0 {
+            attr(RTA_DST, &dst);
+        }
+        attr(RTA_OIF, &oif.to_ne_bytes());
+        if let Some(via) = via {
+            attr(RTA_GATEWAY, &bytes(via).1);
+        }
+        let mut m = Vec::new();
+        m.extend_from_slice(&((16 + 12 + attrs.len()) as u32).to_ne_bytes());
+        m.extend_from_slice(&libc::RTM_NEWROUTE.to_ne_bytes());
+        m.extend_from_slice(&(libc::NLM_F_MULTI as u16).to_ne_bytes());
+        m.extend_from_slice(&[0; 8]);
+        m.extend_from_slice(&[family, len, 0, 0, 254, protocol, 0, route_type, 0, 0, 0, 0]);
+        m.extend_from_slice(&attrs);
+        m
     }
 
-    fn route_v6(iface: &str, to: &str, len: u32, via: &str, flags: u32) -> String {
-        let hex = |a: &str| format!("{:032x}", u128::from_be_bytes(addr(a)));
-        format!(
-            "{} {len:02x} {} 00 {} 00000400 00000001 00000000 {flags:08x} {iface:>8}\n",
-            hex(to),
-            hex("::"),
-            hex(via)
-        )
+    fn done() -> Vec<u8> {
+        let mut m = 20u32.to_ne_bytes().to_vec();
+        m.extend_from_slice(&(libc::NLMSG_DONE as u16).to_ne_bytes());
+        m.extend_from_slice(&[0; 14]);
+        m
     }
-
-    const ROUTE_HEADER: &str = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
 
     #[test]
-    fn the_hosts_networks_are_its_routes_without_a_gateway() {
-        let mut v4 = String::from(ROUTE_HEADER);
-        v4 += &route_v4("wan", [0, 0, 0, 0], [8, 8, 8, 2], 0x3, 0); // the default route
-        v4 += &route_v4("wan", [5, 6, 7, 0], [0; 4], 0x1, 24); // the uplink's network: a public one
-        v4 += &route_v4("wan", [10, 9, 0, 0], [5, 6, 7, 9], 0x3, 16); // by a gateway
-        v4 += &route_v4("*", [203, 0, 113, 0], [0; 4], 0x201, 24); // unreachable
-        v4 += &route_v4("fipsexit0", [100, 81, 34, 51], [0; 4], 0x5, 32); // a client's
-        let mut v6 = route_v6("wan", "2a02:8100:1::", 64, "::", 0x1); // the LAN's, global
-        v6 += &route_v6("wan", "2a02:8100:3::", 64, "::", 0x1); // on-link, with a /128 address
-        v6 += &route_v6("wan", "2a02:8100:3::1", 128, "::", 0x8020_0001); // that address
-        v6 += &route_v6("wan", "::", 0, "2001:4860:1::2", 0x3); // the default route
-        v6 += &route_v6("wan", "2001:db9::", 32, "fe80::1", 0x3); // by a gateway
-        v6 += &route_v6("fipsexit0", A, 128, "::", 0x1); // a client's
-        v6 += &route_v6("lo", "::", 0, "::", 0x0020_0200); // the kernel's own unreachable
+    fn the_hosts_networks_are_the_routes_of_its_links() {
+        const KERNEL: u8 = RTPROT_KERNEL;
+        const RA: u8 = RTPROT_RA;
+        const BOOT: u8 = 3; // `ip route add`, as wg-quick and OpenVPN do
+        const STATIC: u8 = 4;
+        const UNICAST: u8 = libc::RTN_UNICAST;
+        let (wan, vpn, tun) = (2, 3, 7);
+        let mut dump = Vec::new();
+        // On the links: an address's network, by the kernel, and a prefix
+        // the router announced, of either family.
+        dump.extend(route("5.6.7.0", 24, KERNEL, UNICAST, wan, None));
+        dump.extend(route("2a02:8100:1::", 64, KERNEL, UNICAST, wan, None));
+        dump.extend(route("2a02:8100:3::", 64, RA, UNICAST, wan, None));
+        // Not: a default, a route by a gateway, the kernel's own local and
+        // broadcast routes, one out of the daemon's TUN.
+        dump.extend(route("0.0.0.0", 0, BOOT, UNICAST, wan, Some("8.8.8.2")));
+        dump.extend(route("::", 0, RA, UNICAST, wan, Some("fe80::1")));
+        dump.extend(route("10.9.0.0", 16, BOOT, UNICAST, wan, Some("5.6.7.9")));
+        dump.extend(route("2001:db9::", 32, RA, UNICAST, wan, Some("fe80::1")));
+        dump.extend(route("5.6.7.1", 32, KERNEL, libc::RTN_LOCAL, wan, None));
+        dump.extend(route("5.6.7.255", 32, KERNEL, libc::RTN_BROADCAST, wan, None));
+        dump.extend(route("100.64.0.0", 10, KERNEL, UNICAST, tun, None));
+        // Nor a VPN's split default, out of its interface without a
+        // gateway: wg-quick's and OpenVPN's.
+        for (to, len) in [("0.0.0.0", 1), ("128.0.0.0", 1), ("::", 1), ("8000::", 1), ("::", 3), ("2000::", 4)] {
+            dump.extend(route(to, len, BOOT, UNICAST, vpn, None));
+        }
+        dump.extend(route("192.0.2.0", 24, STATIC, UNICAST, wan, None));
         let mut networks = Networks::default();
-        routes_v4(&v4, "fipsexit0", &mut networks).unwrap();
-        routes_v6(&v6, "fipsexit0", &mut networks).unwrap();
-        assert_eq!(networks.tidy().to_string(), "5.6.7.0/24, 2a02:8100:1::/64, 2a02:8100:3::/64");
-        // What the kernel would not write stops the daemon, rather than
+        // In two datagrams, as a dump comes.
+        let half = route("5.6.7.0", 24, KERNEL, UNICAST, wan, None).len();
+        assert!(!on_link(&dump[..half], tun, &mut networks).unwrap());
+        assert!(on_link(&[&dump[half..], &done()[..]].concat(), tun, &mut networks).unwrap());
+        assert_eq!(networks.and_sites().tidy().to_string(), "5.6.7.0/24, 2a02:8100:1::/56, 2a02:8100:3::/56");
+        // What the kernel would not send stops the daemon, rather than
         // leaving a network out.
-        assert!(routes_v4("Iface\nwan\tnot-hex\n", "", &mut Networks::default()).is_err());
-        let too_long = route_v6("wan", "::", 0, "::", 1).replace(" 00 ", " 81 ");
-        assert!(routes_v6(&too_long, "", &mut Networks::default()).is_err());
-        assert!(routes_v6("2a02 40\n", "", &mut Networks::default()).is_err());
+        let mut cut = route("5.6.7.0", 24, KERNEL, UNICAST, wan, None);
+        assert!(on_link(&cut[..cut.len() - 1], tun, &mut Networks::default()).is_err());
+        cut[16 + 12] = 200; // an attribute longer than the message
+        assert!(on_link(&cut, tun, &mut Networks::default()).is_err());
+        let mut error = done();
+        error[4..6].copy_from_slice(&(libc::NLMSG_ERROR as u16).to_ne_bytes());
+        error[16..20].copy_from_slice(&(-libc::EPERM).to_ne_bytes());
+        assert!(on_link(&error, tun, &mut Networks::default()).is_err());
     }
 
     #[test]
@@ -2015,6 +2156,30 @@ mod tests {
             assert_eq!(networks.holds(&v4([100, 81, 34, 51], to, 40)), held, "{to:?}");
         }
         for (to, held) in [("2a02:8100:1::50", true), ("2a02:8100:1:1::50", false), ("2001:4860::1", false)] {
+            assert_eq!(networks.holds(&v6(me, addr(to), 60)), held, "{to}");
+        }
+        // A global network's site: the router's other networks, the guest
+        // Wi-Fi's, the cameras'. Not the next site, nor around a network
+        // that is not global (unique-local, link-local), nor around an
+        // address alone, nor in IPv4.
+        let mut networks = Networks { v4: networks.v4.clone(), v6: vec![] };
+        networks.add_v6(u128::from_be_bytes(addr("2a02:8100:1::1")), 64);
+        networks.add_v6(u128::from_be_bytes(addr("fd12:3456:789a::1")), 64);
+        networks.add_v6(u128::from_be_bytes(addr("fe80::1")), 64);
+        networks.add_v6(u128::from_be_bytes(addr("2001:4860:1::1")), 128);
+        let networks = networks.and_sites().tidy();
+        assert_eq!(
+            networks.to_string(),
+            "5.6.7.0/24, 8.8.8.1/32, 2a02:8100:1::/56, fd12:3456:789a::/64, fe80::/64, 2001:4860:1::1/128"
+        );
+        for (to, held) in [
+            ("2a02:8100:1:1::50", true),
+            ("2a02:8100:1:ff::50", true),
+            ("2a02:8100:1:100::50", false),
+            ("fd12:3456:789a:1::50", false),
+            ("2001:4860:1::1", true),
+            ("2001:4860:1::2", false),
+        ] {
             assert_eq!(networks.holds(&v6(me, addr(to), 60)), held, "{to}");
         }
         // Nothing to look at is not let through.

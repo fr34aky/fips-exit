@@ -428,6 +428,43 @@ sleep 0.5
 [ "$(fetch c1 2a02:8100:2::50)" = 200000 ] || fail "a prefix the uplink gave up is still refused"
 ok "a prefix the uplink gets while the exit runs is refused at once, and one it gives up is not"
 
+# The networks that are refused are those on a link, not every route
+# without a gateway: an exit whose uplink is a VPN has the whole internet
+# out of the VPN's interface without one, as wg-quick puts it (0.0.0.0/1,
+# 128.0.0.0/1, ::/1, 8000::/1) and OpenVPN (::/3, 2000::/4, 3000::/4), and
+# carries its clients as before. And a global prefix's site: a NAS on the
+# router's guest network, beside the LAN's /64 in the same /56.
+ip -n inet -6 addr add 2a02:8100:1:1::50/64 dev eth0 nodad
+[ -z "$(fetch c1 2a02:8100:1:1::50)" ] || fail "CLIENT REACHED A HOST ON ANOTHER NETWORK OF THE LAN'S SITE"
+ip link add vpn type ip6tnl mode any local 2001:4860:1::1 remote 2001:4860:1::2 encaplimit none
+ip -n inet link add vpn type ip6tnl mode any local 2001:4860:1::2 remote 2001:4860:1::1 encaplimit none
+ip link set vpn up
+ip -n inet link set vpn up
+ip addr add 10.99.0.2/32 dev vpn
+ip -6 addr add fd99::2/128 dev vpn nodad
+ip -n inet route add 10.99.0.2/32 dev vpn
+ip -n inet -6 route add fd99::2/128 dev vpn
+ip -6 route add 2001:4860:1::2/128 dev wan  # the VPN's server, out of the uplink as before
+for net in 0.0.0.0/1 128.0.0.0/1; do ip route add $net dev vpn; done
+for net in ::/1 8000::/1 ::/3 2000::/4 3000::/4; do ip -6 route add $net dev vpn; done
+printf "WAN=vpn\nFIPS_FIREWALL=\nBLOCK_CIDRS=9.9.9.0/24\n" > "$FIPS_EXIT_DIR/config"
+"$here/fips-exit" up >/dev/null
+sleep 0.5
+[ "$(fetch c1 8.8.8.2)" = 200000 ] \
+  || fail "A VPN UPLINK CARRIED NOTHING OVER IPV4: $(grep "host's networks" "$FIPS_EXIT_DIR/daemon.log" | tail -1)"
+[ "$(fetch c1 2a02:8100:2::50)" = 200000 ] \
+  || fail "A VPN UPLINK CARRIED NOTHING OVER IPV6: $(grep "host's networks" "$FIPS_EXIT_DIR/daemon.log" | tail -1)"
+for net in 0.0.0.0/1 128.0.0.0/1; do ip route del $net dev vpn; done
+for net in ::/1 8000::/1 ::/3 2000::/4 3000::/4; do ip -6 route del $net dev vpn; done
+ip -6 route del 2001:4860:1::2/128 dev wan
+ip link del vpn
+ip -n inet link del vpn
+ip -n inet -6 addr del 2a02:8100:1:1::50/64 dev eth0
+printf "WAN=wan\nFIPS_FIREWALL=\nBLOCK_CIDRS=9.9.9.0/24\n" > "$FIPS_EXIT_DIR/config"
+"$here/fips-exit" up >/dev/null
+[ "$(ask c1 4 8.8.8.2 100)" = 100 ] || fail "the uplink again, after the VPN"
+ok "the networks of the uplink's site are refused, and a VPN's routes to the internet are not taken for any"
+
 # A BLOCK_CIDRS entry that is not a network stops the script.
 printf "WAN=wan\nFIPS_FIREWALL=\nBLOCK_CIDRS=not-a-network\n" > "$FIPS_EXIT_DIR/config"
 "$here/fips-exit" up >/dev/null 2>&1 && fail "up accepted a bad BLOCK_CIDRS"

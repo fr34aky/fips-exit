@@ -21,7 +21,8 @@ Two parts run on the exit:
   client's own address, and sends a reply to the client its destination
   belongs to. The client list is the allow-list: no entry, no traffic. It
   passes on nothing for a network this host is on, nor for this host,
-  whatever their addresses: it follows them as the kernel has them.
+  whatever their addresses, nor for the /56 around a global IPv6 one: it
+  follows them as the kernel has them.
 - **`fips-exit`**, a script: the client list, the routes to the TUN, NAT
   (masquerade) to the uplink for both families, and an nftables table that
   lets clients reach the internet only — not this host, its other networks,

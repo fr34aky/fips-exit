@@ -18,11 +18,12 @@ root:
   the config says `ACCESS=paid`, or `CLIENT_COUNTS=on` (then for the counts
   of the listed clients, and it takes no accounts), or the daemon is started
   with `--control`. And where no client goes: a network this host is on, or
-  this host (`Networks`), as the kernel says them now. It reads them when
-  it starts (the interfaces' addresses, `/proc/net/route` and
-  `/proc/net/ipv6_route`) and again whenever a netlink socket says an
-  address, a route or a link changed, and once a minute; it does not start,
-  and stops, when it cannot.
+  this host (`Networks`), as the kernel says them now, and the /56 around a
+  global IPv6 one. It reads them when it starts (the interfaces' addresses,
+  and the routes without a gateway that the kernel made or a router
+  announced, asked of the kernel over netlink) and again whenever a
+  netlink socket says an address, a route or a link changed, and once a
+  minute; it does not start, and stops, when it cannot.
 - `fips-exit` (a Python script): everything around it. The client list, the
   TUN's routes, NAT to the uplink, an nftables table of its own, and the
   openings it makes in two firewalls it knows (fips's own, and ufw). And,
@@ -980,12 +981,30 @@ IPv4 address derived from the client's fips address.
   public services for it and keeps it blocked as it changes; here the
   operator has to put it in `BLOCK_CIDRS`. A public address that is on the
   uplink itself, as on a server, is refused.
+- **Nor the router's address on its own uplink, in IPv6.** A home router
+  has one beside the prefix it was delegated, out of the ISP's network,
+  and answers on it as on the LAN. The exit does not see it: it is not on
+  any link of the exit's, and not in the /56 around the LAN.
+- **A site larger than a /56 is not refused whole.** The daemon refuses
+  the /56 around each global IPv6 network of the host's (a /64 or wider,
+  not an address alone), the usual home delegation: a site delegated a /48
+  has its other /56s reachable, and needs the /48 in `BLOCK_CIDRS`. An
+  exit that has only a /128 of the site, with no route to the /64 it is
+  in (DHCPv6, and a router that does not announce the prefix on the link),
+  knows no network of it, and so no site.
+- **A network is on a link only if the kernel or a router said so.** The
+  daemon takes a route without a gateway that the kernel made for an
+  address (`proto kernel`) or that came from a router's advertisement
+  (`proto ra`). One that an operator or a program added (`ip route add
+  192.0.2.0/24 dev eth0`, `proto boot` or `static`) is not taken, since a
+  VPN adds the whole internet so. A network on the uplink known only by
+  such a route needs `BLOCK_CIDRS`. A rogue router advertisement can make
+  the exit refuse what it announces; it can do worse to the exit's own
+  traffic anyway.
 - **A network of this host's is refused from the moment the daemon has read
   it.** The kernel says a change at once, and the daemon reads everything
   again then: until it has (a few milliseconds), a prefix that has just
-  come is not refused yet. IPv4 routes are read from the main table only:
-  a network reached by a route without a gateway in another table, and in
-  no address's network, is not refused.
+  come is not refused yet.
 - **No limit on clients, bandwidth or destinations** beyond the list itself.
   An account limits its members' bytes, not their rate.
 - **Two members that derive one inner IPv4 address.** 22 bits of the fips
@@ -1270,8 +1289,9 @@ IPv4 address derived from the client's fips address.
   says so. One to a network of this host's the daemon drops itself, before
   it is passed on, and it is not counted.
 - A client reaches nothing on a network this host is directly on, public or
-  not: a server's neighbours in a data centre are neighbours, so a website
-  on one of them is out of reach through this exit. The daemon reads the
+  not, nor in the /56 around a global IPv6 one: a server's neighbours in a
+  data centre are neighbours, so a website on one of them is out of reach
+  through this exit. The daemon reads the
   networks of every interface but its TUN, not of the uplink alone: what
   would leave by another one the script's table drops anyway, and so the
   daemon need not know which interface is the uplink.

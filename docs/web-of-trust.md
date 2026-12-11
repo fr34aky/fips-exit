@@ -1,12 +1,15 @@
 # Web of Trust for exits: design
 
-**Status: proposed (2026-12-05); the link between an exit and its operator,
-and how many follows are counted, decided on 2026-12-11. Phase 1, the
-link, is built in this repository (the script, `fips-exit-proto` and
-`find`); fips2go and fips-ui are to follow.** This document says what Nostr
-already has for trust, what of it fits an exit, and in which order it could
-be built. What is marked *to be tried* is what the design rests on and
-nobody has run yet.
+**Status: withdrawn (2026-12-11).** This design tied a person's own Nostr
+identity to an exit: the operator's, named in each advert (phase 1, in
+0.8.0 and taken out again in 0.9.0), and the user's, whose npub and follow
+list went to public relays to count who follows an operator (phase 2,
+never merged). Neither is to come back. A reputation built on the exit's
+fips key alone, from anonymous but verifiable reports of clients that used
+the exit, is to replace this document. What follows is the proposal as
+it stood before 0.8.0, kept for what it found about Nostr (*What Nostr
+has*); the rules 0.8.0 shipped are in [its
+version](https://github.com/fr34aky/fips-exit/blob/v0.8.0/docs/web-of-trust.md).
 
 ## What this is for
 
@@ -200,8 +203,7 @@ The operator's secret key does not go onto the exit. Instead:
    this exit's key, and an expiration 182 days ahead (`--days` from 1 to
    366).
 2. The operator signs it with whatever they sign Nostr events with: `nak`,
-   a NIP-46 bunker, a browser extension, or Amber on a phone, through the
-   QR code `fips-exit-pay sign` draws.
+   a NIP-46 bunker, Amber on a phone, a browser extension.
 3. `fips-exit operator <file>` (or `-` for standard input) takes the signed
    event back and checks it as a client will: the tags and content as
    printed, this exit's key, the dates (*What the operator signs*), the id
@@ -233,9 +235,8 @@ A client, reading an advert with the tag:
 - rebuilds the operator's event from it and checks its signature as it
   checks the advert's: `fips-exit-proto` gives the text to hash and the
   rules, and the client hashes and checks with what it already uses;
-- takes the operator as the exit's when the signature holds, the dates
-  are within their bounds (*What the operator signs*), and the key is not
-  the exit's own: "run by
+- takes the operator as the exit's when the signature holds and the
+  dates are within their bounds (*What the operator signs*): "run by
   <npub>, confirmed until <date>". Otherwise, or when the tag's fields are
   not a key, two numbers and a signature, it lists the exit as one that
   names no operator, with "operator not confirmed" beside it and without
@@ -292,8 +293,8 @@ most five lists per operator, some 200 KB.
 - Nothing past that.
 
 `find` shows it on the operator's line, and in `--json` as `operator`
-(only when confirmed), `operator_name`, `operator_confirmed`,
-`operator_until`, `followed_by_you` and
+(only when confirmed), `operator_confirmed`, `operator_until`,
+`followed_by_you` and
 `followed_by_your_follows` (5 meaning five or more). Exits whose operator
 is at distance 1 or 2 come first; `--known` lists only those. fips2go
 shows the same under each exit.
@@ -446,9 +447,8 @@ Each has the answer this design assumes until someone says otherwise.
   and any exit can name anyone, a fake one too. Assumed: `p`, with the
   role `operator` and the three fields after it.
 - **Signing from the exit.** `fips-exit operator` could ask a NIP-46
-  bunker itself, which needs NIP-44 encryption in the script. Decided:
-  printed, and signed elsewhere; `fips-exit-pay sign` asks a signer on a
-  phone for it, over Nostr Connect, with NIP-44 in Rust.
+  bunker itself, which needs NIP-44 encryption in the script. Assumed:
+  printed, and signed elsewhere.
 - **The user's npub on the phone.** Typed, or taken from a signer app
   (NIP-55), which phase 3 needs anyway. Assumed: typed, in phase 2.
 - **How far.** Two hops, or a third through the counts? Assumed: two.

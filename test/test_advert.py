@@ -34,15 +34,6 @@ with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "advert.json")) a
     VECTORS = json.load(_file)
 KEY = bytes(31) + b"\x03"
 ZERO = bytes(32)
-# The operator's own Nostr key, which is never on the exit: the vectors' too.
-OPERATOR_KEY = bytes(31) + b"\x05"
-
-
-def operator_event(created_at, days=182, exit_key=None, secret=OPERATOR_KEY):
-    """The event `fips-exit operator` prints, signed as a signer signs it."""
-    exit_key = exit_key or x.schnorr_pubkey(KEY).hex()
-    tags = [["d", "fips-exit-operator"], ["p", exit_key], ["expiration", str(created_at + days * 86400)]]
-    return x.build_event(secret, tags, created_at)
 
 
 def bech32(prefix, data):
@@ -226,85 +217,6 @@ class Event(unittest.TestCase):
         again = x.build_event(KEY, self.TAGS, 1_800_000_000)
         self.assertEqual(again["id"], e["id"])
         self.assertNotEqual(again["sig"], e["sig"])
-
-
-class Operator(unittest.TestCase):
-    """The operator's word that they run the exit: what they sign, and what
-    is taken back. Held to the vectors the Rust crate and find are held to."""
-
-    def test_what_was_signed_and_whether_it_holds_are_the_vectors(self):
-        self.assertGreaterEqual(len(VECTORS["operator"]), 5)
-        for case in VECTORS["operator"]:
-            with self.subTest(case["case"]):
-                operator, exit_key = case["operator"], case["exit"]
-                said = x.operator_signed(operator, exit_key)
-                self.assertEqual(said, case["signed"])
-                self.assertEqual(hashlib.sha256(said.encode()).hexdigest(), case["id"])
-                self.assertEqual(x.operator_holds(operator, exit_key, operator["created_at"]), case["holds"])
-
-    def test_the_event_to_sign_is_what_signers_take(self):
-        self.assertEqual(x.operator_unsigned("ab" * 32, 1_800_000_000, 182), {
-            "kind": 30078, "created_at": 1_800_000_000, "content": "",
-            "tags": [["d", "fips-exit-operator"], ["p", "ab" * 32], ["expiration", str(1_800_000_000 + 182 * 86400)]],
-        })
-
-    def test_a_signed_event_is_taken_back_and_carried_after_the_country(self):
-        now = int(time.time())
-        exit_key = x.schnorr_pubkey(KEY).hex()
-        event = operator_event(now)
-        operator = x.operator_of(event, exit_key, now)
-        self.assertEqual(operator, {"key": x.schnorr_pubkey(OPERATOR_KEY).hex(), "created_at": now,
-                                    "expiration": now + 182 * 86400, "sig": event["sig"]})
-        self.assertTrue(x.operator_holds(operator, exit_key, now))
-        tags = x.advert_tags({"access": "open", "name": "", "about": "", "country": "IS", "expires": now + 3600,
-                              "terms": None, "operator": operator}, now)
-        self.assertEqual(tags[3:5], [["country", "IS"], ["p", operator["key"], "", "operator", str(now),
-                                                         str(now + 182 * 86400), event["sig"]]])
-
-    def test_what_is_not_the_printed_event_signed_for_this_exit_is_refused(self):
-        now = int(time.time())
-        exit_key = x.schnorr_pubkey(KEY).hex()
-        other = x.schnorr_pubkey(bytes(31) + b"\x09").hex()
-
-        def changed(**fields):
-            return dict(operator_event(now), **fields)
-
-        def resigned(tags, created_at=now, secret=OPERATOR_KEY):
-            return x.build_event(secret, tags, created_at)
-
-        good = operator_event(now)["tags"]
-        cases = {
-            "not an object": [],
-            "for another exit": operator_event(now, exit_key=other),
-            "another kind": changed(kind=1),
-            "content": changed(content="I run it"),
-            "a tag more": resigned(good + [["t", "vpn"]]),
-            "the tags in another order": resigned([good[1], good[0], good[2]]),
-            "an expiration with a zero in front": resigned(good[:2] + [["expiration", "0" + good[2][1]]]),
-            "a changed end": changed(tags=good[:2] + [["expiration", str(now + 183 * 86400)]]),
-            "an id that is not the hash": changed(id="00" * 32),
-            "another's signature": changed(sig=operator_event(now, secret=bytes(31) + b"\x09")["sig"]),
-            "a key in capitals": changed(pubkey=x.schnorr_pubkey(OPERATOR_KEY).hex().upper()),
-            "no signature": {k: v for k, v in operator_event(now).items() if k != "sig"},
-            "over": operator_event(now - 183 * 86400),
-            "for longer than 366 days": operator_event(now, days=367),
-            "signed further ahead than a clock may be": operator_event(now + 601),
-            "signed with the exit's own key": operator_event(now, secret=KEY),
-            "ending before it was signed": resigned(good[:2] + [["expiration", str(now + 200)]], created_at=now + 300),
-        }
-        for why, event in cases.items():
-            with self.subTest(why), self.assertRaises(x.AdvertError):
-                x.operator_of(event, exit_key, now)
-        # Said as it is.
-        for event, said in ((cases["ending before it was signed"], "it ends before it was signed"),
-                            (cases["signed further ahead than a clock may be"], "ahead of this clock"),
-                            (cases["for longer than 366 days"], "it holds for longer than 366 days"),
-                            (cases["over"], "it ran out on")):
-            with self.assertRaisesRegex(x.AdvertError, said):
-                x.operator_of(event, exit_key, now)
-        # The limits themselves are taken.
-        for event in (operator_event(now, days=366), operator_event(now + 600)):
-            self.assertTrue(x.operator_of(event, exit_key, now))
 
 
 class LocalNetwork(unittest.TestCase):
@@ -608,8 +520,9 @@ class Command(unittest.TestCase):
         with open(self.key, "w") as f:
             f.write(bech32("nsec", KEY) + "\n")
         self.config = os.path.join(self.dir.name, "config")
-        self.saved = (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN)
+        self.saved = (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT)
         x.CONFIG = self.config
+        x.OPERATOR_LEFT = os.path.join(self.dir.name, "operator.json")
         # No payment service, unless a test stands one in.
         x.PAYD_ADMIN = os.path.join(self.dir.name, "admin.sock")
         x.mesh_address = lambda config: x.key_address(x.schnorr_pubkey(KEY))
@@ -617,7 +530,7 @@ class Command(unittest.TestCase):
         self.addCleanup(self.restore)
 
     def restore(self):
-        x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN = self.saved
+        x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT = self.saved
 
     def service(self, answers):
         """A payment service's socket for the operator: `answers` by command."""
@@ -658,6 +571,22 @@ class Command(unittest.TestCase):
         self.assertEqual(
             self.run_advert(),
             (0, f"fips-exit: no advert: neither ADVERT_RELAYS nor ADVERT_MDNS=on is set in {self.config}\n"))
+
+    def test_the_operator_left_from_0_8_0_is_said_until_it_is_gone(self):
+        self.configure(COUNTRY="DE")
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(self.run_advert()[0], 0)
+        self.assertEqual(said.getvalue(), "")
+        with open(x.OPERATOR_LEFT, "w") as file:
+            file.write("{}\n")
+        for what in ("publish", "show"):
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                self.run_advert(what)
+            self.assertEqual(said.getvalue(), f"fips-exit: {x.OPERATOR_LEFT} is left from 0.8.0, which named the "
+                             f"operator it holds in each advert; nothing reads it now: delete it "
+                             f"(sudo rm {x.OPERATOR_LEFT})\n")
 
     def test_on_the_local_network_alone_and_taken_back(self):
         services = os.path.join(self.dir.name, "services")
@@ -984,124 +913,6 @@ class Command(unittest.TestCase):
         self.assertIn("is it running?", str(status) + err.getvalue())
         self.assertIsNone(x.payd("terms", fatal=False))
         self.assertIsNone(x.offered())
-
-    def run_both(self, command, *args):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                command(*args)
-                status = 0
-            except SystemExit as stopped:
-                status = stopped.code
-        return status, out.getvalue(), err.getvalue()
-
-    def operator_tags(self):
-        """The operator's tags in the advert `advert show` makes, and what it said."""
-        status, out, err = self.run_both(x.cmd_advert, "show")
-        self.assertEqual(status, 0, err)
-        return [tag for tag in json.loads(out)["tags"] if tag[0] == "p"], err
-
-    def keep(self, event):
-        with open(x.operator_file(), "w") as f:
-            json.dump(event, f)
-
-    def test_the_operator_signs_what_is_printed_and_each_advert_names_them(self):
-        self.configure(COUNTRY="DE")
-        status, out, err = self.run_both(x.cmd_operator)
-        self.assertEqual(status, 0, err)
-        unsigned = json.loads(out)
-        exit_key = x.schnorr_pubkey(KEY).hex()
-        self.assertEqual(unsigned["tags"][:2], [["d", "fips-exit-operator"], ["p", exit_key]])
-        self.assertEqual(int(unsigned["tags"][2][1]) - unsigned["created_at"], 182 * 86400)
-        self.assertIn("sign this event with your own Nostr key", err)
-        # Signed elsewhere, as a signer does it: pubkey, id and sig added.
-        signed = x.build_event(OPERATOR_KEY, unsigned["tags"], unsigned["created_at"])
-        path = os.path.join(self.dir.name, "signed.json")
-        with open(path, "w") as f:
-            json.dump(signed, f, indent=2)
-        status, out, err = self.run_both(x.cmd_operator, path)
-        self.assertEqual(status, 0, err)
-        npub = x.npub_of(x.schnorr_pubkey(OPERATOR_KEY))
-        self.assertIn(f"operator: {npub}, until", out)
-        tags, err = self.operator_tags()
-        self.assertEqual(tags, [["p", signed["pubkey"], "", "operator", str(signed["created_at"]),
-                                 unsigned["tags"][2][1], signed["sig"]]])
-        self.assertIn(f"operator: {npub}", err)
-        self.assertNotIn("runs out", err)
-        # Printed again, it says who is named now.
-        status, _, err = self.run_both(x.cmd_operator)
-        self.assertIn(f"now named: {npub}", err)
-        # Pasted instead of a file, the same.
-        os.remove(x.operator_file())
-        pasted = io.TextIOWrapper(io.BytesIO(json.dumps(signed).encode()))
-        with unittest.mock.patch.object(x.sys, "stdin", pasted):
-            status, _, err = self.run_both(x.cmd_operator, "-")
-        self.assertEqual(status, 0, err)
-        self.assertEqual(len(self.operator_tags()[0]), 1)
-        # The file deleted, the advert names nobody.
-        os.remove(x.operator_file())
-        self.assertEqual(self.operator_tags(), ([], ""))
-
-    def test_days_are_one_to_366(self):
-        self.configure()
-        status, out, _ = self.run_both(x.cmd_operator, "--days", "30")
-        self.assertEqual(status, 0)
-        unsigned = json.loads(out)
-        self.assertEqual(int(unsigned["tags"][2][1]) - unsigned["created_at"], 30 * 86400)
-        for args in (("--days", "30", "signed.json"), ("signed.json", "--days", "30")):
-            with self.subTest(args):
-                status, out, _ = self.run_both(x.cmd_operator, *args)
-                self.assertIn("--days goes with printing the event to sign", str(status))
-        for days in ("0", "367", "030", "a year", "-1"):
-            with self.subTest(days):
-                status, out, _ = self.run_both(x.cmd_operator, "--days", days)
-                self.assertIn("--days is a number of days from 1 to 366", str(status))
-                self.assertEqual(out, "")
-
-    def test_a_signed_event_that_does_not_hold_is_not_kept(self):
-        self.configure()
-        now = int(time.time())
-        other = x.schnorr_pubkey(bytes(31) + b"\x09").hex()
-        path = os.path.join(self.dir.name, "signed.json")
-        for event, why in ((operator_event(now, exit_key=other), "signed for another exit"),
-                           (operator_event(now - 86400 + 3600, days=1), "before an advert made now would"),
-                           (dict(operator_event(now), sig="00" * 64), "its signature is not its pubkey's"),
-                           ("not an event", "not a Nostr event")):
-            with self.subTest(why):
-                with open(path, "w") as f:
-                    json.dump(event, f)
-                status, out, _ = self.run_both(x.cmd_operator, path)
-                self.assertIn(why, str(status))
-                self.assertFalse(os.path.exists(x.operator_file()))
-        with open(path, "w") as f:
-            f.write("{")
-        self.assertIn("not JSON", str(self.run_both(x.cmd_operator, path)[0]))
-        self.assertIn("No such file", str(self.run_both(x.cmd_operator, path + ".gone")[0]))
-
-    def test_an_operator_who_runs_out_is_warned_of_and_then_left_out(self):
-        self.configure()
-        now = int(time.time())
-        # Ten days left: still named, and said each run.
-        self.keep(operator_event(now - 170 * 86400, days=180))
-        tags, err = self.operator_tags()
-        self.assertEqual(len(tags), 1)
-        self.assertIn("runs out on", err)
-        self.assertIn("sign again before then", err)
-        # Less left than the advert's three hours: not named, and said why.
-        event = operator_event(now - 86400 + 3600, days=1)
-        self.keep(event)
-        tags, err = self.operator_tags()
-        self.assertEqual(tags, [])
-        self.assertIn("before this advert would", err)
-        # Over, or not an event: not named, said, and the advert still made.
-        for kept, why in ((operator_event(now - 200 * 86400), "it ran out on"),
-                          ({"kind": 1}, "not the event `fips-exit operator` prints")):
-            with self.subTest(why):
-                self.keep(kept)
-                tags, err = self.operator_tags()
-                self.assertEqual(tags, [])
-                self.assertIn(why, err)
-                self.assertIn("the advert names no operator", err)
 
     def test_show_prints_the_event_and_sends_nothing(self):
         self.configure(COUNTRY="IS")

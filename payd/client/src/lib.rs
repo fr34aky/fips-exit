@@ -11,7 +11,6 @@
 //! fips-exit-pay remove  <exit> <member>...           take members out of it
 //! fips-exit-pay leave   <exit>                       take this node out of the package it is in
 //! fips-exit-pay find    [--country CC] [--free|--paid] [--relays <urls>] [--no-lan] [--json]  exits that advertise on Nostr, and on this network
-//! fips-exit-pay sign    <file | -> [--relays <urls>]   the event `fips-exit operator` prints, signed with a signer on a phone
 //! ```
 //!
 //! A build with `--features channels` pays by payment channel as well
@@ -114,12 +113,6 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
                                      publish to (a relay on the mesh, and six public ones), or of those
                                      named (`default` among them stands for that list); and those that
                                      announce themselves on this network (mDNS), but with --no-lan
-  sign    <file | -> [--relays \"<url> ...\"]
-                                     sign the event `sudo fips-exit operator` prints, in the file (- for
-                                     standard input), with Amber or another signer on a phone: it scans
-                                     the QR code drawn here, and the signed event is written out, for
-                                     `sudo fips-exit operator <file>`. The two meet at two public relays,
-                                     or at those named
 
   <exit> left out: the exit fips-exit-client goes through (EXIT in /etc/fips-exit/client.conf), but for remove
 ";
@@ -363,21 +356,6 @@ impl Asked {
                     return usage("--country: a country's two letters, as ISO 3166-1 has them (DE, IE, ...)");
                 }
             }
-            #[cfg(feature = "sign")]
-            "sign" => {
-                if let Some(odd) = self.flags.keys().find(|flag| !["--relays", "--no-qr"].contains(flag)) {
-                    return Err(Stop::Usage(format!("sign takes no {odd}")));
-                }
-                match self.words.len() {
-                    1 => return usage("sign: which event? A file with what sudo fips-exit operator prints, or -"),
-                    2 => {}
-                    _ => return Err(Stop::Usage(format!("sign takes no {}", plain(&self.words[2], 40)))),
-                }
-            }
-            #[cfg(not(feature = "sign"))]
-            "sign" => {
-                return usage("sign: this fips-exit-pay is built without it (--no-default-features)");
-            }
             #[cfg(not(feature = "find"))]
             "find" => {
                 return usage(
@@ -429,8 +407,6 @@ macro_rules! note {
 mod channel;
 #[cfg(feature = "find")]
 pub mod find;
-#[cfg(feature = "sign")]
-pub mod sign;
 
 /// Run what `args` ask for (without the program's own name). How it ended.
 pub fn run(args: &[String], around: &mut Around) -> u8 {
@@ -471,11 +447,6 @@ fn command(args: &[String], around: &mut Around) -> Result<u8, Stop> {
     if name == "find" {
         asked.rightly()?;
         return find::find(&asked, around);
-    }
-    #[cfg(feature = "sign")]
-    if name == "sign" {
-        asked.rightly()?;
-        return sign::sign(&asked, around);
     }
     // Left out, the exit is the one fips-exit-client goes through. A word
     // that begins as an npub does is one, mistyped or not: it is said so.

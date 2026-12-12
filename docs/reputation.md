@@ -2,8 +2,8 @@
 
 **Status: phase 1 released in 0.10.0; phase 5 released in 0.11.0 (the
 exit, `find` and `fips-exit-pay operator`) and in place on the relay on the
-mesh; phase 1b released in 0.13.0, phase 1c in 0.14.0; phases 2, 3 and 4 designed, proposed
-(2026-12-11).**
+mesh; phase 1b released in 0.13.0, phase 1c in 0.14.0; phases 2, 3 and 4
+designed, proposed (2026-12-11).**
 Decided with the user that day: what a client measures, states rather than a
 score, and no probing; for what is published, reports weighted by what was
 paid, anonymous unless the reporter puts their name to one, never the

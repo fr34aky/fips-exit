@@ -159,7 +159,7 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   what was checked, and the account behind it is for you to judge, in any
   Nostr client. Either one alone shows nothing. The newest list of each
   organization shown is kept here (`operators` in the state directory, 100
-  at most, beside every one that an exit this node used names in its
+  at most, beside every one that an exit this node used has named in its
   advert), so that a
   relay with an older list cannot undo an exit's taking off, and the link is
   known without a relay, as of the list's date. `--operator <npub>` lists

@@ -28,10 +28,11 @@ its version, and that section becomes the release's notes
   took such an exit off its list made its newer list one to drop, after
   which a relay with the older list showed the exit as run by it again.
   What decides now is the exit's own advert, signed with its key: a list
-  is kept for good while an exit of this node's history names its
-  operator, and the kept file says which (`runs`, as fips2go keeps them).
-  A list kept by an older version is kept like any other until the next
-  search says.
+  is kept for good once an exit of this node's history has named its
+  operator, while that exit is in the history, and the kept file says
+  which (`runs`, as fips2go keeps them); an older advert served again
+  takes nothing back, nor does a history that cannot be read. A list kept
+  by an older version is kept like any other until the next search says.
 - A client reached the hosts on the exit's own networks whose addresses
   are public, which no list holds: at home the LAN's IPv6, a global prefix
   of the ISP's (the router, a NAS, a printer, which take the exit for one

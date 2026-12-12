@@ -106,7 +106,7 @@ pub struct Kept {
 }
 
 /// A kept list, when it was last shown, and the exits of this node's own
-/// history whose newest advert names its operator ("runs", keys in hex, as
+/// history that named its operator in an advert ("runs", keys in hex, as
 /// fips2go keeps them too): kept for good while there are any.
 #[cfg(feature = "find")]
 struct Entry {
@@ -137,11 +137,16 @@ fn entry_of(value: &Value) -> Option<Entry> {
     let list = List::read(&tags, created_at, created_at)?;
     let known = crate::operators::Known { operator: operator.to_string(), created_at, id: id.to_string(), list };
     // What an older program kept has none: kept like any other then, until
-    // the next search says.
-    let runs = value["runs"]
-        .as_array()
-        .map(|runs| runs.iter().filter_map(Value::as_str).filter(|exit| is_key(exit)).map(str::to_string).collect())
-        .unwrap_or_default();
+    // the next search says. One that is there is a list of keys, or the
+    // whole entry is passed over, as fips2go reads it.
+    let runs = match value.get("runs") {
+        None => Vec::new(),
+        Some(runs) => runs
+            .as_array()?
+            .iter()
+            .map(|exit| exit.as_str().filter(|key| is_key(key)).map(str::to_string))
+            .collect::<Option<Vec<String>>>()?,
+    };
     Some(Entry { known, shown: value["shown"].as_u64()?, runs })
 }
 
@@ -320,23 +325,26 @@ impl Kept {
     /// Keep `lists`, which hold, where each is newer than what is kept of its
     /// operator: of the operators kept already, and of those in `shown`,
     /// which `find` showed as running an exit at `now`. Then the 100 shown
-    /// last, and every one an exit of this node's own names besides.
+    /// last, and every one an exit of this node's own has named besides.
     /// `named_by_own` is, for each exit in this node's history (key, hex)
-    /// whose newest advert `find` read, the operator that advert names, or
-    /// none; `own` says whether an exit (key, hex) is in that history still.
+    /// whose newest advert `find` read and names an operator, that operator;
+    /// `own` says whether an exit (key, hex) is in that history still.
     /// What those exits sign decides which lists are kept for good, not what
     /// a list says: operator keys cost nothing, so made-up exits and
     /// operators whose lists name this node's exits could otherwise be kept
-    /// without end, pushing out the rest; and an operator taking one of them
-    /// off its list does not make its newer list one to drop while that
-    /// exit's advert still names it, which a relay's older list would then
-    /// undo.
+    /// without end, pushing out the rest. Once named, a list stays kept for
+    /// good while the exit is in the history, whatever the exit's adverts
+    /// say later: an older advert a relay serves again cannot take it back
+    /// then, nor can the operator taking the exit off its list, which a
+    /// relay's older list would then undo. Keeping a list longer shows
+    /// nothing: who runs an exit is still what its advert and the list say
+    /// now.
     #[cfg(feature = "find")]
     pub fn keep_lists(
         &self,
         lists: &[&crate::operators::Known],
         shown: &[&str],
-        named_by_own: &HashMap<String, Option<String>>,
+        named_by_own: &HashMap<String, String>,
         own: &dyn Fn(&str) -> bool,
         now: u64,
     ) -> Result<(), String> {
@@ -365,14 +373,15 @@ impl Kept {
                 was.shown = now;
             }
         }
-        // Each exit of this node's whose advert was read now says again which
-        // operator it names; one no longer in its history names none.
+        // Added to by each exit of this node's that names an operator now;
+        // taken from only for an exit no longer in its history.
         for entry in kept.values_mut() {
-            entry.runs.retain(|exit| own(exit) && !named_by_own.contains_key(exit));
+            entry.runs.retain(|exit| own(exit));
         }
-        for (exit, named) in named_by_own {
-            if let Some(entry) = named.as_ref().and_then(|operator| kept.get_mut(operator))
+        for (exit, operator) in named_by_own {
+            if let Some(entry) = kept.get_mut(operator)
                 && own(exit)
+                && !entry.runs.contains(exit)
             {
                 entry.runs.push(exit.clone());
                 entry.runs.sort();
@@ -674,7 +683,7 @@ mod tests {
         let dir = scratch("operators");
         let kept = Kept::at(Some(dir.to_str().unwrap()), &|_| None);
         let (exit, used_exit) = ("0a".repeat(32), "0b".repeat(32));
-        let none = HashMap::new();
+        let none: HashMap<String, String> = HashMap::new();
         let never = |_: &str| false;
         // Shown, kept; given but never shown, not.
         let (one, two) = (known(1, 100, &[&exit]), known(2, 100, &[&exit]));
@@ -692,7 +701,7 @@ mod tests {
         // an exit this node used names in its advert.
         let own = |e: &str| e == used_exit;
         let used = known(0, 100, &[&used_exit]);
-        let named = HashMap::from([(used_exit.clone(), Some(used.operator.clone()))]);
+        let named = HashMap::from([(used_exit.clone(), used.operator.clone())]);
         kept.keep_lists(&[&used], &[&used.operator], &named, &own, 10).unwrap();
         let many: Vec<Known> = (2..=OPERATORS_KEPT + 1).map(|n| known(n, 100, &[&exit])).collect();
         for (i, k) in many.iter().enumerate() {
@@ -732,9 +741,10 @@ mod tests {
 
     /// Which lists are kept for good is what this node's exits sign, not what
     /// a list says: a stranger's list that names one of them is not, however
-    /// many there are, and the operator taking the exit off its list does not
-    /// make its newer list one to drop, which a relay's older list would then
-    /// undo. The same as fips2go's runby.rs, which reads this file.
+    /// many there are; and once named, neither the operator taking the exit
+    /// off its list nor an older advert of the exit's makes the list one to
+    /// drop, which a relay's older list would then undo. fips2go's runby.rs
+    /// reads this file.
     #[cfg(feature = "find")]
     #[test]
     fn what_this_nodes_exits_sign_decides_what_is_kept_for_good() {
@@ -755,7 +765,7 @@ mod tests {
         let (mine, theirs) = ("0e".repeat(32), "0f".repeat(32));
         let own = |e: &str| e == mine;
         let runs = known(1, 100, &[&mine]);
-        let named = HashMap::from([(mine.clone(), Some(runs.operator.clone()))]);
+        let named = HashMap::from([(mine.clone(), runs.operator.clone())]);
         kept.keep_lists(&[&runs], &[&runs.operator], &named, &own, 1000).unwrap();
         // Strangers whose lists name this node's exit, and their own, shown.
         let strangers: Vec<Known> = (0..OPERATORS_KEPT + 5).map(|i| known(1000 + i, 100, &[&mine, &theirs])).collect();
@@ -781,15 +791,41 @@ mod tests {
             kept.entries().unwrap().into_iter().filter(|entry| entry.known.operator == runs.operator).collect();
         assert_eq!(of_runs.len(), 1, "still kept");
         assert_eq!(of_runs[0].known, taken_off, "the newer list, which a relay's older one does not undo");
-        // The exit's newest advert names nobody now: a list like any other.
-        let nobody = HashMap::from([(mine.clone(), None)]);
-        kept.keep_lists(&[], &[], &nobody, &own, 5000).unwrap();
-        assert!(kept.entries().unwrap().iter().all(|entry| entry.runs.is_empty()));
-        // Nor does an exit that left this node's history keep one.
-        kept.keep_lists(&[], &[], &named, &own, 6000).unwrap();
-        assert_eq!(kept.entries().unwrap().iter().filter(|entry| !entry.runs.is_empty()).count(), 1);
+        // The exit names another operator now, kept: both are kept for good,
+        // so that its older advert, served again, takes neither back.
+        let next = known(2, 100, &[&mine]);
+        kept.keep_lists(
+            &[&next],
+            &[&next.operator],
+            &HashMap::from([(mine.clone(), next.operator.clone())]),
+            &own,
+            5000,
+        )
+        .unwrap();
+        kept.keep_lists(&[], &[], &named, &own, 5001).unwrap();
+        let held: Vec<String> = kept
+            .entries()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| !entry.runs.is_empty())
+            .map(|entry| entry.known.operator)
+            .collect();
+        assert_eq!(held, vec![runs.operator.clone(), next.operator.clone()]);
+        // An exit that left this node's history keeps none.
         kept.keep_lists(&[], &[], &HashMap::new(), &|_: &str| false, 7000).unwrap();
         assert!(kept.entries().unwrap().iter().all(|entry| entry.runs.is_empty()));
+        // A "runs" out of its form passes over the whole entry, as fips2go does.
+        let line = |runs: Value| {
+            json!({ "lists": [{ "operator": "0a".repeat(32), "created_at": 1, "id": "11".repeat(32), "name": "",
+                                "about": "", "exits": [], "shown": 1, "runs": runs }] })
+            .to_string()
+        };
+        for wrong in [json!("0e".repeat(32)), json!([mine, "not a key"]), json!([1])] {
+            std::fs::write(dir.join(OPERATORS), line(wrong.clone())).unwrap();
+            assert!(kept.entries().unwrap().is_empty(), "{wrong}");
+        }
+        std::fs::write(dir.join(OPERATORS), line(json!([mine]))).unwrap();
+        assert_eq!(kept.entries().unwrap()[0].runs, vec![mine.clone()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

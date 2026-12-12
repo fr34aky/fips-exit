@@ -4,7 +4,9 @@
 exit, `find` and `fips-exit-pay operator`) and in place on the relay on the
 mesh; phase 1b released in 0.13.0, phase 1c in 0.14.0; phase 2 released in
 fips2go 0.20.0; phases 3 and 4 designed, proposed (2026-12-11); how phase 3
-is to be built, decided with the user (2026-12-12), not built yet.**
+is to be built, decided with the user (2026-12-12); phase 3a, the exits'
+side, released in 0.15.0; 3b and 3c, the buyers' side and the reports
+shown, not built yet.**
 Decided with the user that day: what a client measures, states rather than a
 score, and no probing; for what is published, reports weighted by what was
 paid, anonymous unless the reporter puts their name to one, never the
@@ -501,10 +503,12 @@ reports, which can contradict them (*advert wrong*).
 
 ## Phase 3, as it is to be built
 
-**Status: decided with the user on 2026-12-12; being built, in the order of
-*What changes where* below: on the exits first (3a), the token keys and
-the tokens signed at purchase and in payment channels by fips-exit-payd,
-and the certificate signed, kept and sent by `fips-exit advert`.**
+**Status: decided with the user on 2026-12-12; built in the order of
+*What changes where* below. On the exits first, 3a, released in 0.15.0:
+the token keys and the tokens signed at purchase and in payment channels
+by fips-exit-payd, the certificate signed, kept and sent by `fips-exit
+advert`, and the relay on the mesh taking certificates. The buyers' side,
+3b, and the reports shown in `find` and fips2go, 3c, are not built yet.**
 *Reports* and *Tokens at purchase* above say what phase 3 is for. This is
 how it is to be built: the token scheme, what the payment service and the
 advert do, the events and their tags, what a client keeps and sends, what
@@ -896,7 +900,7 @@ advert's other work.
 
 | | What | Where |
 | --- | --- | --- |
-| 3a | Token keys, `tokens` in the terms, blinded messages in orders and channel payments, signatures in the answers, `token-keys`; the certificate signed, kept and published; the relay on the mesh takes certificates | fips-exit-payd, `fips-exit advert`, fips-exit-proto, the relay |
+| 3a | Token keys, `tokens` in the terms, blinded messages in orders and channel payments, signatures in the answers, `token-keys`; the certificate signed, kept and published; the relay on the mesh takes certificates (released in 0.15.0) | fips-exit-payd, `fips-exit advert`, fips-exit-proto, the relay |
 | 3b | Blinding and checking at purchase, kept tokens, *gave no tokens* in the history; `report`, sending; the exits carry reports; the relay on the mesh takes reports and names | fips-exit-pay, fips2go, `fips-exit advert`, fips-exit-proto, the relay |
 | 3c | Reports, names, *gives no tokens* and *changed its token keys* in `find` and fips2go's balloon | fips-exit-pay, fips2go, fips-ui |
 
@@ -1151,7 +1155,7 @@ Public relays keep lists, or drop them, by their own rules, as any event.
 | 1b | *Served as paid*, and *avoid* for it (released in 0.13.0) | fips-exit |
 | 1c | *Served as paid* of a package, once it is over, weighed in sat; the sat paid kept per package (released in 0.14.0) | fips-exit, then fips2go |
 | 2 | The same in fips2go: its own history, the chip and the balloon (released in fips2go 0.20.0) | fips2go |
-| 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` (how, in steps 3a to 3c: *Phase 3, as it is to be built*) | fips-exit, then fips2go |
+| 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` (how, in steps 3a to 3c: *Phase 3, as it is to be built*; 3a released in 0.15.0) | fips-exit, then fips2go |
 | 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word | fips-exit, then fips2go |
 | 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; each exit carrying its operator's list; the relay on the mesh's policy and its daily pruning. It does not wait for 3 or 4 (released in fips-exit 0.11.0, and in place on the mesh relay's host) | fips-exit and the mesh relay's host, then fips2go and fips-ui |
 

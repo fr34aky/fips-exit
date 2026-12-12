@@ -1677,9 +1677,9 @@ TOKENS_T = "fips-exit-tokens"
 TOKEN_DENOMINATIONS = (1, 10, 100, 1000, 10000)
 CERTIFICATES_SENT = 4
 # How long the payment service may take to name its keys: it makes them
-# first where they are due (it makes them itself when it starts, too). Not
-# counted in RUN_BUDGET, so short: a run that waits longer signs at the
-# next hour.
+# first where they are due (it makes them itself when it starts, too).
+# Taken from what is left of RUN_BUDGET, and short: a run that waits longer
+# signs at the next hour.
 KEYS_WAIT = 60
 # A token key as payd/proto reads one: a SubjectPublicKeyInfo as RFC 9578
 # writes it (RSASSA-PSS, SHA-384, MGF1 with SHA-384, a salt of 48 bytes),

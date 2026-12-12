@@ -7,6 +7,103 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-13
+
+The exit's side of buyers' reports. A buyer's report of a problem with an
+exit is to weigh what the buyer paid there, without saying who they are:
+the exit signs blind tokens at each purchase, one for each part of the
+price, and publishes the keys they are checked with. This release is that
+side, phase 3a of the [reputation of
+exits](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/reputation.md).
+An exit that sells makes token keys from its wallet's seed and signs the
+blinded messages a purchase or a channel payment sends, and `fips-exit
+advert` signs and publishes the certificate of those keys; the relay on
+the mesh takes certificates. The buyers' side, which blinds, keeps the
+tokens and sends reports, is phase 3b, and the reports shown in `find`
+and fips2go are 3c: until then no client sends anything to sign, and
+nothing a buyer sees changes.
+
+The payment service (`fips-exit-payd`), the `fips-exit` script,
+`fips-exit-proto` (0.8.0, with the feature `tokens` and its vectors) and
+`relay/` changed; the exit's daemon (`fips-exitd`), the client's
+(`fips-exit-client`) and `fips-exit-pay` did not, and the daemons'
+versions move with the release. On an exit that sells access: install
+0.15.0, or update it from fips-ui (an exit whose payment service takes
+channels runs `./install.sh channels` from a checkout of `v0.15.0`
+instead, as an archive's is built without them), then `sudo systemctl
+restart fips-exit-payd`. The payment service makes its token keys in the
+background once it starts again, and the next hourly run of `fips-exit
+advert` after that signs and sends their certificate. An exit that sells
+nothing need not be updated; updated, it signs a certificate without
+keys, which says it gives no tokens. A client need not be updated. On a
+relay on the mesh: the files of `relay/` from `v0.15.0`, as [Keeping it
+up to
+date](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/relay-on-the-mesh.md#keeping-it-up-to-date)
+says.
+
+### Added
+
+- Token keys: `fips-exit-payd` makes five RSA-2048 keys, for 1, 10, 100,
+  1000 and 10000 sat, for each 30-day period, from the wallet's seed, a
+  week before the period begins and in the background, so that a machine
+  restored from its seed makes the same keys; it keeps them in `payd.db`
+  for six periods. `/v1/terms` names the key set (`"tokens": {"period",
+  "keys"}`) where something is sold and its keys exist. `fips-exit
+  token-keys` lists the current period's public keys, and the next one's
+  from a week before it begins. `fips-exit token-keys renew
+  [<generation>]` moves to new keys after a leak, and never back: note the
+  generation it shows beside the seed, as a machine restored at generation
+  0 makes the leaked keys again ([Selling access](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/selling-access.md)).
+- Tokens at purchase: `POST /v1/orders` takes `"tokens": {"keys",
+  "blinded"}` with a purchase by token, by invoice or on the chain, one
+  blinded message for each token the price is split into (at most 50).
+  They are checked before the mint is asked anything (`400 tokens`, `409
+  token-keys`, and the token is left untouched), kept with the order, and
+  signed once it is paid: in the answer to a purchase by token, and for an
+  invoice or an address in `GET /v1/orders/<order>` and with its key. A
+  purchase's messages are forgotten with its order, and after 190 days at
+  the most.
+- Tokens in payment channels: a channel's payment, or its close, takes
+  `"tokens": {"keys", "from", "blinded"}` for what the channel paid since
+  its last ones (at least 100 sat with a payment, what is left at the
+  close), kept in the payment's own transaction; the same request again
+  gets the same signatures, and the channel's view says where its next
+  tokens begin (`tokens_from`) ([Payment
+  channels](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/channels.md)).
+- The certificate of the token keys: each run of `fips-exit advert` signs
+  the certificate of the payment service's keys (kind 30078, `d` =
+  `fips-exit-tokens:<period>:<key set>`) for the current period and, a
+  week before it, the next, or one without keys for an exit that sells
+  nothing; keeps every one in `/var/lib/fips-exit/certificates/`; and
+  sends those of the last four periods to the advert's relays that lack
+  them. They come after the advert, and nothing in them stops it;
+  `advert.json` says what was signed and sent (`certificates`) ([Being
+  found](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/being-found.md)).
+- `fips-exit-proto` 0.8.0, behind the feature `tokens` (its default still
+  has no dependencies): the message a token signs, the split of a price,
+  token keys and their ids, blinding, signing and checking
+  (RSABSSA-SHA384-PSS-Deterministic, on `blind-rsa-signatures` 0.19 and
+  `rsa` 0.10), and the certificate written and read, held to
+  `vectors/tokens.json`.
+
+### Changed
+
+- The relay on the mesh takes exits' certificates of their token keys, in
+  the form `fips-exit advert` signs them, of the last four periods or the
+  next, and at most three of a period from one key since its policy last
+  started; its daily prune job
+  deletes older ones. Reports, and the names put to them, come with phase
+  3b ([Running a relay on the mesh](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/relay-on-the-mesh.md)).
+
+### Fixed
+
+- An order asked with no time left to answer in could still be made where
+  the mint answered at once: `fips-exit-payd` had an invoice made for an
+  answer nobody would be given. A deadline already passed is now answered
+  `try-again` before the mint is asked or anything counted, and so is a
+  request whose deadline passes while it waits behind another of the same
+  address, which was answered `under-way`.
+
 ## [0.14.0] - 2026-12-12
 
 Served as paid, judged by package. In 0.13.0 a single minute with nothing
@@ -760,7 +857,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.15.0
 [0.14.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.14.0
 [0.13.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.13.0
 [0.12.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.12.0

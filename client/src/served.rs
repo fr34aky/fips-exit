@@ -490,7 +490,10 @@ mod tests {
 
     #[test]
     fn the_terms_are_asked_for_by_the_exits_name() {
-        let answer = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{TERMS}", TERMS.len());
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{TERMS}",
+            TERMS.len()
+        );
         let (port, server) = serve(answer.into_bytes(), Duration::ZERO);
         let stream = TcpStream::connect(("::1", port)).unwrap();
         let body = exchange(stream, "npub1exit", Instant::now()).unwrap();

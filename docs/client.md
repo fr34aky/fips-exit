@@ -284,6 +284,12 @@ The same on every system, except where said.
   It holds whether the exit answered, how soon, its resolver's answer
   times, the most that came from it in about ten seconds, its drops, and
   the time and bytes the session carried; nothing that went through it.
+  Of a paid exit, too, whether its payment service said this node's
+  package was live (`paid`), and when it said so while the tunnel had
+  carried nothing back for a minute (`unserved`): the daemon asks the
+  exit's terms over the mesh, from the node's fips address, once a session
+  is reached and once in each such minute, where `EXIT` is an npub
+  (`client/src/served.rs`).
   `/var/lib/fips-exit-client/history` (`StateDirectory=` in the unit), or
   `HISTORY` in the config, empty to keep none.
 - **Signals**: SIGHUP reads the exit from the config again, so another exit

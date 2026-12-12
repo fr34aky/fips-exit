@@ -7,6 +7,25 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- Served as paid: `fips-exit-pay find` says *avoid* of a paid exit that
+  stopped carrying this node for a minute while its payment service said
+  this node's package was live (bytes left, its date not past, this node in
+  it): *it stopped carrying on <day> while it said this node's package was
+  live*; and of one that worked, and served every paid session, *served as
+  paid*. Phase 1b of the [reputation of
+  exits](https://github.com/fr34aky/fips-exit/blob/main/docs/reputation.md).
+  `fips-exit-client`'s daemon asks the exit's terms over the mesh, from the
+  node's fips address, once each session is reached and once in each
+  minute with nothing back, and writes what it said in the history
+  (`paid=1`, `unserved=<unix>`); it needs no key, as the terms say of the
+  address that asks its own package, and asks only an exit `EXIT` names
+  by its npub (as `fips-exit-client use` writes it). `--json`'s `history`
+  has `served_as_paid` and `unserved`. `fips-exit-proto` 0.6.0: the two
+  words, `Summary::served_as_paid` and `unserved`, held to
+  `vectors/history.json`. Restart `fips-exit-client` after installing.
+
 ### Changed
 
 - The payment service gives a request 15 seconds in all, its header and

@@ -135,8 +135,13 @@ fips-exit-pay leave npub1…                       # take this node out of the p
 
   *Worked for you*: some session in the last 90 days reached it, and it is
   not to be avoided. *Avoid*: its last three sessions did not reach it, on
-  two days at least. *Used*: sessions that did not reach it, too few for
-  *avoid*. The ms are its resolver's answers (the lowest tenth), the Mbit/s
+  two days at least; or it stopped carrying for a minute while its payment
+  service said this node's package was live (*it stopped carrying on … while
+  it said this node's package was live*): the client's daemon asks it then,
+  and once each session is reached, where the config names the exit by its
+  npub, as `fips-exit-client use` does. A paid exit that served every
+  session says *served as paid*. *Used*: sessions that did not reach it,
+  too few for *avoid*. The ms are its resolver's answers (the lowest tenth), the Mbit/s
   the most that came from it in about ten seconds, when much was asked of
   it. *Known since*: the day `find` first listed it here. Nobody else's
   sessions count, and nothing of it is published. With `--json`, `history`

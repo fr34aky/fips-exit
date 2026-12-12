@@ -2,7 +2,8 @@
 
 **Status: phase 1 released in 0.10.0; phase 5 released in 0.11.0 (the
 exit, `find` and `fips-exit-pay operator`) and in place on the relay on the
-mesh; phases 1b, 2, 3 and 4 designed, proposed (2026-12-11).**
+mesh; phase 1b built (2026-12-12); phases 2, 3 and 4 designed, proposed
+(2026-12-11).**
 Decided with the user that day: what a client measures, states rather than a
 score, and no probing; for what is published, reports weighted by what was
 paid, anonymous unless the reporter puts their name to one, never the
@@ -154,12 +155,28 @@ either way is not kept.
   shown on the day it was first listed.
 - **Served as paid** (phase 1b): whether the exit stopped carrying this
   node while the package it bought still had bytes and time, by the exit's
-  own account: the exit answering its payment service (`fips-exit-pay
-  package`: bytes left, its date not past, this node still a member), and
-  for a minute carrying nothing through the tunnel, is *not served as
-  paid*. Which program notices is phase 1b's to settle: the daemon sees
-  the tunnel stop answering, and only `fips-exit-pay` holds the package's
-  key to ask.
+  own account: the exit answering its payment service that this node's
+  package is live (bytes left, its date not past, this node still a
+  member), and for a minute carrying nothing through the tunnel, is *not
+  served as paid*. The daemon notices, and asks, with no key: the exit's
+  terms (`GET /v1/terms`, which anyone on the mesh may read) say of the
+  address that asks its own package (`you.package`, its `standing`), and
+  the daemon asks from this node's fips address, by the mesh interface,
+  which fips vouches for (`client/src/served.rs`). The key is
+  `fips-exit-pay`'s, in the buyer's home, where the daemon, root's, does
+  not look. It asks once a session is reached, and the session is `paid`
+  where the exit says the package is live; and once in each time the
+  tunnel has carried nothing back for a minute (60 s, this node sending as
+  a drop counts it: 20 packets, or a question to the exit's resolver), an
+  exit that never answered included, and the session is `unserved`, at
+  that moment, where the exit says so then. One question at a time, in a
+  thread of its own; the answer is read as a stranger's, 64 KiB at most
+  within ten seconds in all, and anything not as it should be is no answer.
+  It asks only an exit the config names by its npub: the payment service
+  answers only to its name (`<npub>.fips:5170`), and an address does not
+  give the npub. An exit whose payment service does not answer, a free
+  one or one that is down altogether, is neither: down is what *reached*
+  and drops say.
   A package sold by time is a great many bytes with a date, so it is over
   at its date with most of them left, and is not counted then; and one
   shared by several nodes is over when the others used it, which the
@@ -175,7 +192,11 @@ either way is not kept.
 Decided on the last 90 days of the client's own history:
 
 - ***Avoid***: the newest three sessions did not reach the exit, and they
-  were on two days at least; or, from phase 1b, it did not serve as paid.
+  were on two days at least; or, from phase 1b, a session did not serve as
+  paid, whatever came after it in the 90 days: a paid exit that stops
+  carrying while it says the package is live is the one thing a buyer
+  cannot tell from an honest fault, and it is said as what happened, not
+  as why.
 - ***Worked for you***: some session reached it, and it is not *avoid*.
 - **Nothing**: neither, as with no session in 90 days, or one or two
   that did not reach it. Most exits, for most users, at first.
@@ -196,16 +217,22 @@ An exit, said to be in DE: paid, 1.5 sat a GB
 
 ```text
   avoid: the last 3 sessions did not reach it (last 2026-12-09); reached 4 of 7
+  avoid: it stopped carrying on 2026-12-09 while it said this node's package was live; reached 9 of 9
   used: 2 sessions, last within a day; none reached it
 ```
+
+Where both reasons hold, the second is said. Of an exit that worked, a
+paid one that served every session as paid says so at the end of its
+line (*…, no drops, served as paid*).
 
 *Used* is an exit with sessions and neither state. Below the list, when
 any line was shown, a line says these are this node's own sessions.
 
 With `--json`, each exit has `history` (`state`, `sessions`, `reached`,
 `last`, `connect_ms`, `latency_ms`, `mbit_s`, `drops`, `hours`,
-`bytes_to`, `bytes_from`, and from phase 1b `served_as_paid`) and
-`known_since`. The line and fips2go's balloon show what is there of the
+`bytes_to`, `bytes_from`, and from phase 1b `served_as_paid`, true,
+false or null where no session was paid, and `unserved`, when it last was
+not) and `known_since`. The line and fips2go's balloon show what is there of the
 same: one set of facts.
 `--history <file>` reads another daemon's file; none there, no lines.
 
@@ -634,7 +661,7 @@ Public relays keep lists, or drop them, by their own rules, as any event.
 | | What | Where |
 | --- | --- | --- |
 | 1 | The daemon's history, its counts split where the exit changes; `find` shows it, *worked for you* and *avoid*, sorts by it, and notes *known since* (released in 0.10.0) | fips-exit |
-| 1b | *Served as paid*, and *avoid* for it | fips-exit |
+| 1b | *Served as paid*, and *avoid* for it (built) | fips-exit |
 | 2 | The same in fips2go: its own history, the chip and the balloon | fips2go |
 | 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` | fips-exit, then fips2go |
 | 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word | fips-exit, then fips2go |

@@ -654,9 +654,10 @@ IPv4 address derived from the client's fips address.
     only enables the service. A sysupgrade keeps the config and
     `fips-exit-pay`'s state.
 30. **What an exit's terms say to the client's daemon** (`served.rs`,
-    served as paid, docs/reputation.md phase 1b). The daemon, root, asks
-    `GET /v1/terms` of the exit it goes through, once a session is reached
-    and once in each minute the tunnel carries nothing back: over TCP from
+    served as paid, docs/reputation.md phases 1b and 1c). The daemon, root,
+    asks `GET /v1/terms` of the exit it goes through, once a session is
+    reached and once in each minute the tunnel carries nothing back (again
+    each minute it goes on, the unanswered asked less and less often): over TCP from
     the node's fips address, bound to the mesh interface (item 20's
     reasons), to port 5170 of the exit's address, with `Host` the npub
     `EXIT` names (no question where `EXIT` is an address). One at a time,
@@ -666,10 +667,19 @@ IPv4 address derived from the client's fips address.
     ends with the connection, never one in chunks; and JSON read by a reader
     of its own, strictly (nesting at most 32 deep, strings as UTF-8, no
     trailing text), of which only `you.package.standing` is used, as one of
-    two words in the history (`paid`, `unserved`), with `you.package.ipv4`.
-    It is the exit's word about itself: an exit can always say a package
-    is not live and keep the word off its record, and saying it is live
-    while not carrying counts only against it. Nothing of the answer is
+    two words in the history (`paid`, `unserved`), with `you.package.ipv4`;
+    and the package's `id`, only where it is `p` and 16 lowercase hex
+    digits, and `until`, only a number that fits in 64 bits, kept in the
+    history as `package` and `until` (the history's own reader takes no
+    other). It is the exit's word about itself: an exit can always say a
+    package is not live and keep the word off its record, and saying it is
+    live while not carrying counts only against it. Leaving the name out
+    does not take it out of the judgement: such a session is a package of
+    its own (`payd/proto/src/history.rs`). A name the exit makes up, or
+    changes at each answer, ends the session at each change and splits its
+    packages with it: like saying a package is not live, a way for an exit
+    to shape its own record (the history keeps so many sessions of each
+    exit), never another's. Nothing else of the answer is
     printed or kept. Before `unserved`, the daemon sends one packet of its
     own making into the tunnel: an ICMP echo request from the node's inner
     address (`own4`, or the fips address for IPv6) to `CHECK_TO`, which the

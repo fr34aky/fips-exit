@@ -52,9 +52,9 @@ pub(crate) const LATENCY_MAX_MS: usize = 2000;
 const PEAK_OVER: Duration = Duration::from_secs(9);
 const PEAK_KEPT: Duration = Duration::from_secs(12);
 const PEAK_LEAST: u64 = 1_000_000;
-/// A drop: packets went to the exit this long and none came back, after
-/// some had; and in that time a question to its resolver went unanswered,
-/// or this many packets did. One connection that gets no answer, to a host
+/// A drop: packets went to the exit this long and none came back through
+/// the tunnel, after some had; and in that time a question to its resolver
+/// went unanswered, or this many packets did. One connection that gets no answer, to a host
 /// that is down, sends far fewer (a SYN and its few retries): that is not
 /// the exit's.
 const DROP_AFTER: Duration = Duration::from_secs(20);
@@ -304,10 +304,11 @@ pub(crate) fn latency_of(counts: &[u32]) -> Option<u64> {
 #[derive(Default)]
 pub(crate) struct Sampler {
     epoch: u64,
-    last: Option<(Instant, u64, [u64; 4])>,
+    last: Option<(Instant, u64, [u64; 5])>,
     window: VecDeque<(Instant, u64)>,
     /// Since when packets went to the exit and none came back, how many
-    /// packets and questions went meanwhile, and when the last went.
+    /// packets went meanwhile and questions went unanswered, and when the
+    /// last went.
     stalled: Option<(Instant, u64, u64, Instant)>,
     in_drop: bool,
     /// The session was said to end, for a long drop.
@@ -346,19 +347,28 @@ impl Sampler {
         let ours = || c.epoch.load(Ordering::Relaxed) == epoch;
         let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         // Packets to the exit (sent or tried), from it (whatever became of
-        // them here: the exit sent them); questions to its resolver, answers.
+        // them here: the exit sent them); questions to its resolver, its
+        // answers, and those it sent none for.
         let counts = [
             load(&c.to_exit_packets) + load(&c.send_failed),
             c.heard_from_exit(),
             load(&c.relay_queries),
             load(&c.relay_answers),
+            load(&c.relay_unanswered),
         ];
         let from_bytes = load(&c.from_exit_bytes);
         let mut ends = false;
         if let Some((then, then_wall, before)) = self.last {
             let packets = counts[0].saturating_sub(before[0]);
             let questions = counts[2].saturating_sub(before[2]);
-            let (sent, got) = (packets + questions > 0, counts[1] > before[1] || counts[3] > before[3]);
+            let answers = counts[3].saturating_sub(before[3]);
+            let unanswered = counts[4].saturating_sub(before[4]);
+            // Back: something through the tunnel; or an answer of the exit's
+            // resolver, while no packet went since nothing came back. An
+            // answer does not say the tunnel carries.
+            let quiet = packets == 0 && self.stalled.is_none_or(|(_, packets, ..)| packets == 0);
+            let sent = packets + questions > 0;
+            let got = counts[1] > before[1] || (answers > 0 && quiet);
             if (sent || got) && ours() {
                 c.active_secs.fetch_add(now.duration_since(then).as_secs_f64().round() as u64, Ordering::Relaxed);
             }
@@ -367,7 +377,7 @@ impl Sampler {
             } else if sent {
                 let (since, stalled_packets, stalled_questions, last) = self.stalled.get_or_insert((then, 0, 0, now));
                 *stalled_packets += packets;
-                *stalled_questions += questions;
+                *stalled_questions += unanswered;
                 *last = now;
                 let reached = load(&c.first_from_ms) != 0;
                 let telling = *stalled_questions > 0 || *stalled_packets >= DROP_PACKETS;
@@ -561,6 +571,9 @@ mod tests {
             if s == 66 {
                 c.relay_queries.fetch_add(1, Ordering::Relaxed);
             }
+            if s == 72 {
+                c.relay_unanswered.fetch_add(1, Ordering::Relaxed);
+            }
             c.to_exit_packets.fetch_add(1, Ordering::Relaxed);
             tick(s);
         }
@@ -679,6 +692,9 @@ mod tests {
         // many packets.
         for s in (153..=216).step_by(3) {
             c.relay_queries.fetch_add(1, Ordering::Relaxed);
+            if s >= 159 {
+                c.relay_unanswered.fetch_add(1, Ordering::Relaxed);
+            }
             sampler.tick(&c, at(s), WALL + s);
         }
         assert!(sampler.stalled_long(at(216)).is_some());
@@ -704,5 +720,39 @@ mod tests {
             sampler.tick(&c, at(s), WALL + s);
         }
         assert!(sampler.stalled_long(at(366)).is_none(), "an ICMP error refused here is from the exit");
+        // The exit's resolver answers and the tunnel carries nothing back,
+        // its retries backing off: answers in the ticks with no packet do
+        // not end the stall.
+        for s in (369..=432).step_by(3) {
+            if s % 9 == 0 {
+                c.to_exit_packets.fetch_add(10, Ordering::Relaxed);
+            }
+            c.relay_queries.fetch_add(1, Ordering::Relaxed);
+            c.relay_answers.fetch_add(1, Ordering::Relaxed);
+            sampler.tick(&c, at(s), WALL + s);
+        }
+        assert_eq!(sampler.stalled_long(at(432)), Some(at(360)), "the resolver answering is not the tunnel");
+        c.from_exit_packets.fetch_add(1, Ordering::Relaxed);
+        sampler.tick(&c, at(435), WALL + 435);
+        // A host that is down retried, names answered meanwhile, an answer
+        // in the tick after its question: nothing telling.
+        for s in (438..=501).step_by(3) {
+            if s % 30 == 0 {
+                c.to_exit_packets.fetch_add(1, Ordering::Relaxed);
+            }
+            c.relay_queries.fetch_add(1, Ordering::Relaxed);
+            if s > 438 {
+                c.relay_answers.fetch_add(1, Ordering::Relaxed);
+            }
+            sampler.tick(&c, at(s), WALL + s);
+        }
+        assert!(sampler.stalled_long(at(501)).is_none(), "answered questions tell nothing");
+        // Questions alone, answered: back.
+        for s in (504..=567).step_by(3) {
+            c.relay_queries.fetch_add(1, Ordering::Relaxed);
+            c.relay_answers.fetch_add(1, Ordering::Relaxed);
+            sampler.tick(&c, at(s), WALL + s);
+        }
+        assert!(sampler.stalled_long(at(567)).is_none());
     }
 }

@@ -34,8 +34,12 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const MOST: usize = 64 * 1024;
 /// How deep the answer's JSON may nest.
 const DEPTH: usize = 32;
-/// After a question that got no answer, how long until the next.
+/// After a question that got no answer, how long until the next: twice as
+/// long after each more in a row, up to [`LONGEST`]. An exit with no
+/// payment service, as an open one is, is asked seldom then, and not every
+/// minute.
 const AGAIN: Duration = Duration::from_secs(60);
+const LONGEST: Duration = Duration::from_secs(3600);
 /// How long the ping through the tunnel waits for anything from the exit.
 const PING_WAIT: Duration = Duration::from_secs(5);
 
@@ -54,7 +58,8 @@ pub(crate) enum Package {
 /// reached, whether it is paid; and once in each time the tunnel carried
 /// nothing back for a minute, whether it is served as paid. One question at
 /// a time, in a thread of its own, so that the status goes on meanwhile; a
-/// question that got no answer is asked again, [`AGAIN`] later.
+/// question that got no answer is asked again, [`AGAIN`] later, and longer
+/// after each more in a row (`Unanswered`).
 pub(crate) struct Asking {
     mesh_if: String,
     check_to: IpAddr,
@@ -64,8 +69,38 @@ pub(crate) struct Asking {
     paid_answered: Arc<AtomicU64>,
     /// The stall whose question was answered: when it began.
     stall_answered: Arc<Mutex<Option<Instant>>>,
-    /// When a question last got no answer (unix seconds).
-    failed: Arc<AtomicU64>,
+    unanswered: Arc<Mutex<Unanswered>>,
+}
+
+/// The questions that got no answer, in a row.
+#[derive(Debug, Clone, Copy, Default)]
+struct Unanswered {
+    /// When the last went (unix seconds).
+    at: u64,
+    /// How many.
+    count: u32,
+    /// The session they were asked in: its epoch, one more.
+    session: u64,
+}
+
+impl Unanswered {
+    /// Another, asked at `at` in the session numbered `epoch`.
+    fn missed(&mut self, at: u64, epoch: u64) {
+        let count = if self.session == epoch + 1 { self.count.saturating_add(1) } else { 1 };
+        *self = Unanswered { at, count, session: epoch + 1 };
+    }
+
+    /// Whether a question may go at `now` in the session numbered `epoch`:
+    /// [`AGAIN`] after the last that got no answer, twice as long after
+    /// each more in this session, [`LONGEST`] at most.
+    fn may_ask(&self, now: u64, epoch: u64) -> bool {
+        let count = if self.session == epoch + 1 { self.count } else { self.count.min(1) };
+        if count == 0 {
+            return true;
+        }
+        let wait = (AGAIN.as_secs() << (count - 1).min(16)).min(LONGEST.as_secs());
+        now.saturating_sub(self.at) >= wait
+    }
 }
 
 impl Asking {
@@ -76,7 +111,7 @@ impl Asking {
             busy: Arc::new(AtomicBool::new(false)),
             paid_answered: Arc::new(AtomicU64::new(0)),
             stall_answered: Arc::new(Mutex::new(None)),
-            failed: Arc::new(AtomicU64::new(0)),
+            unanswered: Arc::new(Mutex::new(Unanswered::default())),
         }
     }
 
@@ -95,7 +130,7 @@ impl Asking {
             return;
         }
         let now = crate::daemon::unix_now();
-        if now.saturating_sub(self.failed.load(Ordering::Relaxed)) < AGAIN.as_secs() {
+        if !self.unanswered.lock().unwrap_or_else(|e| e.into_inner()).may_ask(now, epoch) {
             return;
         }
         let Some(npub) = state.exit_npub() else {
@@ -109,12 +144,15 @@ impl Asking {
         }
         let (exit, own6, mesh_if, check_to) = (state.exit(), state.own6, self.mesh_if.clone(), self.check_to);
         let (state, busy) = (state.clone(), self.busy.clone());
-        let (paid_answered, stall_answered, failed) =
-            (self.paid_answered.clone(), self.stall_answered.clone(), self.failed.clone());
+        let (paid_answered, stall_answered, unanswered) =
+            (self.paid_answered.clone(), self.stall_answered.clone(), self.unanswered.clone());
         let asked = std::thread::Builder::new().name("served".into()).spawn(move || {
             match package(exit, &npub, own6, &mesh_if) {
-                None => failed.store(crate::daemon::unix_now().max(1), Ordering::Relaxed),
+                None => {
+                    unanswered.lock().unwrap_or_else(|e| e.into_inner()).missed(crate::daemon::unix_now(), epoch);
+                }
                 Some(package) => {
+                    *unanswered.lock().unwrap_or_else(|e| e.into_inner()) = Unanswered::default();
                     let live = matches!(package, Package::Live { .. });
                     if reached || live {
                         paid_answered.store(epoch + 1, Ordering::Relaxed);
@@ -701,6 +739,28 @@ mod tests {
         assert_eq!(body, b"{}");
         assert!(started.elapsed() < Duration::from_secs(2), "not until the connection ends");
         server.join().unwrap();
+    }
+
+    /// A question that got no answer waits a minute, then twice as long
+    /// after each more in a row, an hour at most; an answer, or the next
+    /// session, starts again.
+    #[test]
+    fn unanswered_questions_wait_longer_each_time() {
+        let mut u = Unanswered::default();
+        assert!(u.may_ask(0, 0));
+        u.missed(1000, 0);
+        assert!(!u.may_ask(1059, 0));
+        assert!(u.may_ask(1060, 0));
+        u.missed(1060, 0);
+        assert!(!u.may_ask(1179, 0));
+        assert!(u.may_ask(1180, 0), "two minutes");
+        for _ in 0..40 {
+            u.missed(2000, 0);
+        }
+        assert!(!u.may_ask(2000 + 3599, 0));
+        assert!(u.may_ask(2000 + 3600, 0), "an hour at most");
+        assert!(!u.may_ask(2000 + 59, 1));
+        assert!(u.may_ask(2000 + 60, 1), "another session: a minute");
     }
 
     /// The echo requests sent through the tunnel are whole: their checksums

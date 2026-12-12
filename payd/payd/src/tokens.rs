@@ -24,18 +24,34 @@
 //!
 //! A service that sells nothing (it names no mint, or offers no package)
 //! has no keys, and says so.
+//!
+//! A purchase may send blinded messages to be signed as its tokens
+//! (`"tokens": {"keys", "blinded"}`, *At purchase*). They are checked
+//! before anything is asked of a mint ([`asked`]): of the key set the terms
+//! name, or within a day of a period's end of the other period's; one for
+//! each token the price is given, in that order; each of its key's size.
+//! They are kept with the order, and signed once it is paid, in full for
+//! one paid on the chain: off the service's threads, by a job that is told
+//! when an order is paid ([`signing`]), or at once for the answer to a
+//! purchase by token ([`signed`]). An answer about the order carries the
+//! signatures from then on, the same each time ([`shown`]).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::SeedableRng;
 use fips_exit_proto::tokens::blind_rsa_signatures::reexports::hmac_sha256::HKDF;
-use fips_exit_proto::tokens::{DENOMINATIONS, KEY_BITS, KeyPair, key_der, key_id, key_set_id, made, period_of};
+use fips_exit_proto::tokens::{
+    DENOMINATIONS, KEY_BITS, KeyPair, SecretKey, base64, begins, fits, from_base64, key_der, key_id, key_set_id, made,
+    period_of, read_key, split,
+};
 use serde::Serialize;
 
 use crate::http::Site;
-use crate::store::{Store, TokenKey};
+use crate::orders::{AskedTokens, Fault};
+use crate::store::{BlindedToken, ONCHAIN, Order, Store, TokenAsked, TokenKey};
 use crate::sync::unix_now;
 
 /// What a token key's stream is keyed with, before the period, the
@@ -52,6 +68,15 @@ pub const KEPT: u64 = 6;
 /// soon again where they could not be.
 const AGAIN: Duration = Duration::from_secs(3600);
 const SOON: Duration = Duration::from_secs(60);
+/// Within this long of a period's end, a purchase may send messages for
+/// the other period's keys: its terms may be a moment old.
+const DAY: u64 = 86_400;
+/// How long what a purchase sent, and its signatures, are kept: past the
+/// longest an order waits to be paid (some 100 days), and 90 days more.
+const TOKENS_KEPT: u64 = 190 * DAY;
+/// How often paid orders are looked at for messages not signed yet, where
+/// nothing said that one was paid.
+const SIGN_AGAIN: Duration = Duration::from_secs(60);
 
 /// What the token keys are made from: HKDF-Extract (SHA-256) of the
 /// wallet's seed, without a salt.
@@ -203,6 +228,11 @@ pub fn terms(site: &Site, now: u64) -> Option<Terms> {
 /// every hour.
 pub async fn keep(site: Arc<Site>) {
     loop {
+        match site.store.tokens_forget(unix_now().saturating_sub(TOKENS_KEPT)) {
+            Ok(0) => {}
+            Ok(gone) => eprintln!("fips-exit-payd: the tokens of {gone} message(s) kept long enough forgotten"),
+            Err(e) => eprintln!("fips-exit-payd: tokens kept long enough could not be forgotten: {e}"),
+        }
         let wait = match ensure(&site).await {
             Ok(_) => AGAIN,
             Err(e) => {
@@ -212,6 +242,131 @@ pub async fn keep(site: Arc<Site>) {
         };
         tokio::time::sleep(wait).await;
     }
+}
+
+/// The blinded messages `asked` sends for a price of `sat`, checked as
+/// they are to be signed: none where none are sent.
+pub fn asked(site: &Site, asked: Option<&AskedTokens>, sat: u64, now: u64) -> Result<Vec<BlindedToken>, Fault> {
+    let Some(asked) = asked else { return Ok(Vec::new()) };
+    let generation = site.store.token_generation()?;
+    let current = period_of(now);
+    let mut periods = vec![current];
+    if now.saturating_add(DAY) >= begins(current + 1) {
+        periods.push(current + 1);
+    }
+    if current > 0 && now < begins(current).saturating_add(DAY) {
+        periods.push(current - 1);
+    }
+    let set = periods
+        .into_iter()
+        .filter(|_| sells(site))
+        .find_map(|period| kept(&site.store, period, generation).ok().flatten().filter(|set| set.id() == asked.keys))
+        .ok_or(Fault::OtherKeys)?;
+    let given = split(sat);
+    if asked.blinded.len() != given.len() {
+        return Err(Fault::Tokens(format!(
+            "{} blinded messages were sent, and a price of {sat} sat is given {} tokens",
+            asked.blinded.len(),
+            given.len()
+        )));
+    }
+    let mut tokens = Vec::with_capacity(given.len());
+    for (at, (text, sat)) in asked.blinded.iter().zip(given).enumerate() {
+        let public = set.keys.iter().find(|(of, _)| *of == sat).map(|(_, public)| public);
+        let Some((public, key)) = public.and_then(|public| Some((public, read_key(public)?))) else {
+            return Err(Fault::Store(format!("the token key for {sat} sat kept here is not one")));
+        };
+        let blinded = from_base64(text).filter(|blinded| fits(&key, blinded)).ok_or_else(|| {
+            Fault::Tokens(format!("blinded message {at} is not one for the key of {sat} sat (base64 of 256 bytes)"))
+        })?;
+        tokens.push(BlindedToken { key: key_id(public), blinded });
+    }
+    Ok(tokens)
+}
+
+/// Whether `order` is paid as its tokens are signed for: in full, where
+/// what arrives on the chain may be a part of the price.
+fn paid_for_tokens(order: &Order) -> bool {
+    order.paid && (order.method != ONCHAIN || order.paid_sat >= order.sat)
+}
+
+/// Sign what `owner` sent that is not signed yet, off the service's
+/// threads. A message whose key is no longer kept is not signed.
+async fn sign(site: &Site, owner: &str) -> Result<(), String> {
+    let unsigned: Vec<TokenAsked> =
+        site.store.tokens_of(owner).map_err(|e| e.to_string())?.into_iter().filter(|t| t.signature.is_none()).collect();
+    if unsigned.is_empty() {
+        return Ok(());
+    }
+    let (store, owner) = (site.store.clone(), owner.to_string());
+    tokio::task::spawn_blocking(move || {
+        let mut secrets: HashMap<[u8; 32], Option<SecretKey>> = HashMap::new();
+        for asked in unsigned {
+            let secret = secrets.entry(asked.key).or_insert_with(|| {
+                store.token_secret(&asked.key).ok().flatten().and_then(|der| SecretKey::from_der(&der).ok())
+            });
+            let Some(secret) = secret else { continue };
+            if let Some(signature) = fips_exit_proto::tokens::sign(secret, &asked.blinded) {
+                store.token_signed(&owner, asked.position, &signature).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Sign what every paid order sent that is not signed yet.
+pub async fn sign_due(site: &Site) {
+    let due = match site.store.tokens_due() {
+        Ok(due) => due,
+        Err(e) => return eprintln!("fips-exit-payd: the tokens to be signed could not be read: {e}"),
+    };
+    for owner in due {
+        if let Err(e) = sign(site, &owner).await {
+            eprintln!("fips-exit-payd: the tokens of {owner} could not be signed: {e}");
+        }
+    }
+}
+
+/// Sign what paid orders sent: when one is paid, and every minute.
+pub async fn signing(site: Arc<Site>) {
+    let Some(desk) = site.desk.clone() else { return };
+    loop {
+        sign_due(&site).await;
+        tokio::select! {
+            () = desk.signing.notified() => {}
+            () = tokio::time::sleep(SIGN_AGAIN) => {}
+        }
+    }
+}
+
+/// The tokens of `order`, for an answer to its buyer: None where it asked
+/// for none; the blind signatures, in the order asked, once all are signed;
+/// null until then (the job that signs is told, where it is paid).
+pub fn shown(site: &Site, order: &Order) -> Option<serde_json::Value> {
+    let asked = site.store.tokens_of(&order.id).ok().filter(|asked| !asked.is_empty())?;
+    let signatures: Option<Vec<serde_json::Value>> =
+        asked.iter().map(|token| token.signature.as_deref().map(|signature| base64(signature).into())).collect();
+    if signatures.is_none()
+        && paid_for_tokens(order)
+        && let Some(desk) = &site.desk
+    {
+        desk.signing.notify_one();
+    }
+    Some(signatures.map_or(serde_json::Value::Null, serde_json::Value::Array))
+}
+
+/// The same, signed first where the order is paid: for the answer to a
+/// purchase by token, which is paid by then.
+pub async fn signed(site: &Site, id: &str) -> Option<serde_json::Value> {
+    let order = site.store.order(id).ok().flatten()?;
+    if paid_for_tokens(&order)
+        && let Err(e) = sign(site, id).await
+    {
+        eprintln!("fips-exit-payd: the tokens of {id} could not be signed: {e}");
+    }
+    shown(site, &order)
 }
 
 /// `token-keys`, for the operator's socket: the key sets there are, and the
@@ -224,6 +379,67 @@ pub fn listed(sets: &[KeySet]) -> String {
         out.push_str(&format!("period {} {} {} {}\n", set.period, set.generation, set.id(), keys.join(" ")));
     }
     format!("{out}ok {}\n", sets.len())
+}
+
+/// A buyer's side of the tokens, for the tests: messages blinded for the
+/// keys a site signs with now, and the tokens its answer makes of them.
+#[cfg(test)]
+pub mod testing {
+    use fips_exit_proto::tokens::{
+        Blinded, PublicKey, base64, blind, finalize, from_base64, message, read_key, split, verify,
+    };
+
+    use crate::http::Site;
+    use crate::orders::AskedTokens;
+
+    pub struct Asking {
+        pub keys: String,
+        pub sent: Vec<(Vec<u8>, Blinded, PublicKey)>,
+    }
+
+    /// Blinded messages for a price of `sat`, for the key set `site` signs
+    /// with now.
+    pub async fn asking(site: &Site, sat: u64) -> Asking {
+        asking_for(&super::ensure(site).await.unwrap().remove(0), sat)
+    }
+
+    /// The same, for the key set `set`.
+    pub fn asking_for(set: &super::KeySet, sat: u64) -> Asking {
+        let sent = split(sat)
+            .into_iter()
+            .enumerate()
+            .map(|(at, sat)| {
+                let public = &set.keys.iter().find(|(of, _)| *of == sat).unwrap().1;
+                let key = read_key(public).unwrap();
+                let message = message(&[0x5a; 32], &[0xa5; 32], &[u8::try_from(at).unwrap(); 32]).to_vec();
+                let blinded = blind(&key, &message).unwrap();
+                (message, blinded, key)
+            })
+            .collect();
+        Asking { keys: set.id(), sent }
+    }
+
+    impl Asking {
+        pub fn tokens(&self) -> AskedTokens {
+            AskedTokens {
+                keys: self.keys.clone(),
+                blinded: self.sent.iter().map(|(_, b, _)| base64(&b.blinded)).collect(),
+            }
+        }
+
+        /// How many of the blind signatures `said` are tokens that check:
+        /// all of them, or the test fails.
+        pub fn check(&self, said: &serde_json::Value) -> usize {
+            let signatures = said.as_array().unwrap_or_else(|| panic!("no tokens: {said}"));
+            assert_eq!(signatures.len(), self.sent.len());
+            for (signature, (message, blinded, key)) in signatures.iter().zip(&self.sent) {
+                let signature = from_base64(signature.as_str().unwrap()).unwrap();
+                let token = finalize(key, &blinded.secret, &signature, message).expect("a token");
+                assert!(verify(key, &token, message));
+            }
+            signatures.len()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -312,6 +528,67 @@ mod tests {
         // Not back to keys that were left behind.
         assert_eq!(store.token_generation_set(0).unwrap(), 1);
         assert_eq!(at(&store, &root, now).unwrap().remove(0), after);
+    }
+
+    /// Within a day of a period's end, messages for either period's keys
+    /// are taken: the buyer's terms may be a moment old. Not after that,
+    /// and never for keys of a generation left behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_other_periods_keys_are_taken_within_a_day_of_its_end() {
+        let w = crate::orders::testing::world(0, Duration::from_secs(600)).await;
+        let (store, root) = (&w.site.store, w.site.desk.as_ref().unwrap().wallets.token_root);
+        let ends = 701 * PERIOD;
+        let sets = at(store, &root, ends - 3600).unwrap();
+        let (before, after) = (&sets[0], &sets[1]);
+        assert_eq!((before.period, after.period), (700, 701));
+        let taken = |set: &KeySet, now: u64| {
+            let tokens = super::testing::asking_for(set, 64).tokens();
+            match asked(&w.site, Some(&tokens), 64, now) {
+                Ok(asked) => Ok(asked.len()),
+                Err(fault) => Err(fault.code()),
+            }
+        };
+        assert_eq!(taken(before, ends - 3600), Ok(10));
+        assert_eq!(taken(after, ends - 3600), Ok(10));
+        assert_eq!(taken(before, ends + 3600), Ok(10));
+        assert_eq!(taken(after, ends + 3600), Ok(10));
+        assert_eq!(taken(before, ends + 2 * DAY), Err("token-keys"));
+        assert_eq!(taken(after, ends - 2 * DAY), Err("token-keys"));
+        // Renewed: the keys of the generation before are not taken.
+        store.token_generation_set(1).unwrap();
+        at(store, &root, ends - 3600).unwrap();
+        assert_eq!(taken(before, ends - 3600), Err("token-keys"));
+        assert_eq!(asked(&w.site, None, 64, ends), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn what_a_purchase_sent_is_forgotten_with_its_order_or_after_a_while() {
+        let store = Store::in_memory();
+        let token = BlindedToken { key: [1; 32], blinded: vec![2; 256] };
+        let new = |receipt: &'static [u8; 32]| crate::store::NewOrder {
+            buyer: "fd77::7".parse().unwrap(),
+            mint: "https://mint.example",
+            offer: "small",
+            bytes: 1,
+            sat: 1,
+            days: 0,
+            target: None,
+            receipt,
+            value: 1,
+            inputs: "",
+        };
+        store.order_begin_with("o1", &new(&[1; 32]), std::slice::from_ref(&token), 1_000).unwrap();
+        store.order_begin_with("o2", &new(&[2; 32]), std::slice::from_ref(&token), 5_000).unwrap();
+        assert_eq!(store.tokens_of("o1").unwrap().len(), 1);
+        // Not paid: nothing is due.
+        assert!(store.tokens_due().unwrap().is_empty());
+        store.token_signed("o1", 0, &[3; 256]).unwrap();
+        store.token_signed("o1", 0, &[4; 256]).unwrap();
+        assert_eq!(store.tokens_of("o1").unwrap()[0].signature, Some(vec![3; 256]), "signed once");
+        store.order_drop("o2").unwrap();
+        assert_eq!(store.tokens_forget(0).unwrap(), 1, "the order is gone");
+        assert_eq!(store.tokens_forget(1_001).unwrap(), 1, "kept long enough");
+        assert!(store.tokens_of("o1").unwrap().is_empty());
     }
 
     #[test]

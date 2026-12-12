@@ -1,9 +1,14 @@
 //! Buying a package with a Cashu token, over the mesh.
 //!
 //! ```text
-//! POST /v1/orders   {"package", "token", "key"?}   the package, and its key if it is a new one
+//! POST /v1/orders   {"package", "token", "key"?, "tokens"?}   the package, its key if it is a new one, and its tokens
 //! POST /buy         the same as a form, answered with a page
 //! ```
+//!
+//! With `"tokens": {"keys", "blinded"}`, the purchase sends blinded
+//! messages to be signed as its tokens (docs/reputation.md, *At purchase*):
+//! they are checked before anything is asked of a mint, kept with the
+//! order, and signed once it is paid (`tokens`).
 //!
 //! (The same two ask for an invoice instead, with `"method": "bolt11"`, or
 //! for an address on the chain, with `"method": "onchain"`, and no token:
@@ -97,6 +102,20 @@ pub struct Asked {
     /// exit accepts.
     #[serde(default)]
     pub mint: Option<String>,
+    /// The blinded messages to be signed as the purchase's tokens, where
+    /// the buyer wants them.
+    #[serde(default)]
+    pub tokens: Option<AskedTokens>,
+}
+
+/// Blinded messages a purchase sends to be signed as its tokens: for the key
+/// set `keys`, one for each token its price is given, in that order
+/// (`fips_exit_proto::tokens::split`), base64.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AskedTokens {
+    pub keys: String,
+    pub blinded: Vec<String>,
 }
 
 /// How a purchase is asked, and so how it is answered.
@@ -171,6 +190,11 @@ pub enum Fault {
     UnderWay,
     /// The wallet holds as much as it may at the mint: nothing is sold there.
     WalletFull,
+    /// The blinded messages sent to be signed as tokens are not as many as
+    /// the price is given, or not of the keys they name.
+    Tokens(String),
+    /// They are for keys this exit does not sign with now.
+    OtherKeys,
 }
 
 impl Fault {
@@ -182,9 +206,12 @@ impl Fault {
             | Fault::Again
             | Fault::NoInvoice(_)
             | Fault::WalletFull => StatusCode::SERVICE_UNAVAILABLE,
-            Fault::NoOffer(_) | Fault::Token(_) | Fault::WrongMint(_) | Fault::TooMuch { .. } | Fault::Bad(_) => {
-                StatusCode::BAD_REQUEST
-            }
+            Fault::NoOffer(_)
+            | Fault::Token(_)
+            | Fault::WrongMint(_)
+            | Fault::TooMuch { .. }
+            | Fault::Bad(_)
+            | Fault::Tokens(_) => StatusCode::BAD_REQUEST,
             Fault::TooLittle { .. } => StatusCode::PAYMENT_REQUIRED,
             Fault::Used
             | Fault::TakenBack
@@ -193,7 +220,8 @@ impl Fault {
             | Fault::NoIpv4
             | Fault::Refused(_)
             | Fault::NotPaid
-            | Fault::NoNewKey => StatusCode::CONFLICT,
+            | Fault::NoNewKey
+            | Fault::OtherKeys => StatusCode::CONFLICT,
             Fault::NotYet => StatusCode::ACCEPTED,
             Fault::NoKey => StatusCode::FORBIDDEN,
             Fault::NoOrder => StatusCode::NOT_FOUND,
@@ -232,6 +260,8 @@ impl Fault {
             Fault::NoNewKey => "no-key-to-give",
             Fault::UnderWay => "under-way",
             Fault::WalletFull => "wallet-full",
+            Fault::Tokens(_) => "tokens",
+            Fault::OtherKeys => "token-keys",
         }
     }
 
@@ -304,6 +334,13 @@ impl Fault {
             Fault::UnderWay => {
                 "Another purchase of this device's is being made here just now: try again in a moment.".into()
             }
+            Fault::Tokens(why) => {
+                format!("The tokens asked for are not as this exit gives them: {why:.200}. {untouched}")
+            }
+            Fault::OtherKeys => format!(
+                "The tokens asked for are of keys this exit does not sign with now: ask for its terms again, or buy \
+                 without tokens. {untouched}"
+            ),
             Fault::NoNewKey => {
                 "No key is given for that order here. What it paid for was added to the package it was asked for; \
                  or its package was taken back; or it was paid with a token, which has its key again by being sent \
@@ -357,6 +394,8 @@ pub struct Desk {
     pub channels: crate::channels::Channels,
     /// Held while token keys are made: one making at a time.
     pub making_keys: tokio::sync::Mutex<()>,
+    /// Told when an order is paid: its tokens are to be signed.
+    pub signing: Notify,
 }
 
 /// An order being worked on by a request, until this is dropped.
@@ -390,6 +429,7 @@ impl Desk {
             #[cfg(feature = "channels")]
             channels: crate::channels::Channels::default(),
             making_keys: tokio::sync::Mutex::new(()),
+            signing: Notify::new(),
         }
     }
 
@@ -477,6 +517,9 @@ pub fn settle(site: &Site, mint: &Mint, id: &str, paid: u64) -> Result<Bought, F
                 settled.package.id
             );
             site.changed.notify_one();
+            if let Some(desk) = &site.desk {
+                desk.signing.notify_one();
+            }
             Ok(Bought { order: id.to_string(), settled, again: false })
         }
         Err(e) => {
@@ -624,6 +667,7 @@ pub async fn buy(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Insta
         .find(|offer| offer.id == asked.package)
         .ok_or_else(|| Fault::NoOffer(asked.package.clone()))?;
     let key = key_asked(asked)?;
+    let tokens = crate::tokens::asked(site, asked.tokens.as_ref(), offer.sat, unix_now())?;
     // Nothing has been taken anywhere so far, so running out of time is
     // nothing lost.
     let checked = tokio::time::timeout_at(until, async {
@@ -650,7 +694,7 @@ pub async fn buy(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Insta
         value: look.value,
         inputs: &look.inputs,
     };
-    if let Begun::Known(order) = site.store.order_begin(&id, &new, unix_now())? {
+    if let Begun::Known(order) = site.store.order_begin_with(&id, &new, &tokens, unix_now())? {
         return known(site, caller, &order);
     }
     // On its own, so that it goes on whatever becomes of this request: a
@@ -976,6 +1020,9 @@ pub async fn respond(
             if let Some(key) = &settled.key {
                 said["key"] = serde_json::Value::String(key.clone());
             }
+            if let Some(tokens) = crate::tokens::signed(site, &bought.order).await {
+                said["tokens"] = tokens;
+            }
             json(StatusCode::OK, &said)
         }
         (Kind::Form, Ok(bought)) => {
@@ -1039,6 +1086,8 @@ pub fn asked_form(body: &[u8]) -> Asked {
         key: field("key").filter(|key| !key.is_empty()),
         method: field("method").filter(|method| !method.is_empty()),
         mint: field("mint").filter(|mint| !mint.is_empty()),
+        // A browser cannot blind: no tokens by the form.
+        tokens: None,
     }
 }
 
@@ -1352,6 +1401,84 @@ mod tests {
             Asked { package: package.into(), token: token.into(), key: key.map(str::to_string), ..Asked::default() };
         let response = respond(&w.site, a(caller), &asked, kind, Instant::now() + Duration::from_secs(60)).await;
         (response.status(), body(response).await)
+    }
+
+    /// A purchase that sends blinded messages is answered with their
+    /// blind signatures, which its buyer makes tokens of; sent again, with
+    /// the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_purchase_is_given_its_tokens() {
+        let w = world(0, GIVE_UP).await;
+        let asking = crate::tokens::testing::asking(&w.site, 64).await;
+        let token = w.token(64).await;
+        let asked =
+            Asked { package: "small".into(), token: token.clone(), tokens: Some(asking.tokens()), ..Asked::default() };
+        let until = || Instant::now() + Duration::from_secs(60);
+        let response = respond(&w.site, a(BUYER), &asked, Kind::Json, until()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let said: serde_json::Value = serde_json::from_str(&body(response).await).unwrap();
+        // 64 sat: six tokens of 10 and four of 1.
+        assert_eq!(asking.check(&said["tokens"]), 10);
+        let again = respond(&w.site, a(BUYER), &asked, Kind::Json, until()).await;
+        let again: serde_json::Value = serde_json::from_str(&body(again).await).unwrap();
+        assert_eq!((&again["again"], &again["tokens"]), (&true.into(), &said["tokens"]));
+        // Without tokens asked for, none are said.
+        let plain = Asked { package: "small".into(), token: w.token(64).await, ..Asked::default() };
+        let plain: serde_json::Value =
+            serde_json::from_str(&body(respond(&w.site, a(OTHER), &plain, Kind::Json, until()).await).await).unwrap();
+        assert!(plain.get("order").is_some() && plain.get("tokens").is_none(), "{plain}");
+    }
+
+    /// Messages that are not as the price is given, or not of the keys it
+    /// is signed with now, are refused before anything is asked of the
+    /// mint: the token is untouched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tokens_not_as_they_are_given_are_refused_and_the_token_untouched() {
+        let w = world(0, GIVE_UP).await;
+        let asking = crate::tokens::testing::asking(&w.site, 64).await;
+        let token = w.token(64).await;
+        let refused = |tokens: AskedTokens| {
+            let asked =
+                Asked { package: "small".into(), token: token.clone(), tokens: Some(tokens), ..Asked::default() };
+            let w = &w;
+            async move {
+                let response =
+                    respond(&w.site, a(BUYER), &asked, Kind::Json, Instant::now() + Duration::from_secs(60)).await;
+                let status = response.status();
+                let said: serde_json::Value = serde_json::from_str(&body(response).await).unwrap();
+                (status, said["code"].as_str().unwrap().to_string())
+            }
+        };
+        let good = asking.tokens();
+        let fewer = AskedTokens { blinded: good.blinded[1..].to_vec(), ..good.clone() };
+        assert_eq!(refused(fewer).await, (StatusCode::BAD_REQUEST, "tokens".into()));
+        let other = AskedTokens { keys: "ab".repeat(32), ..good.clone() };
+        assert_eq!(refused(other).await, (StatusCode::CONFLICT, "token-keys".into()));
+        let none = AskedTokens { keys: "none".into(), ..good.clone() };
+        assert_eq!(refused(none).await, (StatusCode::CONFLICT, "token-keys".into()));
+        let mut short = good.clone();
+        short.blinded[3] = fips_exit_proto::tokens::base64(&[1; 255]);
+        assert_eq!(refused(short).await, (StatusCode::BAD_REQUEST, "tokens".into()));
+        let mut too_big = good.clone();
+        too_big.blinded[0] = fips_exit_proto::tokens::base64(&[0xff; 256]);
+        assert_eq!(refused(too_big).await, (StatusCode::BAD_REQUEST, "tokens".into()));
+        let mut not_base64 = good.clone();
+        not_base64.blinded[9] = "not base64".into();
+        assert_eq!(refused(not_base64).await, (StatusCode::BAD_REQUEST, "tokens".into()));
+        // Messages of the keys of 1 and of 10 sat in each other's places
+        // fit either key as far as payd can tell: their tokens would not
+        // check, which is the buyer's to find.
+        assert!(w.still_good(&token).await);
+        assert!(w.site.store.orders(10).unwrap().is_empty());
+    }
+
+    /// A request with a field nobody knows is refused, as before.
+    #[test]
+    fn tokens_with_a_field_nobody_knows_are_not_a_request() {
+        let said = asked_json(br#"{"package":"small","token":"x","tokens":{"keys":"none","blinded":[],"more":1}}"#);
+        assert!(matches!(said, Err(Fault::Bad(_))), "{said:?}");
+        let said = asked_json(br#"{"package":"small","token":"x","tokens":{"keys":"k","blinded":["AA=="]}}"#).unwrap();
+        assert_eq!(said.tokens, Some(AskedTokens { keys: "k".into(), blinded: vec!["AA==".into()] }));
     }
 
     #[tokio::test(flavor = "multi_thread")]

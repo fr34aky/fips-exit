@@ -160,6 +160,19 @@ POST /v1/orders  {"package": "1gb", "token": "cashuB…"}                the pac
 POST /v1/orders  {"package": "1gb", "token": "cashuB…", "key": "…"}    added to the package that key opens
 ```
 
+A program may send blinded messages with any purchase, to be signed as its
+tokens ([Reputation](reputation.md), *At purchase*):
+`"tokens": {"keys": "<key set id>", "blinded": ["<base64>", …]}`, one for
+each token the price is given, for the key set the terms name. They are
+checked before the mint is asked anything (`400`, code `tokens`, where they
+are not as the price is given; `409`, `token-keys`, where they are of other
+keys) and signed once the order is paid, on the chain once its whole price
+has arrived. The answer carries the signatures, `"tokens": [...]`, in the
+order sent: a purchase by token at once, and again when the same token is
+sent again; an order by invoice or on the chain in what it says of the order
+(`GET /v1/orders/<order>`, `null` until they are signed) and with its key.
+The page's form gives none.
+
 - The token is of a mint in `MINTS`, in sat, and worth the package's price
   after the fee its mint takes for redeeming it. One that is worth less, or
   over a tenth more, is refused, and so is one of any other mint: such a

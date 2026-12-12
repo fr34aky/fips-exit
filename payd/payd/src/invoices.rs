@@ -257,6 +257,7 @@ pub async fn order(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Ins
         .find(|offer| offer.id == asked.package)
         .ok_or_else(|| Fault::NoOffer(asked.package.clone()))?;
     let key = key_asked(asked)?;
+    let tokens = crate::tokens::asked(site, asked.tokens.as_ref(), offer.sat, unix_now())?;
     let mint = mint_for(desk, asked.mint.as_deref(), offer.sat, method)?;
     let target = tokio::time::timeout_at(until, whose(site, desk, caller, offer, key.as_deref()))
         .await
@@ -356,7 +357,7 @@ pub async fn order(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Ins
         expires: quote.expires,
         ..asking
     };
-    site.store.invoice_begin(&id, &new, now)?;
+    site.store.invoice_begin_with(&id, &new, &tokens, now)?;
     desk.invoices.look.notify_one();
     site.store.order(&id)?.ok_or(Fault::NoOrder)
 }
@@ -478,6 +479,10 @@ pub fn view(site: &Site, order: &Order) -> serde_json::Value {
         said["request"] = order.request.clone().into();
         said["expires"] = order.expires.into();
     }
+    // Where it asked for tokens: their signatures once it is paid.
+    if let Some(tokens) = crate::tokens::shown(site, order) {
+        said["tokens"] = tokens;
+    }
     said
 }
 
@@ -580,6 +585,8 @@ async fn look_at_address(site: &Site, desk: &Desk, mint: &Mint, order: &Order, q
                     credited.package.id
                 );
                 site.changed.notify_one();
+                // Its tokens, once the price has arrived in full.
+                desk.signing.notify_one();
                 // Some of it was minted without this service hearing of it
                 // (an answer lost, or the service stopped): if the wallet
                 // does not hold it, it is found again from the seed.
@@ -965,14 +972,17 @@ pub fn key(site: &Site, caller: Ipv6Addr, id: &str, kind: Kind) -> Response<Full
     let package = order.package.as_deref().and_then(|package| site.store.package(package).ok().flatten());
     let Some(package) = package else { return refuse_as(kind, &Fault::NoNewKey, false) };
     match kind {
-        Kind::Json => json(
-            StatusCode::OK,
-            &serde_json::json!({
+        Kind::Json => json(StatusCode::OK, &{
+            let mut said = serde_json::json!({
                 "order": order.id,
                 "key": key,
                 "package": serde_json::to_value(manage::view(site, &package, caller)).unwrap_or_default(),
-            }),
-        ),
+            });
+            if let Some(tokens) = crate::tokens::shown(site, &order) {
+                said["tokens"] = tokens;
+            }
+            said
+        }),
         Kind::Form => {
             let body = format!(
                 "<p class=\"note\">{offer} is package {id}.</p>\n<h2>Its key</h2>\n<p><code>{key}</code></p>\n\
@@ -1503,6 +1513,59 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         site.store.order(id).unwrap().unwrap()
+    }
+
+    /// An invoice's order keeps the blinded messages it sent, and says
+    /// their blind signatures once it is paid: in its view, and with the
+    /// key asked for its package.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invoice_is_given_its_tokens_once_it_is_paid() {
+        let w = world(0, GIVE_UP).await;
+        w.hold().await;
+        let asking = crate::tokens::testing::asking(&w.site, 64).await;
+        let asked = Asked { tokens: Some(asking.tokens()), ..by_invoice("small", None) };
+        let ordered = order(&w.site, a(BUYER), &asked, soon()).await.unwrap();
+        let seen = view(&w.site, &ordered);
+        assert!(seen.get("tokens").is_some_and(serde_json::Value::is_null), "asked for, not paid: {seen}");
+        // The same asked again a moment later is that order, with what it
+        // sent first.
+        assert_eq!(order(&w.site, a(BUYER), &asked, soon()).await.unwrap().id, ordered.id);
+        w.pay(ordered.request.as_deref().unwrap()).await;
+        let paid = Looks::default().until_decided(&w.site, &ordered.id).await;
+        assert!(paid.paid);
+        // Signed by the job that is told, or by the answer.
+        crate::tokens::sign_due(&w.site).await;
+        let seen = view(&w.site, &of(&w.site, a(BUYER), &ordered.id).unwrap());
+        assert_eq!(asking.check(&seen["tokens"]), 10);
+        let response = key(&w.site, a(BUYER), &ordered.id, Kind::Json);
+        let with_key: serde_json::Value = serde_json::from_str(&body(response).await).unwrap();
+        assert_eq!(with_key["tokens"], seen["tokens"]);
+        // An order that asked for none says none.
+        let plain = ask(&w.site, OTHER, "small", None).await.unwrap();
+        assert!(view(&w.site, &plain).get("tokens").is_none());
+    }
+
+    /// On the chain, tokens are signed once the price has arrived in full:
+    /// a part of it gets none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_the_chain_the_tokens_wait_for_the_whole_price() {
+        let w = world(0, GIVE_UP).await;
+        w.hold().await;
+        let asking = crate::tokens::testing::asking(&w.site, 64).await;
+        let asked = Asked { tokens: Some(asking.tokens()), ..on_the_chain("small", None) };
+        let ordered = order(&w.site, a(BUYER), &asked, soon()).await.unwrap();
+        let address = ordered.request.clone().unwrap();
+        let mut looks = Looks::default();
+        w.deposit(&address, 32).await;
+        assert!(until_arrived(&mut looks, &w.site, &ordered.id, 32).await.paid);
+        crate::tokens::sign_due(&w.site).await;
+        let seen = view(&w.site, &of(&w.site, a(BUYER), &ordered.id).unwrap());
+        assert!(seen["tokens"].is_null(), "half the price: {seen}");
+        w.deposit(&address, 32).await;
+        assert_eq!(until_arrived(&mut looks, &w.site, &ordered.id, 64).await.paid_sat, 64);
+        crate::tokens::sign_due(&w.site).await;
+        let seen = view(&w.site, &of(&w.site, a(BUYER), &ordered.id).unwrap());
+        assert_eq!(asking.check(&seen["tokens"]), 10);
     }
 
     /// What arrives at an order's address buys at the rate of what was

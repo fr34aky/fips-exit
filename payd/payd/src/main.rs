@@ -228,6 +228,8 @@ async fn run() -> Result<(), String> {
     // current period (docs/reputation.md, *Token keys*), off the service's
     // threads, while it answers. The terms name no key set until then.
     tokio::spawn(tokens::keep(site.clone()));
+    // And the tokens of what was paid, signed: when an order is paid.
+    tokio::spawn(tokens::signing(site.clone()));
     // Which tokens are out, and what each mint's wallet holds, before
     // anything is sold: a wallet that is full sells nothing from the start.
     payouts::start(&site).await;

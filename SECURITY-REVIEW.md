@@ -232,6 +232,20 @@ IPv4 address derived from the client's fips address.
     to, and the mint's fee for them. Only then is a mint asked anything, and
     only the one the operator named: a token cannot make the service talk
     to an address of its sender's choosing.
+
+    **Blinded messages**, sent with a purchase of any kind (`"tokens"`,
+    docs/reputation.md, *At purchase*). A key set's id, matched
+    whole against the key set the terms name, or within a day of a
+    period's end the other period's; as many messages as the price is given
+    tokens (50 at most); each base64 written one way, 256 bytes, and less
+    than its key's modulus. Anything else is refused before a mint is
+    asked anything, the token untouched. What is in a message the exit
+    cannot know, and is not to: it signs whatever fits, a raw RSA private
+    operation (`rsa` 0.10, its constant-time path, RUSTSEC-2023-0071
+    patched), and only for an order that is paid, in full on the chain, so
+    that the signatures anyone can have cost a purchase each. Signed off the
+    service's threads, kept, and given to the order's buyer alone, the same
+    each time.
 11. **What a mint answers.** The operator chose it and trusts it with what
     the wallet holds, so it is not an adversary for money. Its answers are
     parsed by the wallet library all the same, and one of them decides a

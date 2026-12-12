@@ -2,7 +2,9 @@
 """Deletes, from a relay on the fips mesh run by strfry, every operator's list
 whose author no current exit advert there names, and notes each one it
 deletes in PRUNED, which write-policy.py reads: no older list of that author
-is taken again (docs/relay-on-the-mesh.md).
+is taken again (docs/relay-on-the-mesh.md). And every exit's certificate of
+its token keys of a period older than the last four, which write-policy.py
+takes no more either: nothing is noted of those.
 
 An advert is current when it was published in the last day and its
 expiration is still ahead: an exit publishes one every hour, valid for three,
@@ -29,13 +31,17 @@ PRUNED = os.environ.get("PRUNED", os.path.join(os.path.dirname(os.path.abspath(_
                                                "operator-lists-pruned"))
 HEX64 = re.compile(r"[0-9a-f]{64}")
 DAY = 86400
+# The certificates' periods, and how many of them are kept (write-policy.py).
+PERIOD = 2_592_000
+PERIODS_KEPT = 4
 # Deleted in batches of this many ids, so that no command line grows long.
 BATCH = 500
 
 
-def scan(d):
-    """Every event of fips-exit's kind with this `d` that strfry holds."""
-    asked = json.dumps({"kinds": [30078], "#d": [d]})
+def scan(d=None, t=None):
+    """Every event of fips-exit's kind with this `d`, or this `t`, that
+    strfry holds."""
+    asked = json.dumps({"kinds": [30078], **({"#d": [d]} if d else {"#t": [t]})})
     out = subprocess.run(STRFRY + ["scan", asked], check=True, capture_output=True, text=True).stdout
     for line in out.splitlines():
         line = line.strip()
@@ -48,8 +54,31 @@ def value(event, name):
                  if isinstance(tag, list) and len(tag) > 1 and tag[0] == name), None)
 
 
-def main():
-    now = int(time.time())
+def delete(events):
+    for start in range(0, len(events), BATCH):
+        ids = [event["id"] for event in events[start:start + BATCH]]
+        subprocess.run(STRFRY + ["delete", "--filter=" + json.dumps({"ids": ids})], check=True)
+
+
+def certificates(now):
+    """Delete the certificates of the periods older than the last
+    PERIODS_KEPT."""
+    old = []
+    for event in scan(t="fips-exit-tokens"):
+        period = value(event, "period") or ""
+        # Only what is a certificate, by its `d`: whatever else the host's
+        # own keys keep under that `t` stays.
+        if (re.fullmatch(r"0|[1-9][0-9]{0,19}", period) and int(period) <= now // PERIOD - PERIODS_KEPT
+                and (value(event, "d") or "").startswith(f"fips-exit-tokens:{period}:")):
+            old.append(event)
+    if old:
+        delete(old)
+        print(f"pruned {len(old)} certificate(s) of token keys", file=sys.stderr)
+
+
+def operator_lists(now):
+    """Delete the operators' lists that no current advert names, and note
+    them in PRUNED."""
     named = set()
     for advert in scan("fips-exit"):
         try:
@@ -68,10 +97,22 @@ def main():
     with open(PRUNED, "a") as record:
         for event in gone:
             record.write(f"{event['pubkey']} {event['created_at']} {event['id']}\n")
-    for start in range(0, len(gone), BATCH):
-        ids = [event["id"] for event in gone[start:start + BATCH]]
-        subprocess.run(STRFRY + ["delete", "--filter=" + json.dumps({"ids": ids})], check=True)
+    delete(gone)
     print(f"pruned {len(gone)} operator list(s)", file=sys.stderr)
+
+
+def main():
+    """Each of the two, whatever the other does; a failure of either is the
+    run's."""
+    now = int(time.time())
+    failed = False
+    for step in (operator_lists, certificates):
+        try:
+            step(now)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as e:
+            print(f"{step.__name__}: {e}", file=sys.stderr)
+            failed = True
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

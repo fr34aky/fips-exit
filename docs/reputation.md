@@ -865,6 +865,12 @@ weight is the report's.
 
 ### Reports on the relay on the mesh
 
+*As built so far:* certificates, from 3a, as below, and pruned past four
+periods by the job that prunes operators' lists. Reports and names come
+with 3b, where `fips-exit-pay` makes them and fips-exit-proto pins their
+form with vectors, which the policy is then held to: no report exists
+before that release.
+
 Its write policy takes three more kinds of event, from any key, each of
 the shape above: certificates (at most 8 tags, 4 KiB, no expiration),
 reports (at most 56 tags, an expiration within 91 days, 32 KiB) and names
@@ -890,8 +896,8 @@ advert's other work.
 
 | | What | Where |
 | --- | --- | --- |
-| 3a | Token keys, `tokens` in the terms, blinded messages in orders and channel payments, signatures in the answers, `token-keys`; the certificate signed, kept and published; the relay on the mesh's policy | fips-exit-payd, `fips-exit advert`, fips-exit-proto, the relay |
-| 3b | Blinding and checking at purchase, kept tokens, *gave no tokens* in the history; `report`, sending; the exits carry reports | fips-exit-pay, fips2go, `fips-exit advert` |
+| 3a | Token keys, `tokens` in the terms, blinded messages in orders and channel payments, signatures in the answers, `token-keys`; the certificate signed, kept and published; the relay on the mesh takes certificates | fips-exit-payd, `fips-exit advert`, fips-exit-proto, the relay |
+| 3b | Blinding and checking at purchase, kept tokens, *gave no tokens* in the history; `report`, sending; the exits carry reports; the relay on the mesh takes reports and names | fips-exit-pay, fips2go, `fips-exit advert`, fips-exit-proto, the relay |
 | 3c | Reports, names, *gives no tokens* and *changed its token keys* in `find` and fips2go's balloon | fips-exit-pay, fips2go, fips-ui |
 
 3a has to be on the exits before a single token exists, so it is released

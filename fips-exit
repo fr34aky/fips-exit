@@ -1694,8 +1694,10 @@ TOKEN_KEY_LEN = len(TOKEN_KEY_HEAD) + 256 + len(TOKEN_KEY_TAIL)
 
 def token_key(der):
     """Is `der` a token key, written as payd/proto writes one?"""
+    # A modulus of 2048 bits, and odd, as every RSA modulus is: the rsa
+    # crate proto reads keys with refuses an even one.
     return (len(der) == TOKEN_KEY_LEN and der.startswith(TOKEN_KEY_HEAD) and der.endswith(TOKEN_KEY_TAIL)
-            and der[len(TOKEN_KEY_HEAD)] & 0x80 != 0)
+            and der[len(TOKEN_KEY_HEAD)] & 0x80 != 0 and der[-len(TOKEN_KEY_TAIL) - 1] & 1 != 0)
 
 
 def from_base64(text):

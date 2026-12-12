@@ -234,6 +234,11 @@ pub(crate) struct Counters {
     pub(crate) peak_bps: AtomicU64,
     pub(crate) drops: AtomicU64,
     pub(crate) active_secs: AtomicU64,
+    /// Served as paid (served.rs): 1 where the exit's payment service said,
+    /// in the session, that this node's package was live; when it first
+    /// said so while the tunnel carried nothing (unix seconds; 0 for never).
+    pub(crate) paid: AtomicU64,
+    pub(crate) unserved: AtomicU64,
     /// One more at each new session, for the sampler to start again.
     pub(crate) epoch: AtomicU64,
 }
@@ -282,7 +287,15 @@ impl Counters {
     /// The session's own counts back to nothing, its bytes counted from
     /// `to` and `from`.
     fn new_session(&self, now: u64, to: u64, from: u64) {
-        for counter in [&self.first_to_ms, &self.first_from_ms, &self.peak_bps, &self.drops, &self.active_secs] {
+        for counter in [
+            &self.first_to_ms,
+            &self.first_from_ms,
+            &self.peak_bps,
+            &self.drops,
+            &self.active_secs,
+            &self.paid,
+            &self.unserved,
+        ] {
             counter.store(0, Ordering::Relaxed);
         }
         self.base_to_bytes.store(to, Ordering::Relaxed);
@@ -342,7 +355,7 @@ impl State {
         self.exit.read().unwrap_or_else(|e| e.into_inner()).0
     }
 
-    fn exit_npub(&self) -> Option<String> {
+    pub(crate) fn exit_npub(&self) -> Option<String> {
         self.exit.read().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
@@ -412,6 +425,8 @@ impl State {
             seconds: n(&c.active_secs),
             bytes_to: n(&c.to_exit_bytes).saturating_sub(n(&c.base_to_bytes)),
             bytes_from: n(&c.from_exit_bytes).saturating_sub(n(&c.base_from_bytes)),
+            paid: n(&c.paid) != 0,
+            unserved: Some(n(&c.unserved)).filter(|&at| at != 0),
         })
     }
 
@@ -470,7 +485,7 @@ impl State {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -836,12 +851,15 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
         // and what the history keeps of the session under way, noted.
         let state = state.clone();
         let path = config.status;
+        let mesh_if = config.mesh_if.clone();
         std::thread::spawn(move || {
             let mut failed = false;
             let mut sampler = crate::history::Sampler::default();
             let mut written = Instant::now();
+            let mut asking = crate::served::Asking::new(mesh_if);
             loop {
                 let long_drop = sampler.tick(&state.counters, Instant::now(), unix_now());
+                asking.look(&state, sampler.stalled_long(Instant::now()));
                 let now = unix_now();
                 if state.session_over(now, long_drop) {
                     state.split(now);

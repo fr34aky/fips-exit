@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! # fips-exit-client: the sessions this node had through exits (docs/reputation.md)
-//! start=1800000000 end=1800003600 exit=fd12:3456::1 npub=npub1… reached=1 connect_ms=120 latency_ms=42 peak_bps=18000000 drops=0 seconds=3400 bytes_to=1000000 bytes_from=20000000
+//! start=1800000000 end=1800003600 exit=fd12:3456::1 npub=npub1… reached=1 connect_ms=120 latency_ms=42 peak_bps=18000000 drops=0 seconds=3400 bytes_to=1000000 bytes_from=20000000 paid=1
 //! ```
 //!
 //! - `start`, `end`: unix seconds. `exit`: its fips address. `npub`: where
@@ -24,6 +24,12 @@
 //! - `drops`: times packets went to the exit for 20 s and none came back,
 //!   after some had. `seconds`: how long the session carried anything.
 //!   `bytes_to`, `bytes_from`: the inner packets' bytes each way.
+//! - `paid`: 1 when the exit's payment service said, in the session, that
+//!   this node's package was live (bytes left, its date not past, this node
+//!   in it); left out where it did not say so. `unserved`: when it said so
+//!   while the tunnel had carried nothing back for a minute, this node
+//!   sending meanwhile ([`UNSERVED_AFTER`]): the first time in the session,
+//!   unix seconds; it says `paid` too. Left out where it did not.
 //!
 //! A word this reader does not know is passed over, so that a later
 //! daemon can say more. A line without `start`, `end`, `exit` and
@@ -45,6 +51,10 @@ pub const WINDOW: u64 = 90 * DAY;
 /// to avoid; and on how many days at least they were.
 pub const AVOID_AFTER: usize = 3;
 pub const AVOID_DAYS: usize = 2;
+/// How long the tunnel carried nothing back, this node sending, before the
+/// exit's payment service is asked whether this node's package is live: a
+/// session in which it said so was not served as paid (`unserved`).
+pub const UNSERVED_AFTER: u64 = 60;
 
 /// One session: the daemon carrying traffic to one exit, from its start or
 /// the exit's change to its stop or the next change.
@@ -62,6 +72,10 @@ pub struct Session {
     pub seconds: u64,
     pub bytes_to: u64,
     pub bytes_from: u64,
+    /// The exit's payment service said this node's package was live.
+    pub paid: bool,
+    /// When it said so while the tunnel carried nothing (unix seconds).
+    pub unserved: Option<u64>,
 }
 
 impl Session {
@@ -83,6 +97,12 @@ impl Session {
             " drops={} seconds={} bytes_to={} bytes_from={}",
             self.drops, self.seconds, self.bytes_to, self.bytes_from
         ));
+        if self.paid || self.unserved.is_some() {
+            line.push_str(" paid=1");
+        }
+        if let Some(at) = self.unserved {
+            line.push_str(&format!(" unserved={at}"));
+        }
         line
     }
 
@@ -102,6 +122,8 @@ impl Session {
             seconds: 0,
             bytes_to: 0,
             bytes_from: 0,
+            paid: false,
+            unserved: None,
         };
         for word in line.split_ascii_whitespace() {
             let (key, value) = word.split_once('=')?;
@@ -131,6 +153,14 @@ impl Session {
                 "seconds" => session.seconds = number()?,
                 "bytes_to" => session.bytes_to = number()?,
                 "bytes_from" => session.bytes_from = number()?,
+                "paid" => {
+                    session.paid = match value {
+                        "1" => true,
+                        "0" => false,
+                        _ => return None,
+                    }
+                }
+                "unserved" => session.unserved = Some(number()?),
                 _ => {}
             }
         }
@@ -138,6 +168,7 @@ impl Session {
         session.end = end?;
         session.exit = exit?;
         session.reached = reached?;
+        session.paid |= session.unserved.is_some();
         (session.end >= session.start).then_some(session)
     }
 }
@@ -160,7 +191,8 @@ pub enum Standing {
     /// Neither: sessions that did not reach it, too few or on one day.
     None,
     /// The newest [`AVOID_AFTER`] sessions in [`WINDOW`] did not reach it,
-    /// on [`AVOID_DAYS`] days at least.
+    /// on [`AVOID_DAYS`] days at least; or a session in [`WINDOW`] was not
+    /// served as paid (`unserved`).
     Avoid,
 }
 
@@ -191,6 +223,12 @@ pub struct Summary {
     pub seconds: u64,
     pub bytes_to: u64,
     pub bytes_from: u64,
+    /// Whether it served as paid: false where a session was not
+    /// (`unserved`), true where a session was paid and none was not; none
+    /// where no session was paid, as of an exit that sells nothing.
+    pub served_as_paid: Option<bool>,
+    /// When it last did not (unix seconds).
+    pub unserved: Option<u64>,
 }
 
 /// The middle value, the lower of two; none of none.
@@ -213,7 +251,13 @@ pub fn summary(sessions: &[Session], exit: Ipv6Addr, now: u64) -> Option<Summary
     let mut days: Vec<u64> = newest.iter().map(|s| s.start / DAY).collect();
     days.dedup();
     let reached = of.iter().filter(|s| s.reached).count();
-    let standing = if newest.len() == AVOID_AFTER && newest.iter().all(|s| !s.reached) && days.len() >= AVOID_DAYS {
+    let unserved = of.iter().filter_map(|s| s.unserved).max();
+    let served_as_paid = match unserved {
+        Some(_) => Some(false),
+        None => of.iter().any(|s| s.paid).then_some(true),
+    };
+    let unreached = newest.len() == AVOID_AFTER && newest.iter().all(|s| !s.reached) && days.len() >= AVOID_DAYS;
+    let standing = if unreached || unserved.is_some() {
         Standing::Avoid
     } else if reached > 0 {
         Standing::Worked
@@ -233,6 +277,8 @@ pub fn summary(sessions: &[Session], exit: Ipv6Addr, now: u64) -> Option<Summary
         seconds: of.iter().map(|s| s.seconds).sum(),
         bytes_to: of.iter().map(|s| s.bytes_to).sum(),
         bytes_from: of.iter().map(|s| s.bytes_from).sum(),
+        served_as_paid,
+        unserved,
     })
 }
 
@@ -262,6 +308,7 @@ mod tests {
         assert_eq!(session.exit.to_string(), fields["exit"].as_str().unwrap());
         assert_eq!(session.npub.as_deref(), fields["npub"].as_str());
         assert_eq!(session.peak_bps, opt(&fields["peak_bps"]));
+        assert_eq!(session.paid, fields["paid"].as_bool().unwrap());
     }
 
     #[test]
@@ -279,6 +326,8 @@ mod tests {
                     assert_eq!(read.npub.as_deref(), fields["npub"].as_str(), "{about}");
                     assert_eq!(read.latency_ms, opt(&fields["latency_ms"]), "{about}");
                     assert_eq!(read.drops, fields["drops"].as_u64().unwrap(), "{about}");
+                    assert_eq!(read.paid, fields["paid"].as_bool().unwrap_or(false), "{about}");
+                    assert_eq!(read.unserved, opt(&fields["unserved"]), "{about}");
                 }
             }
         }
@@ -305,6 +354,8 @@ mod tests {
                     assert_eq!(got.drops, want["drops"].as_u64().unwrap(), "{about}");
                     assert_eq!(got.seconds, want["seconds"].as_u64().unwrap(), "{about}");
                     assert_eq!(got.bytes_from, want["bytes_from"].as_u64().unwrap(), "{about}");
+                    assert_eq!(got.served_as_paid, want["served_as_paid"].as_bool(), "{about}");
+                    assert_eq!(got.unserved, opt(&want["unserved"]), "{about}");
                 }
             }
         }

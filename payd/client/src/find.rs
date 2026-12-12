@@ -352,6 +352,22 @@ pub fn select(
     only: &dyn Fn(&Found) -> bool,
     standing: &dyn Fn(&str) -> Standing,
 ) -> (Vec<Found>, usize) {
+    let mut found: Vec<Found> = newest_adverts(events, now)
+        .into_iter()
+        .filter(|found| country.is_none_or(|country| found.advert.country.as_deref() == Some(country)))
+        .filter(|found| access.is_none_or(|access| found.advert.access == access))
+        .filter(|found| only(found))
+        .collect();
+    found.sort_by_cached_key(|found| (standing(&found.npub), found.advert.name.to_lowercase(), found.npub.clone()));
+    let all = found.len();
+    found.truncate(MAX_LISTED);
+    (found, all)
+}
+
+/// The newest advert of each exit, as it reads at `now`: of one exit's, the
+/// newer replaces; of two of the same moment, the lower id (NIP-01). One
+/// that does not read (out of its form, or over) is no exit's.
+fn newest_adverts(events: &[Event], now: u64) -> Vec<Found> {
     let mut newest: std::collections::HashMap<[u8; 32], &Event> = std::collections::HashMap::new();
     let marked = |event: &&Event| {
         event.kind == u64::from(KIND)
@@ -367,20 +383,13 @@ pub fn select(
             newest.insert(event.pubkey, event);
         }
     }
-    let mut found: Vec<Found> = newest
+    newest
         .values()
         .filter_map(|event| {
             let advert = Advert::read(&event.tags, event.created_at, now)?;
             Some(Found { npub: npub_of(&event.pubkey), advert, created_at: event.created_at })
         })
-        .filter(|found| country.is_none_or(|country| found.advert.country.as_deref() == Some(country)))
-        .filter(|found| access.is_none_or(|access| found.advert.access == access))
-        .filter(|found| only(found))
-        .collect();
-    found.sort_by_cached_key(|found| (standing(&found.npub), found.advert.name.to_lowercase(), found.npub.clone()));
-    let all = found.len();
-    found.truncate(MAX_LISTED);
-    (found, all)
+        .collect()
 }
 
 /// The connection to a relay: plain on the mesh, TLS anywhere else.
@@ -970,18 +979,22 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     );
     let run: Vec<Option<&(operators::Known, bool)>> = found.iter().map(runs).collect();
     // Kept: the newer list of each operator kept already, and of each shown
-    // now; never one that runs an exit this node used.
+    // now; never one that an exit this node used names in its newest advert.
+    // That is the exit's word, signed with its key: a list naming the exit
+    // is anyone's (docs/reputation.md, phase 5, Kept). Of every advert read,
+    // not only those listed.
     let used: std::collections::HashSet<std::net::Ipv6Addr> = sessions.iter().map(|session| session.exit).collect();
+    let own = |exit: &str| operators::key_of(exit).is_some_and(|key| used.contains(&identity::key_address(&key)));
+    let named_by_own: std::collections::HashMap<String, Option<String>> = newest_adverts(&events, at)
+        .into_iter()
+        .filter_map(|found| {
+            let exit = identity::npub_key(&found.npub).map(|key| hex(&key))?;
+            own(&exit).then_some((exit, found.advert.operator))
+        })
+        .collect();
     let shown: Vec<&str> = run.iter().flatten().map(|(known, _)| known.operator.as_str()).collect();
     let newest: Vec<&operators::Known> = lists.values().map(|(known, _)| known).collect();
-    let runs_used = |known: &operators::Known| {
-        known
-            .list
-            .exits
-            .iter()
-            .any(|exit| operators::key_of(exit).is_some_and(|key| used.contains(&identity::key_address(&key))))
-    };
-    if let Err(why) = kept.keep_lists(&newest, &shown, &runs_used, at) {
+    if let Err(why) = kept.keep_lists(&newest, &shown, &named_by_own, &own, at) {
         note!(around, "fips-exit-pay: the operators' lists are not kept: {}", plain(&why, 200));
     }
     let summaries: Vec<Option<Summary>> = found.iter().map(|exit| summary_of(&exit.npub)).collect();

@@ -20,6 +20,18 @@ its version, and that section becomes the release's notes
 
 ### Fixed
 
+- `fips-exit-pay find` kept for good the list of any operator whose list
+  named an exit of this node's history, from the list's word alone: anyone
+  could make up operators whose lists name such an exit, have them shown
+  with made-up exits of theirs, and so push out every other list kept,
+  without end, the file growing with each search. And an operator that
+  took such an exit off its list made its newer list one to drop, after
+  which a relay with the older list showed the exit as run by it again.
+  What decides now is the exit's own advert, signed with its key: a list
+  is kept for good while an exit of this node's history names its
+  operator, and the kept file says which (`runs`, as fips2go keeps them).
+  A list kept by an older version is kept like any other until the next
+  search says.
 - A client reached the hosts on the exit's own networks whose addresses
   are public, which no list holds: at home the LAN's IPv6, a global prefix
   of the ISP's (the router, a NAS, a printer, which take the exit for one

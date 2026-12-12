@@ -260,9 +260,6 @@ impl History {
         written
     }
 
-    /// A session that ended, as `ended` says, asked with the history held
-    /// (and anything it changes changed meanwhile, the exit and the counts):
-    /// kept, and the file written.
     /// `f`, held as the session's end is ([`Self::end_with`]): a change of
     /// exit or a new session does not come in between.
     pub fn held<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -270,6 +267,9 @@ impl History {
         f()
     }
 
+    /// A session that ended, as `ended` says, asked with the history held
+    /// (and anything it changes changed meanwhile, the exit and the counts):
+    /// kept, and the file written.
     pub fn end_with(&self, now: u64, ended: impl FnOnce() -> Option<Session>) -> std::io::Result<()> {
         let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = ended() {
@@ -316,12 +316,12 @@ pub(crate) struct Sampler {
 
 impl Sampler {
     /// Whether, at `now`, the tunnel has carried nothing back for
-    /// [`UNSERVED_AFTER`], this node sending meanwhile as a drop counts it:
+    /// [`UNSERVED_AFTER`], this node sending meanwhile as a drop counts it
+    /// and still sending (something went within the last [`DROP_AFTER`]):
     /// the moment to ask the exit's payment service (served.rs). Not only
     /// after the exit answered once, as a drop is: an exit that takes the
-    /// money and never carries does not serve as paid either.
-    /// So long, still sending: something went within the last
-    /// [`DROP_AFTER`]. When the stall began, which tells one from the next.
+    /// money and never carries does not serve as paid either. Where so,
+    /// when the stall began, which tells one stall from the next.
     pub fn stalled_long(&self, now: Instant) -> Option<Instant> {
         self.stalled
             .filter(|&(since, packets, questions, last)| {

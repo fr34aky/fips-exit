@@ -7,6 +7,38 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Changed
+
+- Served as paid is said of a package, once it is over, and no longer of a
+  session: `fips-exit-pay find` said *avoid* of a paid exit for a single
+  minute with nothing back while its payment service said the package was
+  live, whatever the rest of the package did. Now each package is judged
+  once it is over (spent, past its date, or another bought since): *not
+  served as paid* where, for more than a tenth of the time it was in use,
+  the tunnel carried nothing back while the exit said the package was live.
+  An exit is *avoid* where its packages not served weigh more than those it
+  served, each weighing the sat this node paid for it (*it stopped carrying
+  while it said this node's package was live, in 1 of 3 packages*); of one
+  that worked, the line says how its packages were served, and what of the
+  package in use went unserved so far. Phase 1c of the [reputation of
+  exits](docs/reputation.md). `fips-exit-client`'s daemon asks the exit's
+  terms in each minute with nothing back, not only the first of a session,
+  counts each such time it finds unserved whole, until the exit says the
+  package is not live any more or its date is past, ends the session where
+  the exit names another package, and writes the package the exit named
+  with it (`package=`, `until=`, `over=1`, `unserved_seconds=`; an older
+  `fips-exit-pay` passes over the words it does not know).
+  `fips-exit-pay` keeps the sat paid into each package beside its keys
+  (`bought`), from token, invoice, chain and channel purchases; `--json`'s
+  `history` has `packages_served`, `packages_unserved` and `running`.
+  `fips-exit-proto`: `history::summary_weighed`, `InUse`, `UNSERVED_PART`
+  and `is_package_id`, and the new words, held to `vectors/history.json`.
+  A paid session that names no package, as of an exit that names none or a
+  line 0.13.0 wrote, is a package of its own, and a session said unserved
+  counts a minute of it unserved at least: a stall of a minute in an hour
+  is served as paid, in five minutes not. Restart `fips-exit-client` after
+  installing.
+
 ## [0.13.0] - 2026-12-12
 
 Safer for exits and their clients, and served as paid. A review of what

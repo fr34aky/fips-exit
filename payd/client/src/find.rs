@@ -767,6 +767,25 @@ fn mbit_shown(bps: u64) -> String {
     if mbit >= 10.0 { format!("{mbit:.0} Mbit/s") } else { format!("{mbit:.1} Mbit/s") }
 }
 
+/// A time, for a person: seconds, minutes or hours.
+fn span(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..36000 => format!("{:.1} h", seconds as f64 / 3600.0),
+        _ => format!("{} h", (seconds as f64 / 3600.0).round() as u64),
+    }
+}
+
+/// `n` packages, `of` them said: "1 package", "2 of 3 packages".
+fn packages_said(n: usize, of: usize) -> String {
+    match (n, of) {
+        (1, 1) => "1 package".into(),
+        (n, of) if n == of => format!("{n} packages"),
+        (n, of) => format!("{n} of {of} packages"),
+    }
+}
+
 /// What this node's own history says of an exit, at `now`, on a line of its
 /// own.
 fn history_line(summary: &Summary, now: u64) -> String {
@@ -779,6 +798,7 @@ fn history_line(summary: &Summary, now: u64) -> String {
         1 => "last 1 day ago".to_string(),
         days => format!("last {days} days ago"),
     };
+    let over = summary.packages_served + summary.packages_unserved;
     match summary.standing {
         Standing::Worked => {
             let mut said = vec![format!("reached {} of {}", summary.reached, summary.sessions)];
@@ -789,8 +809,17 @@ fn history_line(summary: &Summary, now: u64) -> String {
                 1 => "1 drop".into(),
                 n => format!("{n} drops"),
             });
-            if summary.served_as_paid == Some(true) {
-                said.push("served as paid".into());
+            match summary.packages_unserved {
+                0 if over > 0 => said.push(format!("served as paid ({})", packages_said(over, over))),
+                0 => {}
+                unserved => said.push(format!("{} not served as paid", packages_said(unserved, over))),
+            }
+            if let Some(running) = summary.running.filter(|running| running.unserved_seconds > 0) {
+                said.push(format!(
+                    "the package in use: {} of {} unserved so far",
+                    span(running.unserved_seconds),
+                    span(running.seconds)
+                ));
             }
             format!("worked for you: {sessions}, {last}; {}", said.join(", "))
         }
@@ -801,12 +830,13 @@ fn history_line(summary: &Summary, now: u64) -> String {
             };
             // Not served as paid says more than not reached: it is said
             // where both hold.
-            match summary.unserved {
-                Some(at) => format!(
-                    "avoid: it stopped carrying on {} while it said this node's package was live{before}",
-                    day(at)
+            match summary.served_as_paid {
+                Some(false) => format!(
+                    "avoid: it stopped carrying while it said this node's package was live, in {} (last {}){before}",
+                    packages_said(summary.packages_unserved, over),
+                    summary.unserved.map_or_else(|| day(summary.last), day)
                 ),
-                None => format!(
+                _ => format!(
                     "avoid: the last {} sessions did not reach it (last {}){before}",
                     history::AVOID_AFTER,
                     day(summary.last)
@@ -833,6 +863,12 @@ fn history_json(summary: &Summary) -> Value {
         "bytes_from": summary.bytes_from,
         "served_as_paid": summary.served_as_paid,
         "unserved": summary.unserved,
+        "packages_served": summary.packages_served,
+        "packages_unserved": summary.packages_unserved,
+        "running": summary.running.map(|running| json!({
+            "seconds": running.seconds,
+            "unserved_seconds": running.unserved_seconds,
+        })),
     })
 }
 
@@ -964,13 +1000,17 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
             },
         };
     let at = now();
+    let kept = Kept::at(asked.value("--state"), around.env);
+    // Each package weighs what this node paid for it, as it kept that.
     let summary_of = |npub: &str| {
-        identity::npub_key(npub).and_then(|key| history::summary(&sessions, identity::key_address(&key), at))
+        let bought = kept.bought(npub);
+        let sat_of = |package: &str| bought.get(package).copied();
+        identity::npub_key(npub)
+            .and_then(|key| history::summary_weighed(&sessions, identity::key_address(&key), at, &sat_of))
     };
     // Who runs each, where the exit names an organization and the
     // organization's own newest list, from a relay now or kept from before,
     // names the exit too (docs/reputation.md, phase 5).
-    let kept = Kept::at(asked.value("--state"), around.env);
     let kept_lists = kept.lists().unwrap_or_else(|why| {
         note!(around, "fips-exit-pay: the operators' lists kept are not read: {}", plain(&why, 200));
         Vec::new()
@@ -1308,31 +1348,36 @@ pub(crate) mod tests {
     }
 
     /// An exit that stopped carrying while it said this node's package was
-    /// live is to be avoided, and that is what its line says, before any
-    /// sessions that did not reach it.
+    /// live: said of its packages that are over, each judged whole.
     #[test]
     fn not_served_as_paid_is_said() {
         let (now, day) = (1_800_000_000, history::DAY);
         let exit: std::net::Ipv6Addr = "fd12:3456::1".parse().unwrap();
         let line = |text: &str| history_line(&history::summary(&history::parse(text), exit, now).unwrap(), now);
-        let unserved = format!(
-            "start={} end={} exit={exit} reached=1 drops=1 seconds=600 bytes_to=1 bytes_from=1 paid=1 unserved={}\n",
-            now - 5 * day,
-            now - 5 * day + 3600,
-            now - 5 * day + 100
-        );
-        let served = format!(
-            "start={} end={} exit={exit} reached=1 drops=0 seconds=600 bytes_to=1 bytes_from=1 paid=1\n",
-            now - day,
-            now - day + 600
-        );
-        assert_eq!(
-            line(&format!("{unserved}{served}")),
+        let session = |back: u64, tail: &str| {
             format!(
-                "avoid: it stopped carrying on {} while it said this node's package was live; reached 2 of 2",
+                "start={} end={} exit={exit} reached=1 drops=0 seconds=600 bytes_to=1 bytes_from=1 {tail}\n",
+                now - back * day,
+                now - back * day + 600
+            )
+        };
+        let unserved = session(
+            5,
+            &format!("unserved={} package=p1111111111111111 over=1 unserved_seconds=300", now - 5 * day + 100),
+        );
+        let served = session(1, "package=p2222222222222222 over=1");
+        assert_eq!(
+            line(&unserved),
+            format!(
+                "avoid: it stopped carrying while it said this node's package was live, in 1 package (last {}); reached 1 of 1",
                 day_of(now - 5 * day + 100)
             )
         );
+        assert!(
+            line(&format!("{unserved}{served}")).ends_with("no drops, 1 of 2 packages not served as paid"),
+            "one of each, weighing the same: not avoid"
+        );
+        assert!(line(&served).ends_with("no drops, served as paid (1 package)"));
         let unreached: String = [3, 2, 1]
             .iter()
             .map(|back| {
@@ -1344,11 +1389,14 @@ pub(crate) mod tests {
             })
             .collect();
         assert!(
-            line(&format!("{unserved}{unreached}")).starts_with("avoid: it stopped carrying on "),
+            line(&format!("{unserved}{unreached}")).starts_with("avoid: it stopped carrying while"),
             "both: not served says more"
         );
         assert!(line(&unreached).starts_with("avoid: the last 3 sessions did not reach it"));
-        assert!(line(&served).ends_with("no drops, served as paid"));
+        // A package in use is not judged yet; what of it went unserved so
+        // far is said.
+        let running = session(1, &format!("package=p3333333333333333 until={} unserved_seconds=300", now + day));
+        assert!(line(&running).ends_with("no drops, the package in use: 5 min of 10 min unserved so far"));
     }
 
     #[test]
@@ -1371,7 +1419,8 @@ pub(crate) mod tests {
             address(&heard[2]),
             now - 3 * day - 7200,
             true,
-            "connect_ms=150 latency_ms=42 peak_bps=18000000 drops=1 seconds=3600 bytes_to=10 bytes_from=20 paid=1",
+            "connect_ms=150 latency_ms=42 peak_bps=18000000 drops=1 seconds=3600 bytes_to=10 bytes_from=20 paid=1 \
+             package=p0123456789abcdef over=1",
         );
         for back in [2 * day, day, 2 * 3600] {
             text += &session_line(address(&heard[0]), now - back - 3600, false, "seconds=60");
@@ -1412,7 +1461,7 @@ pub(crate) mod tests {
         assert!(at("gamma") < at("beta") && at("beta") < at("Alpha"), "{out}");
         assert!(
             out.contains(&format!(
-                "  {} (announced on this network)\n  worked for you: 1 session, last 3 days ago; reached 1 of 1, 42 ms, 18 Mbit/s, 1 drop, served as paid\n",
+                "  {} (announced on this network)\n  worked for you: 1 session, last 3 days ago; reached 1 of 1, 42 ms, 18 Mbit/s, 1 drop, served as paid (1 package)\n",
                 npub(&heard[2])
             )),
             "{out}"

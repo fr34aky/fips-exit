@@ -200,17 +200,56 @@ either way is not kept.
   (`from_exit_blocked_*`, `from_exit_not_to_us`, `from_exit_malformed`,
   `tun_write_failed`), and the first of these it cannot know. *To be
   tried:* how far the two counts part in use, before that is asked.
+- **By package** (phase 1c): served as paid is said of a package, once it
+  is over, and not of a session. The exit's terms name the package
+  (`id`, `p` and 16 hex digits) and its date (`until`); the session notes
+  them (`package`, `until`), and `over` where the exit said later in it
+  that the package was not live any more (spent, past its date, this node
+  taken out); a package named after another ends the session there, so
+  that each has its own time. The daemon asks in each time the tunnel
+  carried nothing back for a minute, not only the first of a session, and
+  again each minute it goes on; each time it finds unserved counts whole,
+  from its start until something comes back, as `seconds` counts time
+  (`unserved_seconds`), and stops counting where the exit says the package
+  is not live any more, or its date is past: nothing is owed then. A
+  package is over where its newest session says so (a later one that
+  finds it live again, as after a top-up, says it is not), its date is
+  past, or a later session names another; then it is judged: *not served
+  as paid* where more than a tenth of its time in use (its sessions'
+  `seconds`) went unserved, served otherwise. One that was never in use is
+  not judged. A package still in use is not judged: what of it went
+  unserved so far is shown, and nothing more. Of an exit's packages in the 90 days that are
+  over, each weighs what this node paid for it: `fips-exit-pay` keeps the
+  sat paid into each package beside its keys (`bought`, each purchase once
+  by its order or channel, a channel's as its balance grows), and fips2go
+  its own; one it does not know weighs the middle of those it does, and
+  each weighs the same where it knows none. The history holds no amounts.
+  Why a package and not a session: a stall of a minute in a package used
+  for days says little, and the mesh between a node and its exit fails at
+  times in ways that asking the exit and pinging through it do not all
+  sift out (on 2026-12-12 a route that lost large packets went on for an
+  hour); a package that went unserved for much of its time says that what
+  was paid for was not given. A paid session that names no package, as of
+  an exit that names none or a line of 0.13.0, is a package of its own,
+  over once a later session of the exit comes: an exit is judged by what
+  it says, whether it names its packages or not, and leaving the name out
+  of its terms does not take it out of the judgement. A session said
+  `unserved` counts a minute of it unserved at least (`UNSERVED_AFTER`),
+  the least that time was when it was asked, as a line of 0.13.0 says no
+  more: a stall of a minute in an hour is served, in five minutes not.
 
 ## The states
 
 Decided on the last 90 days of the client's own history:
 
 - ***Avoid***: the newest three sessions did not reach the exit, and they
-  were on two days at least; or, from phase 1b, a session did not serve as
-  paid, whatever came after it in the 90 days: a paid exit that stops
-  carrying while it says the package is live is the one thing a buyer
-  cannot tell from an honest fault, and it is said as what happened, not
-  as why.
+  were on two days at least; or, from phase 1c, of its packages in the 90
+  days that are over, those not served as paid weigh more, in sat, than
+  those served: a paid exit that stops carrying while it says the package
+  is live is the one thing a buyer cannot tell from an honest fault, and it
+  is said as what happened, not as why. (In phase 1b, any session not
+  served as paid was enough, whatever came after it; that said *avoid* of
+  an exit for a stall of a minute.)
 - ***Worked for you***: some session reached it, and it is not *avoid*.
 - **Nothing**: neither, as with no session in 90 days, or one or two
   that did not reach it. Most exits, for most users, at first.
@@ -231,22 +270,27 @@ An exit, said to be in DE: paid, 1.5 sat a GB
 
 ```text
   avoid: the last 3 sessions did not reach it (last 2026-12-09); reached 4 of 7
-  avoid: it stopped carrying on 2026-12-09 while it said this node's package was live; reached 9 of 9
+  avoid: it stopped carrying while it said this node's package was live, in 2 of 3 packages (last 2026-12-09); reached 9 of 9
   used: 2 sessions, last within a day; none reached it
 ```
 
 Where both reasons hold, the second is said. Of an exit that worked, a
-paid one that served every session as paid says so at the end of its
-line (*…, no drops, served as paid*).
+paid one says at the end of its line how its packages that are over were
+served (*…, no drops, served as paid (2 packages)*, or *…, 1 of 3
+packages not served as paid* where those weigh less than the rest), and
+of the package in use what of it went unserved so far, where any did
+(*…, the package in use: 5 min of 3.0 h unserved so far*).
 
 *Used* is an exit with sessions and neither state. Below the list, when
 any line was shown, a line says these are this node's own sessions.
 
 With `--json`, each exit has `history` (`state`, `sessions`, `reached`,
 `last`, `connect_ms`, `latency_ms`, `mbit_s`, `drops`, `hours`,
-`bytes_to`, `bytes_from`, and from phase 1b `served_as_paid`, true,
-false or null where no session was paid, and `unserved`, when it last was
-not) and `known_since`. The line and fips2go's balloon show what is there of the
+`bytes_to`, `bytes_from`, and from phase 1b `served_as_paid`, true where
+every package that is over was served, false where those not served weigh
+more, null otherwise, and `unserved`, when it last was not; from phase 1c
+`packages_served`, `packages_unserved`, and `running`, the package in use,
+its `seconds` and `unserved_seconds`, or null) and `known_since`. The line and fips2go's balloon show what is there of the
 same: one set of facts.
 `--history <file>` reads another daemon's file; none there, no lines.
 
@@ -265,7 +309,7 @@ with the details, a short line each:
 ```text
 12 sessions, last 3 days ago
 Reached 11 of 12 · 42 ms · 18 Mbit/s
-No drops · served as paid
+No drops · served as paid (2 packages)
 Known since 2 Oct
 ```
 
@@ -676,6 +720,7 @@ Public relays keep lists, or drop them, by their own rules, as any event.
 | --- | --- | --- |
 | 1 | The daemon's history, its counts split where the exit changes; `find` shows it, *worked for you* and *avoid*, sorts by it, and notes *known since* (released in 0.10.0) | fips-exit |
 | 1b | *Served as paid*, and *avoid* for it (released in 0.13.0) | fips-exit |
+| 1c | *Served as paid* of a package, once it is over, weighed in sat; the sat paid kept per package | fips-exit, then fips2go |
 | 2 | The same in fips2go: its own history, the chip and the balloon | fips2go |
 | 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` | fips-exit, then fips2go |
 | 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word | fips-exit, then fips2go |
@@ -692,6 +737,9 @@ Each has the answer this design assumes until someone says otherwise.
   days at least, so that a machine whose own connection was down for an
   afternoon does not blame the exit for it. The daemon cannot tell that
   from an exit that is down. Assumed.
+- **What makes a package not served as paid.** More than a tenth of its
+  time in use unserved, judged once it is over; *avoid* where those weigh
+  more, in sat, than the packages served. Assumed.
 - **Speed without asking.** Measured only when the user asked for much.
   An exit used for messages only shows none. Assumed: none is shown, not a
   low number.

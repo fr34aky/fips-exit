@@ -490,6 +490,13 @@ impl Run {
     /// The exit's `view` of the channel, for a person or a program; and
     /// the key of a package the channel made, kept.
     fn channel_said(&self, around: &mut Around, record: &Record, view: &Value) {
+        // What the channel paid into its package so far, in the place of
+        // what was kept of it: what weighs that package in this node's own
+        // history (docs/reputation.md).
+        if let Some(package) = view["package"].as_str() {
+            let _ =
+                self.kept.keep_bought(&self.exit.npub, package, &record.id(), view["balance"].as_u64().unwrap_or(0));
+        }
         if self.json() {
             self.line(around, view);
         } else {

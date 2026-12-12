@@ -932,6 +932,9 @@ impl Run {
         }
         let package = &bought["package"];
         let id = text(package, "id", 20);
+        // What it weighs in this node's own history (docs/reputation.md).
+        let paid = bought["paid_sat"].as_u64().unwrap_or(0);
+        let _ = self.kept.keep_bought(&self.exit.npub, &id, &text(bought, "order", 20), paid);
         if !self.json() {
             let (paid, fee) = (bought["paid_sat"].as_u64().unwrap_or(0), bought["fee_sat"].as_u64().unwrap_or(0));
             let again = if bought["again"].as_bool() == Some(true) { " (this token bought it before)" } else { "" };
@@ -1116,6 +1119,7 @@ impl Run {
         let id = text(order, "order", 20);
         let package = text(&order["package"], "id", 20);
         let added = order["added"].as_bool() == Some(true);
+        let _ = self.kept.keep_bought(&self.exit.npub, &package, &id, order["paid_sat"].as_u64().unwrap_or(0));
         if self.json() {
             self.line(around, order);
         } else {

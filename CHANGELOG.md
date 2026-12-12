@@ -18,16 +18,23 @@ its version, and that section becomes the release's notes
   exits](https://github.com/fr34aky/fips-exit/blob/main/docs/reputation.md).
   `fips-exit-client`'s daemon asks the exit's terms over the mesh, from the
   node's fips address, once each session is reached and once in each
-  minute with nothing back, and writes what it said in the history
-  (`paid=1`, `unserved=<unix>`); it needs no key, as the terms say of the
-  address that asks its own package, and asks only an exit `EXIT` names
-  by its npub (as `fips-exit-client use` writes it). `--json`'s `history`
+  minute with nothing back while it sends, and where they say the package
+  is live then, pings `CHECK_TO` through the tunnel: only where nothing at
+  all comes back from the exit is the session not served as paid. It
+  writes what it found in the history (`paid=1`, `unserved=<unix>`); it
+  needs no key, as the terms say of the address that asks its own package,
+  and asks only an exit `EXIT` names by its npub (as `fips-exit-client
+  use` writes it). A node the exit carries over IPv6 alone is not judged
+  by IPv4. `--json`'s `history`
   has `served_as_paid` and `unserved`. `fips-exit-proto` 0.6.0: the two
   words, `Summary::served_as_paid` and `unserved`, held to
   `vectors/history.json`. Restart `fips-exit-client` after installing.
 
 ### Changed
 
+- A drop, in the history, ends with anything from the exit, as *reached*
+  counts it: a packet the client refused (an ICMP error the lists hold,
+  one not to this node) was taken for nothing back.
 - The payment service gives a request 15 seconds in all, its header and
   body together, where the body alone had 15 after the header's 5. When its
   64 connections are all taken, the one that has waited longest, and sent

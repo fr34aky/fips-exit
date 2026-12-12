@@ -155,6 +155,20 @@
    "case": "unserved is a number",
    "line": "start=10 end=20 exit=fd00::1 reached=1 unserved=soon",
    "session": null
+  },
+  {
+   "case": "unserved=0 is none",
+   "line": "start=10 end=20 exit=fd00::1 reached=1 unserved=0",
+   "session": {
+    "start": 10,
+    "end": 20,
+    "reached": true,
+    "npub": null,
+    "latency_ms": null,
+    "drops": 0,
+    "paid": false,
+    "unserved": null
+   }
   }
  ],
  "summary": [

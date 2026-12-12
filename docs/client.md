@@ -288,8 +288,9 @@ The same on every system, except where said.
   package was live (`paid`), and when it said so while the tunnel had
   carried nothing back for a minute (`unserved`): the daemon asks the
   exit's terms over the mesh, from the node's fips address, once a session
-  is reached and once in each such minute, where `EXIT` is an npub
-  (`client/src/served.rs`).
+  is reached and once in each such minute, where `EXIT` is an npub, and
+  then pings `CHECK_TO` through the tunnel, `unserved` only where nothing
+  comes back (`client/src/served.rs`).
   `/var/lib/fips-exit-client/history` (`StateDirectory=` in the unit), or
   `HISTORY` in the config, empty to keep none.
 - **Signals**: SIGHUP reads the exit from the config again, so another exit

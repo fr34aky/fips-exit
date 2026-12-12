@@ -263,6 +263,13 @@ impl History {
     /// A session that ended, as `ended` says, asked with the history held
     /// (and anything it changes changed meanwhile, the exit and the counts):
     /// kept, and the file written.
+    /// `f`, held as the session's end is ([`Self::end_with`]): a change of
+    /// exit or a new session does not come in between.
+    pub fn held<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+
     pub fn end_with(&self, now: u64, ended: impl FnOnce() -> Option<Session>) -> std::io::Result<()> {
         let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(session) = ended() {
@@ -299,9 +306,9 @@ pub(crate) struct Sampler {
     epoch: u64,
     last: Option<(Instant, u64, [u64; 4])>,
     window: VecDeque<(Instant, u64)>,
-    /// Since when packets went to the exit and none came back, and how many
-    /// packets and questions went meanwhile.
-    stalled: Option<(Instant, u64, u64)>,
+    /// Since when packets went to the exit and none came back, how many
+    /// packets and questions went meanwhile, and when the last went.
+    stalled: Option<(Instant, u64, u64, Instant)>,
     in_drop: bool,
     /// The session was said to end, for a long drop.
     ended: bool,
@@ -313,10 +320,16 @@ impl Sampler {
     /// the moment to ask the exit's payment service (served.rs). Not only
     /// after the exit answered once, as a drop is: an exit that takes the
     /// money and never carries does not serve as paid either.
-    pub fn stalled_long(&self, now: Instant) -> bool {
-        self.stalled.is_some_and(|(since, packets, questions)| {
-            (questions > 0 || packets >= DROP_PACKETS) && now.duration_since(since) >= UNSERVED_AFTER
-        })
+    /// So long, still sending: something went within the last
+    /// [`DROP_AFTER`]. When the stall began, which tells one from the next.
+    pub fn stalled_long(&self, now: Instant) -> Option<Instant> {
+        self.stalled
+            .filter(|&(since, packets, questions, last)| {
+                (questions > 0 || packets >= DROP_PACKETS)
+                    && now.duration_since(since) >= UNSERVED_AFTER
+                    && now.duration_since(last) <= DROP_AFTER
+            })
+            .map(|(since, ..)| since)
     }
 
     /// A look, at `now` (monotonic) and `wall` (unix seconds). Whether the
@@ -332,11 +345,11 @@ impl Sampler {
         // it is not added.
         let ours = || c.epoch.load(Ordering::Relaxed) == epoch;
         let load = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
-        // Packets to the exit (sent or tried), from it; questions to its
-        // resolver, answers.
+        // Packets to the exit (sent or tried), from it (whatever became of
+        // them here: the exit sent them); questions to its resolver, answers.
         let counts = [
             load(&c.to_exit_packets) + load(&c.send_failed),
-            load(&c.from_exit_packets),
+            c.heard_from_exit(),
             load(&c.relay_queries),
             load(&c.relay_answers),
         ];
@@ -352,9 +365,10 @@ impl Sampler {
             if got || wall.saturating_sub(then_wall) > ASLEEP {
                 (self.stalled, self.in_drop) = (None, false);
             } else if sent {
-                let (since, stalled_packets, stalled_questions) = self.stalled.get_or_insert((then, 0, 0));
+                let (since, stalled_packets, stalled_questions, last) = self.stalled.get_or_insert((then, 0, 0, now));
                 *stalled_packets += packets;
                 *stalled_questions += questions;
+                *last = now;
                 let reached = load(&c.first_from_ms) != 0;
                 let telling = *stalled_questions > 0 || *stalled_packets >= DROP_PACKETS;
                 let lasted = now.duration_since(*since);
@@ -631,9 +645,10 @@ mod tests {
     }
 
     /// The exit's payment service is asked once the tunnel has carried
-    /// nothing back for a minute, this node sending as a drop counts it,
-    /// whether or not the exit ever answered; not for a lone connection
-    /// unanswered, and no longer once anything comes back.
+    /// nothing back for a minute, this node sending as a drop counts it and
+    /// still sending, whether or not the exit ever answered; not for a lone
+    /// connection unanswered, and no longer once anything comes back from
+    /// the exit, carried or refused here.
     #[test]
     fn a_minute_with_nothing_back_is_the_time_to_ask() {
         let c = Counters::default();
@@ -644,14 +659,14 @@ mod tests {
         for s in (3..=57).step_by(3) {
             c.to_exit_packets.fetch_add(10, Ordering::Relaxed);
             sampler.tick(&c, at(s), WALL + s);
-            assert!(!sampler.stalled_long(at(s)), "{s} s");
+            assert!(sampler.stalled_long(at(s)).is_none(), "{s} s");
         }
         c.to_exit_packets.fetch_add(10, Ordering::Relaxed);
         sampler.tick(&c, at(60), WALL + 60);
-        assert!(sampler.stalled_long(at(60)), "never reached, and a minute of nothing back");
+        assert_eq!(sampler.stalled_long(at(60)), Some(at(0)), "never reached, and a minute of nothing back");
         c.from_exit_packets.fetch_add(1, Ordering::Relaxed);
         sampler.tick(&c, at(63), WALL + 63);
-        assert!(!sampler.stalled_long(at(63)), "something came back");
+        assert!(sampler.stalled_long(at(63)).is_none(), "something came back");
         // A lone connection to a host that is down: a few packets.
         for s in (66..=150).step_by(3) {
             if s % 30 == 0 {
@@ -659,17 +674,35 @@ mod tests {
             }
             sampler.tick(&c, at(s), WALL + s);
         }
-        assert!(!sampler.stalled_long(at(150)));
+        assert!(sampler.stalled_long(at(150)).is_none());
         // A question to the exit's resolver, unanswered, tells as much as
         // many packets.
         for s in (153..=216).step_by(3) {
             c.relay_queries.fetch_add(1, Ordering::Relaxed);
             sampler.tick(&c, at(s), WALL + s);
         }
-        assert!(sampler.stalled_long(at(216)));
+        assert!(sampler.stalled_long(at(216)).is_some());
         // Another exit: its session starts again.
         c.epoch.fetch_add(1, Ordering::Relaxed);
         sampler.tick(&c, at(219), WALL + 219);
-        assert!(!sampler.stalled_long(at(219)));
+        assert!(sampler.stalled_long(at(219)).is_none());
+        // A burst, then nothing sent: no longer sending, no question.
+        for s in (222..=228).step_by(3) {
+            c.to_exit_packets.fetch_add(10, Ordering::Relaxed);
+            sampler.tick(&c, at(s), WALL + s);
+        }
+        for s in (231..=300).step_by(3) {
+            sampler.tick(&c, at(s), WALL + s);
+        }
+        assert!(sampler.stalled_long(at(300)).is_none(), "the last sent more than 20 s ago");
+        // What the exit sent that was refused here came back all the same.
+        for s in (303..=366).step_by(3) {
+            c.to_exit_packets.fetch_add(10, Ordering::Relaxed);
+            if s == 360 {
+                c.from_exit_blocked_icmp_error.fetch_add(1, Ordering::Relaxed);
+            }
+            sampler.tick(&c, at(s), WALL + s);
+        }
+        assert!(sampler.stalled_long(at(366)).is_none(), "an ICMP error refused here is from the exit");
     }
 }

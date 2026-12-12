@@ -36,11 +36,13 @@ its config, the rules, rulesets and fw4 sections it would set up, its BPF
 program, its DNS relay, choosing and checking an exit, and its history of
 sessions: the line it writes (`payd/proto/vectors/history.json`), what it
 keeps, its measures, a drop counted once, that a session ends where the
-exit changes, and a minute with nothing back as the time to ask the exit's
-terms; and reading them (`served.rs`): the standing of this node's package,
-by the exit's name, from a local server, and an answer that is not a 200,
-comes in chunks, is too large, too slow in all or not JSON as it should be,
-as no answer.
+exit changes, and a minute with nothing back, still sending, as the time to
+ask the exit's terms, ended by anything from the exit; an answer noted in
+its own session only; and the terms (`served.rs`): the standing of this
+node's package and its IPv4 seat, by the exit's name, from a local server,
+read as far as their length says, and an answer that is not a 200, comes in
+chunks, is too large, too slow in all or not JSON as it should be, as no
+answer; and the pings through the tunnel, their checksums whole.
 
 The second runs the daemon and the script against the real kernel, without
 root and without fips: network namespaces stand in for two clients, the

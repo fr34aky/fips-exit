@@ -55,8 +55,8 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fips_exit_net::{
-    PROTO_IPV4, PROTO_IPV6, bind_to_device, follow_interface, inner_ipv4, last_error, mesh_address,
-    open_tun, raw_socket, sockaddr,
+    PROTO_IPV4, PROTO_IPV6, bind_to_device, follow_interface, inner_ipv4, last_error, mesh_address, open_tun,
+    raw_socket, sockaddr,
 };
 
 /// What an account may use and what it has used. An account is how
@@ -83,9 +83,7 @@ struct Account {
 /// The time, in Unix seconds. A clock that cannot be read ends every account
 /// that has an end.
 fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(u64::MAX, |since| since.as_secs())
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(u64::MAX, |since| since.as_secs())
 }
 
 impl Account {
@@ -99,10 +97,7 @@ impl Account {
         if until != 0 && unix_now() >= until {
             return false;
         }
-        let used = self
-            .used_in
-            .load(Ordering::Relaxed)
-            .saturating_add(self.used_out.load(Ordering::Relaxed));
+        let used = self.used_in.load(Ordering::Relaxed).saturating_add(self.used_out.load(Ordering::Relaxed));
         used < self.granted.load(Ordering::Relaxed)
     }
 
@@ -254,11 +249,7 @@ fn parse_list(text: &str) -> Vec<[u8; 16]> {
     let mut list = Vec::new();
     let mut by_v4: HashMap<[u8; 4], [u8; 16]> = HashMap::new();
     for line in text.lines() {
-        let Some(field) = line
-            .split('#')
-            .next()
-            .and_then(|l| l.split_whitespace().next())
-        else {
+        let Some(field) = line.split('#').next().and_then(|l| l.split_whitespace().next()) else {
             continue;
         };
         match field.parse::<Ipv6Addr>() {
@@ -329,9 +320,7 @@ impl Clients {
             self.unseat(addr, now);
         }
         for addr in &list {
-            let tally = self
-                .count_listed
-                .then(|| tallies.remove(addr).unwrap_or_default());
+            let tally = self.count_listed.then(|| tallies.remove(addr).unwrap_or_default());
             self.by_v6.insert(*addr, Client::Static(tally));
             self.by_v4.insert(inner_ipv4(addr), *addr);
             self.held.remove(&inner_ipv4(addr));
@@ -374,16 +363,14 @@ impl Clients {
         let (account, members) = (entry.account.clone(), entry.members.clone());
         let mut seats = Vec::with_capacity(members.len());
         for addr in members {
-            let client = self
-                .by_v6
-                .entry(addr)
-                .or_insert_with(|| Client::Member(account.clone()));
+            let client = self.by_v6.entry(addr).or_insert_with(|| Client::Member(account.clone()));
             if matches!(client, Client::Static(_)) {
                 seats.push((addr, Seat::Static));
                 continue;
             }
             let inner = inner_ipv4(&addr);
-            let kept_for_another = matches!(self.held.get(&inner), Some((last, until)) if *last != addr && now < *until);
+            let kept_for_another =
+                matches!(self.held.get(&inner), Some((last, until)) if *last != addr && now < *until);
             let has_v4 = match self.by_v4.get(&inner) {
                 // The first holder keeps it.
                 Some(holder) => *holder == addr,
@@ -412,12 +399,7 @@ impl Clients {
     }
 
     /// Replace an account's members: all of it, or on an error none of it.
-    fn set_members(
-        &mut self,
-        name: &str,
-        members: Vec<[u8; 16]>,
-        now: Instant,
-    ) -> Result<Seats, String> {
+    fn set_members(&mut self, name: &str, members: Vec<[u8; 16]>, now: Instant) -> Result<Seats, String> {
         if !self.accounts.contains_key(name) {
             return Err("no-account".into());
         }
@@ -457,13 +439,7 @@ impl Clients {
             if self.accounts.len() >= MAX_ACCOUNTS {
                 return Err("too-many-accounts".into());
             }
-            self.accounts.insert(
-                name.to_string(),
-                Entry {
-                    account: Arc::default(),
-                    members: Vec::new(),
-                },
-            );
+            self.accounts.insert(name.to_string(), Entry { account: Arc::default(), members: Vec::new() });
         }
         if let Some(entry) = self.accounts.get(name) {
             entry.account.raise(numbers[0], numbers[1], numbers[2]);
@@ -523,23 +499,13 @@ impl Clients {
     /// that address if it joined now.
     fn check(&self, addr: &[u8; 16], now: Instant) -> String {
         let inner = inner_ipv4(addr);
-        let word = |has_v4: bool| {
-            if has_v4 {
-                Seat::V4.word()
-            } else {
-                Seat::No4.word()
-            }
-        };
+        let word = |has_v4: bool| if has_v4 { Seat::V4.word() } else { Seat::No4.word() };
         let holds = self.by_v4.get(&inner) == Some(addr);
-        let kept_for_another =
-            matches!(self.held.get(&inner), Some((last, until)) if last != addr && now < *until);
+        let kept_for_another = matches!(self.held.get(&inner), Some((last, until)) if last != addr && now < *until);
         match (self.by_v6.get(addr), self.member_of.get(addr)) {
             (Some(Client::Static(_)), _) => "static".into(),
             (_, Some(name)) => format!("member {name} {}", word(holds)),
-            _ => format!(
-                "free {}",
-                word(!self.by_v4.contains_key(&inner) && !kept_for_another)
-            ),
+            _ => format!("free {}", word(!self.by_v4.contains_key(&inner) && !kept_for_another)),
         }
     }
 
@@ -568,14 +534,8 @@ impl Clients {
         let mut lines: Vec<([u8; 16], String)> = Vec::new();
         for (addr, client) in &self.by_v6 {
             if let Client::Static(Some(tally)) = client {
-                let (from, to) = (
-                    tally.from.load(Ordering::Relaxed),
-                    tally.to.load(Ordering::Relaxed),
-                );
-                lines.push((
-                    *addr,
-                    format!("client {} {from} {to}", Ipv6Addr::from(*addr)),
-                ));
+                let (from, to) = (tally.from.load(Ordering::Relaxed), tally.to.load(Ordering::Relaxed));
+                lines.push((*addr, format!("client {} {from} {to}", Ipv6Addr::from(*addr))));
             }
         }
         lines.sort();
@@ -622,9 +582,7 @@ impl Clients {
         }
         match client {
             Client::Static(tally) => Verdict::Carry((), tally.clone().map(Counted::Tally)),
-            Client::Member(account) if account.funded() => {
-                Verdict::Carry((), Some(Counted::Account(account.clone())))
-            }
+            Client::Member(account) if account.funded() => Verdict::Carry((), Some(Counted::Account(account.clone()))),
             Client::Member(_) => Verdict::Exhausted,
         }
     }
@@ -647,9 +605,7 @@ impl Clients {
             return Verdict::Refused;
         };
         match self.by_v6.get(&client) {
-            Some(Client::Static(tally)) => {
-                Verdict::Carry((proto, client), tally.clone().map(Counted::Tally))
-            }
+            Some(Client::Static(tally)) => Verdict::Carry((proto, client), tally.clone().map(Counted::Tally)),
             Some(Client::Member(account)) if account.funded() => {
                 Verdict::Carry((proto, client), Some(Counted::Account(account.clone())))
             }
@@ -658,6 +614,7 @@ impl Clients {
         }
     }
 }
+
 
 #[derive(Default)]
 struct Counters {
@@ -713,21 +670,15 @@ impl State {
     /// The table, for reading. A thread that panicked while it held the lock
     /// must not take the packet threads with it: the table is still a table.
     fn clients(&self) -> RwLockReadGuard<'_, Clients> {
-        self.clients
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.clients.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn clients_mut(&self) -> RwLockWriteGuard<'_, Clients> {
-        self.clients
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.clients.write().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn networks(&self) -> RwLockReadGuard<'_, Networks> {
-        self.networks
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.networks.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Read the client list again: what a SIGHUP asks for, which `fips-exit
@@ -743,13 +694,11 @@ impl State {
                 eprintln!("fips-exitd: client list reloaded, {} client(s)", list.len());
                 self.clients_mut().set_list(list, Instant::now());
             }
-            Err(e) => eprintln!(
-                "fips-exitd: {}: {e}; keeping the current list",
-                self.clients_path
-            ),
+            Err(e) => eprintln!("fips-exitd: {}: {e}; keeping the current list", self.clients_path),
         }
     }
 }
+
 
 // ---- The networks this host is on --------------------------------------------
 
@@ -780,20 +729,12 @@ struct Networks {
 
 impl Networks {
     fn add_v4(&mut self, addr: u32, len: u32) {
-        let mask = if len == 0 {
-            0
-        } else {
-            u32::MAX << (32 - len.min(32))
-        };
+        let mask = if len == 0 { 0 } else { u32::MAX << (32 - len.min(32)) };
         self.v4.push((addr & mask, mask));
     }
 
     fn add_v6(&mut self, addr: u128, len: u32) {
-        let mask = if len == 0 {
-            0
-        } else {
-            u128::MAX << (128 - len.min(128))
-        };
+        let mask = if len == 0 { 0 } else { u128::MAX << (128 - len.min(128)) };
         self.v6.push((addr & mask, mask));
     }
 
@@ -804,12 +745,8 @@ impl Networks {
         let site = u128::MAX << (128 - SITE);
         let global = |net: u128| net >> 125 == 1; // 2000::/3
         let network = |mask: u128| mask & site == site && mask.count_ones() <= 64;
-        let sites: Vec<u128> = self
-            .v6
-            .iter()
-            .filter(|&&(net, mask)| global(net) && network(mask))
-            .map(|&(net, _)| net)
-            .collect();
+        let sites: Vec<u128> =
+            self.v6.iter().filter(|&&(net, mask)| global(net) && network(mask)).map(|&(net, _)| net).collect();
         for net in sites {
             self.add_v6(net, SITE);
         }
@@ -854,14 +791,8 @@ impl Networks {
 
 impl fmt::Display for Networks {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let v4 = self
-            .v4
-            .iter()
-            .map(|&(net, mask)| format!("{}/{}", std::net::Ipv4Addr::from(net), mask.count_ones()));
-        let v6 = self
-            .v6
-            .iter()
-            .map(|&(net, mask)| format!("{}/{}", Ipv6Addr::from(net), mask.count_ones()));
+        let v4 = self.v4.iter().map(|&(net, mask)| format!("{}/{}", std::net::Ipv4Addr::from(net), mask.count_ones()));
+        let v6 = self.v6.iter().map(|&(net, mask)| format!("{}/{}", Ipv6Addr::from(net), mask.count_ones()));
         write!(f, "{}", v4.chain(v6).collect::<Vec<_>>().join(", "))
     }
 }
@@ -901,11 +832,7 @@ fn on_link(messages: &[u8], skip: u32, into: &mut Networks) -> Result<bool, Stri
     let mut at = 0;
     while at < messages.len() {
         let rest = &messages[at..];
-        let len = if rest.len() >= 16 {
-            u32_at(rest, 0) as usize
-        } else {
-            0
-        };
+        let len = if rest.len() >= 16 { u32_at(rest, 0) as usize } else { 0 };
         if len < 16 || len > rest.len() {
             return Err("netlink: a message cut short".into());
         }
@@ -914,11 +841,7 @@ fn on_link(messages: &[u8], skip: u32, into: &mut Networks) -> Result<bool, Stri
         match i32::from(kind) {
             libc::NLMSG_DONE => return Ok(true),
             libc::NLMSG_ERROR => {
-                let code = if body.len() >= 4 {
-                    i32::from_ne_bytes(body[..4].try_into().unwrap())
-                } else {
-                    -libc::EIO
-                };
+                let code = if body.len() >= 4 { i32::from_ne_bytes(body[..4].try_into().unwrap()) } else { -libc::EIO };
                 if code != 0 {
                     return Err(format!("netlink: {}", io::Error::from_raw_os_error(-code)));
                 }
@@ -927,12 +850,8 @@ fn on_link(messages: &[u8], skip: u32, into: &mut Networks) -> Result<bool, Stri
             _ if kind == libc::RTM_NEWROUTE && body.len() >= 12 => {}
             _ => continue,
         }
-        let (family, dst_len, protocol, route_type) =
-            (body[0], u32::from(body[1]), body[5], body[7]);
-        if route_type != libc::RTN_UNICAST
-            || dst_len == 0
-            || !matches!(protocol, RTPROT_KERNEL | RTPROT_RA)
-        {
+        let (family, dst_len, protocol, route_type) = (body[0], u32::from(body[1]), body[5], body[7]);
+        if route_type != libc::RTN_UNICAST || dst_len == 0 || !matches!(protocol, RTPROT_KERNEL | RTPROT_RA) {
             continue;
         }
         let (mut dst, mut oif, mut by_gateway) = (None, None, false);
@@ -971,32 +890,14 @@ fn on_link(messages: &[u8], skip: u32, into: &mut Networks) -> Result<bool, Stri
 /// [`on_link`] takes. A change while it answers is no matter: it is also
 /// told to [`watch_networks`], which asks again.
 fn routes(skip: u32, into: &mut Networks) -> io::Result<()> {
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            libc::NETLINK_ROUTE,
-        )
-    };
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
     if fd < 0 {
         return Err(last_error("netlink socket"));
     }
     let _socket = unsafe { OwnedFd::from_raw_fd(fd) };
-    let ten = libc::timeval {
-        tv_sec: 10,
-        tv_usec: 0,
-    };
+    let ten = libc::timeval { tv_sec: 10, tv_usec: 0 };
     let len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
-    if unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&raw const ten).cast(),
-            len,
-        )
-    } < 0
-    {
+    if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&raw const ten).cast(), len) } < 0 {
         return Err(last_error("netlink timeout"));
     }
     let mut buf = vec![0u8; 65536];
@@ -1012,17 +913,7 @@ fn routes(skip: u32, into: &mut Networks) -> io::Result<()> {
         let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
         let len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-        if unsafe {
-            libc::sendto(
-                fd,
-                ask.as_ptr().cast(),
-                ask.len(),
-                0,
-                (&raw const kernel).cast(),
-                len,
-            )
-        } < 0
-        {
+        if unsafe { libc::sendto(fd, ask.as_ptr().cast(), ask.len(), 0, (&raw const kernel).cast(), len) } < 0 {
             return Err(last_error("netlink: asking for the routes"));
         }
         loop {
@@ -1032,10 +923,7 @@ fn routes(skip: u32, into: &mut Networks) -> io::Result<()> {
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("netlink: the routes: {e}"),
-                ));
+                return Err(io::Error::new(e.kind(), format!("netlink: the routes: {e}")));
             }
             if on_link(&buf[..n as usize], skip, into).map_err(io::Error::other)? {
                 break;
@@ -1055,41 +943,30 @@ fn addresses(skip: &str, into: &mut Networks) -> io::Result<()> {
     while !at.is_null() {
         let entry = unsafe { &*at };
         at = entry.ifa_next;
-        if entry.ifa_addr.is_null()
-            || unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_bytes() == skip.as_bytes()
+        if entry.ifa_addr.is_null() || unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_bytes() == skip.as_bytes()
         {
             continue;
         }
         let mask = entry.ifa_netmask;
         match i32::from(unsafe { (*entry.ifa_addr).sa_family }) {
             libc::AF_INET => {
-                let addr = u32::from_be(unsafe {
-                    (*(entry.ifa_addr as *const libc::sockaddr_in))
-                        .sin_addr
-                        .s_addr
-                });
+                let addr = u32::from_be(unsafe { (*(entry.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr });
                 let len = if mask.is_null() {
                     32
                 } else {
-                    u32::from_be(unsafe { (*(mask as *const libc::sockaddr_in)).sin_addr.s_addr })
-                        .count_ones()
+                    u32::from_be(unsafe { (*(mask as *const libc::sockaddr_in)).sin_addr.s_addr }).count_ones()
                 };
                 into.add_v4(addr, 32);
                 into.add_v4(addr, len);
             }
             libc::AF_INET6 => {
-                let addr = u128::from_be_bytes(unsafe {
-                    (*(entry.ifa_addr as *const libc::sockaddr_in6))
-                        .sin6_addr
-                        .s6_addr
-                });
+                let addr =
+                    u128::from_be_bytes(unsafe { (*(entry.ifa_addr as *const libc::sockaddr_in6)).sin6_addr.s6_addr });
                 let len = if mask.is_null() {
                     128
                 } else {
-                    u128::from_be_bytes(unsafe {
-                        (*(mask as *const libc::sockaddr_in6)).sin6_addr.s6_addr
-                    })
-                    .count_ones()
+                    u128::from_be_bytes(unsafe { (*(mask as *const libc::sockaddr_in6)).sin6_addr.s6_addr })
+                        .count_ones()
                 };
                 into.add_v6(addr, 128);
                 into.add_v6(addr, len);
@@ -1119,13 +996,7 @@ fn local_networks(tun: &str) -> Result<Networks, String> {
 /// changes, in either family (netlink, as `ip monitor` listens), and after
 /// a minute without that.
 fn network_changes() -> io::Result<OwnedFd> {
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_NETLINK,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            libc::NETLINK_ROUTE,
-        )
-    };
+    let fd = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE) };
     if fd < 0 {
         return Err(last_error("netlink socket"));
     }
@@ -1141,21 +1012,9 @@ fn network_changes() -> io::Result<OwnedFd> {
     if unsafe { libc::bind(fd, (&raw const sa).cast(), len) } < 0 {
         return Err(last_error("netlink bind"));
     }
-    let minute = libc::timeval {
-        tv_sec: 60,
-        tv_usec: 0,
-    };
+    let minute = libc::timeval { tv_sec: 60, tv_usec: 0 };
     let len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
-    if unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&raw const minute).cast(),
-            len,
-        )
-    } < 0
-    {
+    if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&raw const minute).cast(), len) } < 0 {
         return Err(last_error("netlink timeout"));
     }
     Ok(socket)
@@ -1179,25 +1038,14 @@ fn watch_networks(state: &State, changes: RawFd, tun: &str) -> String {
             }
         }
         // What else has come is in the reading below.
-        while unsafe {
-            libc::recv(
-                changes,
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                libc::MSG_DONTWAIT,
-            )
-        } > 0
-        {}
+        while unsafe { libc::recv(changes, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) } > 0 {}
         let networks = match local_networks(tun) {
             Ok(networks) => networks,
             Err(e) => return e,
         };
         if *state.networks() != networks {
             eprintln!("fips-exitd: no client reaches this host's networks: {networks}");
-            *state
-                .networks
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = networks;
+            *state.networks.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = networks;
         }
     }
 }
@@ -1209,14 +1057,7 @@ fn from_mesh(state: &State, socket: RawFd, proto: i32, tun: RawFd) -> io::Error 
         let mut from: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
         let mut len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
         let n = unsafe {
-            libc::recvfrom(
-                socket,
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                0,
-                (&raw mut from).cast(),
-                &mut len,
-            )
+            libc::recvfrom(socket, buf.as_mut_ptr().cast(), buf.len(), 0, (&raw mut from).cast(), &mut len)
         };
         if n < 0 {
             let e = io::Error::last_os_error();
@@ -1227,9 +1068,7 @@ fn from_mesh(state: &State, socket: RawFd, proto: i32, tun: RawFd) -> io::Error 
         }
         let inner = &buf[..n as usize];
         // The lock is given back before the write: it never spans a syscall.
-        let verdict = state
-            .clients()
-            .admits(proto, &from.sin6_addr.s6_addr, inner);
+        let verdict = state.clients().admits(proto, &from.sin6_addr.s6_addr, inner);
         let payer = match verdict {
             Verdict::Carry((), payer) => payer,
             Verdict::Exhausted => {
@@ -1285,11 +1124,7 @@ fn from_tun(state: &State, tun: RawFd, socket4: RawFd, socket6: RawFd) -> io::Er
             }
         };
         let to = sockaddr(&client);
-        let socket = if proto == PROTO_IPV4 {
-            socket4
-        } else {
-            socket6
-        };
+        let socket = if proto == PROTO_IPV4 { socket4 } else { socket6 };
         // Larger than the mesh's MTU beside the outer header: the kernel
         // sends it as fragments, which the client reassembles.
         let sent = unsafe {
@@ -1343,16 +1178,7 @@ const DNS_IN_FLIGHT_PER_CLIENT: usize = 64;
 /// A setting as systemd hands it over from the config file: possibly quoted,
 /// and with whatever followed a `#` on the line. Unset is empty.
 fn plain(setting: Option<&str>) -> &str {
-    setting
-        .map(|s| {
-            s.split('#')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"')
-                .trim()
-        })
-        .unwrap_or("")
+    setting.map(|s| s.split('#').next().unwrap_or("").trim().trim_matches('"').trim()).unwrap_or("")
 }
 
 /// Where the control socket is when the config says `ACCESS=paid` or
@@ -1362,10 +1188,7 @@ const CONTROL_SOCKET: &str = "/run/fips-exit/control.sock";
 /// The resolvers to forward to, from `DNS_UPSTREAMS` (IP addresses, spaces
 /// or commas between them) or, when that is unset, the host's
 /// `/etc/resolv.conf`. `Ok(None)`: `DNS_UPSTREAMS=off`, no resolver is run.
-fn dns_upstreams(
-    setting: Option<&str>,
-    resolv_conf: &str,
-) -> Result<Option<Vec<SocketAddr>>, String> {
+fn dns_upstreams(setting: Option<&str>, resolv_conf: &str) -> Result<Option<Vec<SocketAddr>>, String> {
     let setting = plain(setting);
     if setting == "off" {
         return Ok(None);
@@ -1379,16 +1202,12 @@ fn dns_upstreams(
             .map(|a| a.split('%').next().unwrap_or(a))
             .collect()
     } else {
-        setting
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|s| !s.is_empty())
-            .collect()
+        setting.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).collect()
     };
     let mut upstreams = Vec::new();
     for text in named {
-        let ip: IpAddr = text
-            .parse()
-            .map_err(|_| format!("DNS upstream is not an IP address: {text}"))?;
+        let ip: IpAddr =
+            text.parse().map_err(|_| format!("DNS upstream is not an IP address: {text}"))?;
         let addr = SocketAddr::new(ip, DNS_PORT);
         if !upstreams.contains(&addr) {
             upstreams.push(addr);
@@ -1451,9 +1270,7 @@ fn dns_forward(query: &[u8], upstreams: &[SocketAddr]) -> Option<Vec<u8>> {
             SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
             SocketAddr::V6(_) => ([0u16; 8], 0).into(),
         };
-        let Ok(socket) = UdpSocket::bind(bind) else {
-            continue;
-        };
+        let Ok(socket) = UdpSocket::bind(bind) else { continue };
         // Connected: the kernel drops datagrams from anyone else.
         if socket.connect(upstream).is_err()
             || socket.set_read_timeout(Some(DNS_TIMEOUT)).is_err()
@@ -1485,10 +1302,7 @@ impl InFlight {
     /// Take a place for a query of `client`'s, if there is one left in all
     /// and one left of its own.
     fn enter(&self, client: [u8; 16]) -> bool {
-        let mut places = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut places = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (all, each) = &mut *places;
         let its = each.entry(client).or_insert(0);
         if *all >= DNS_IN_FLIGHT || *its >= DNS_IN_FLIGHT_PER_CLIENT {
@@ -1504,10 +1318,7 @@ impl InFlight {
 
     /// Give the place back.
     fn leave(&self, client: &[u8; 16]) {
-        let mut places = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut places = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let (all, each) = &mut *places;
         *all = all.saturating_sub(1);
         if let Some(its) = each.get_mut(client) {
@@ -1536,9 +1347,7 @@ fn serve_dns(state: Arc<State>, socket: UdpSocket, upstreams: Vec<SocketAddr>) -
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return e,
         };
-        let IpAddr::V6(source) = peer.ip() else {
-            continue;
-        };
+        let IpAddr::V6(source) = peer.ip() else { continue };
         let source = source.octets();
         let listed = state.clients().resolves_for(&source);
         // A response bit set is not a query: never answer an answer.
@@ -1551,12 +1360,8 @@ fn serve_dns(state: Arc<State>, socket: UdpSocket, upstreams: Vec<SocketAddr>) -
             continue;
         }
         let query = buf[..n].to_vec();
-        let (state, socket, upstreams, in_flight) = (
-            state.clone(),
-            socket.clone(),
-            upstreams.clone(),
-            in_flight.clone(),
-        );
+        let (state, socket, upstreams, in_flight) =
+            (state.clone(), socket.clone(), upstreams.clone(), in_flight.clone());
         std::thread::spawn(move || {
             let reply = match dns_forward(&query, &upstreams) {
                 Some(answer) if answer.len() <= DNS_MAX_REPLY => {
@@ -1615,48 +1420,22 @@ const MAX_NUMBER: u64 = u64::MAX / 4;
 
 #[derive(Debug, PartialEq)]
 enum Command {
-    Put {
-        name: String,
-        numbers: [u64; 3],
-        members: Vec<[u8; 16]>,
-        until: Option<u64>,
-    },
-    Grant {
-        name: String,
-        granted: u64,
-    },
-    Until {
-        name: String,
-        until: u64,
-    },
-    Members {
-        name: String,
-        members: Vec<[u8; 16]>,
-    },
-    Drop {
-        name: String,
-    },
-    Usage {
-        name: Option<String>,
-    },
+    Put { name: String, numbers: [u64; 3], members: Vec<[u8; 16]>, until: Option<u64> },
+    Grant { name: String, granted: u64 },
+    Until { name: String, until: u64 },
+    Members { name: String, members: Vec<[u8; 16]> },
+    Drop { name: String },
+    Usage { name: Option<String> },
     Clients,
-    Check {
-        addr: [u8; 16],
-    },
+    Check { addr: [u8; 16] },
     Stat,
 }
 
 /// An account's name: 1 to 64 of `A-Z a-z 0-9 . _ -`.
 fn account_name(word: &str) -> Result<String, String> {
     let fits = (1..=64).contains(&word.len())
-        && word
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    if fits {
-        Ok(word.to_string())
-    } else {
-        Err("name".into())
-    }
+        && word.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if fits { Ok(word.to_string()) } else { Err("name".into()) }
 }
 
 /// The latest end an account may have: the last second of the year 9999.
@@ -1666,10 +1445,7 @@ const MAX_UNTIL: u64 = 253_402_300_799;
 
 /// An account's end: Unix seconds up to [`MAX_UNTIL`], or 0 for none.
 fn end(word: &str) -> Result<u64, String> {
-    number(word)
-        .ok()
-        .filter(|until| *until <= MAX_UNTIL)
-        .ok_or_else(|| "number".into())
+    number(word).ok().filter(|until| *until <= MAX_UNTIL).ok_or_else(|| "number".into())
 }
 
 /// A count of bytes: digits only, at most [`MAX_NUMBER`].
@@ -1722,37 +1498,22 @@ fn parse_command(line: &[u8]) -> Result<Command, String> {
     }
     let words: Vec<&str> = line.split(' ').filter(|word| !word.is_empty()).collect();
     match words.as_slice() {
-        ["put", name, granted, used_in, used_out, members, until @ ..] if until.len() <= 1 => {
-            Ok(Command::Put {
-                name: account_name(name)?,
-                numbers: [number(granted)?, number(used_in)?, number(used_out)?],
-                members: member_list(members)?,
-                until: until.first().map(|until| end(until)).transpose()?,
-            })
-        }
-        ["grant", name, granted] => Ok(Command::Grant {
+        ["put", name, granted, used_in, used_out, members, until @ ..] if until.len() <= 1 => Ok(Command::Put {
             name: account_name(name)?,
-            granted: number(granted)?,
-        }),
-        ["until", name, until] => Ok(Command::Until {
-            name: account_name(name)?,
-            until: end(until)?,
-        }),
-        ["members", name, members] => Ok(Command::Members {
-            name: account_name(name)?,
+            numbers: [number(granted)?, number(used_in)?, number(used_out)?],
             members: member_list(members)?,
+            until: until.first().map(|until| end(until)).transpose()?,
         }),
-        ["drop", name] => Ok(Command::Drop {
-            name: account_name(name)?,
-        }),
+        ["grant", name, granted] => Ok(Command::Grant { name: account_name(name)?, granted: number(granted)? }),
+        ["until", name, until] => Ok(Command::Until { name: account_name(name)?, until: end(until)? }),
+        ["members", name, members] => {
+            Ok(Command::Members { name: account_name(name)?, members: member_list(members)? })
+        }
+        ["drop", name] => Ok(Command::Drop { name: account_name(name)? }),
         ["usage"] => Ok(Command::Usage { name: None }),
-        ["usage", name] => Ok(Command::Usage {
-            name: Some(account_name(name)?),
-        }),
+        ["usage", name] => Ok(Command::Usage { name: Some(account_name(name)?) }),
         ["clients"] => Ok(Command::Clients),
-        ["check", addr] => Ok(Command::Check {
-            addr: address(addr)?,
-        }),
+        ["check", addr] => Ok(Command::Check { addr: address(addr)? }),
         ["stat"] => Ok(Command::Stat),
         [] => Err("syntax".into()),
         [
@@ -1792,39 +1553,20 @@ fn control_reply(state: &State, line: &[u8], now: Instant) -> String {
         return "err no-accounts-here\n".into();
     }
     let done = match command {
-        Command::Put {
-            name,
-            numbers,
-            members,
-            until,
-        } => state
-            .clients_mut()
-            .put(&name, numbers, until, members, now)
-            .map(|seats| seats_line(&seats)),
-        Command::Until { name, until } => {
-            if state.clients().until(&name, until) {
-                Ok("ok\n".into())
-            } else {
-                Err("no-account".into())
-            }
+        Command::Put { name, numbers, members, until } => {
+            state.clients_mut().put(&name, numbers, until, members, now).map(|seats| seats_line(&seats))
         }
-        Command::Members { name, members } => state
-            .clients_mut()
-            .set_members(&name, members, now)
-            .map(|seats| seats_line(&seats)),
+        Command::Until { name, until } => {
+            if state.clients().until(&name, until) { Ok("ok\n".into()) } else { Err("no-account".into()) }
+        }
+        Command::Members { name, members } => {
+            state.clients_mut().set_members(&name, members, now).map(|seats| seats_line(&seats))
+        }
         Command::Grant { name, granted } => {
-            if state.clients().grant(&name, granted) {
-                Ok("ok\n".into())
-            } else {
-                Err("no-account".into())
-            }
+            if state.clients().grant(&name, granted) { Ok("ok\n".into()) } else { Err("no-account".into()) }
         }
         Command::Drop { name } => {
-            if state.clients_mut().drop_account(&name, now) {
-                Ok("ok\n".into())
-            } else {
-                Err("no-account".into())
-            }
+            if state.clients_mut().drop_account(&name, now) { Ok("ok\n".into()) } else { Err("no-account".into()) }
         }
         Command::Usage { name } => {
             let lines = state.clients().usage(name.as_deref());
@@ -1859,12 +1601,7 @@ fn control_reply(state: &State, line: &[u8], now: Instant) -> String {
 fn control_listener(path: &str) -> io::Result<UnixListener> {
     match std::fs::symlink_metadata(path) {
         Ok(found) if found.file_type().is_socket() => std::fs::remove_file(path)?,
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "exists and is not a socket",
-            ));
-        }
+        Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "exists and is not a socket")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -1887,15 +1624,8 @@ fn group_id(name: &str) -> Option<libc::gid_t> {
     let mut group: libc::group = unsafe { std::mem::zeroed() };
     let mut buffer = vec![0 as libc::c_char; 16 * 1024];
     let mut found: *mut libc::group = std::ptr::null_mut();
-    let status = unsafe {
-        libc::getgrnam_r(
-            name.as_ptr(),
-            &mut group,
-            buffer.as_mut_ptr(),
-            buffer.len(),
-            &mut found,
-        )
-    };
+    let status =
+        unsafe { libc::getgrnam_r(name.as_ptr(), &mut group, buffer.as_mut_ptr(), buffer.len(), &mut found) };
     (status == 0 && !found.is_null()).then_some(group.gr_gid)
 }
 
@@ -1917,9 +1647,7 @@ fn share_with_group(path: &str, group: &str) {
         eprintln!("fips-exitd: {path}: not a path: the control socket is root's alone");
         return;
     };
-    let shared = unsafe {
-        libc::chown(c_path.as_ptr(), u32::MAX, gid) == 0 && libc::chmod(c_path.as_ptr(), 0o660) == 0
-    };
+    let shared = unsafe { libc::chown(c_path.as_ptr(), u32::MAX, gid) == 0 && libc::chmod(c_path.as_ptr(), 0o660) == 0 };
     if !shared {
         let error = io::Error::last_os_error();
         // Whatever was done is undone: root's alone, as before.
@@ -1928,22 +1656,16 @@ fn share_with_group(path: &str, group: &str) {
         return;
     }
     eprintln!("fips-exitd: the control socket is open to group {group}");
-    let directory = std::path::Path::new(path)
-        .parent()
-        .unwrap_or(std::path::Path::new("/"));
+    let directory = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new("/"));
     use std::os::unix::fs::MetadataExt;
     match std::fs::metadata(directory) {
-        Ok(meta) if meta.mode() & 0o001 != 0 || (meta.gid() == gid && meta.mode() & 0o010 != 0) => {
-        }
+        Ok(meta) if meta.mode() & 0o001 != 0 || (meta.gid() == gid && meta.mode() & 0o010 != 0) => {}
         Ok(_) => eprintln!(
             "fips-exitd: but group {group} cannot pass {}: RuntimeDirectoryMode=0711 in fips-exit.service \
              (install.sh puts it there)",
             directory.display()
         ),
-        Err(e) => eprintln!(
-            "fips-exitd: {}: {e}: whether group {group} can pass it is not known",
-            directory.display()
-        ),
+        Err(e) => eprintln!("fips-exitd: {}: {e}: whether group {group} can pass it is not known", directory.display()),
     }
 }
 
@@ -2005,10 +1727,7 @@ fn control_session(state: &State, stream: &UnixStream) {
             }
             Line::Over => return,
         }
-        if writer
-            .write_all(control_reply(state, &line, Instant::now()).as_bytes())
-            .is_err()
-        {
+        if writer.write_all(control_reply(state, &line, Instant::now()).as_bytes()).is_err() {
             return;
         }
     }
@@ -2121,8 +1840,7 @@ fn run() -> Result<(), String> {
     // The networks this host is on: watched first, so that nothing changes
     // unseen between reading them and watching. Without them nobody is
     // carried: the daemon does not start.
-    let changes =
-        network_changes().map_err(|e| format!("cannot watch this host's networks: {e}"))?;
+    let changes = network_changes().map_err(|e| format!("cannot watch this host's networks: {e}"))?;
     let networks = local_networks(&args.tun).map_err(|e| format!("this host's networks: {e}"))?;
 
     // Whether the clients on the list are counted: only if the config says
@@ -2133,17 +1851,12 @@ fn run() -> Result<(), String> {
     let counts = std::env::var("CLIENT_COUNTS").ok();
     let count_listed = plain(counts.as_deref()) == "on";
     if !matches!(plain(counts.as_deref()), "" | "on" | "off") {
-        eprintln!(
-            "fips-exitd: CLIENT_COUNTS is neither on nor off: the clients on the list are NOT counted"
-        );
+        eprintln!("fips-exitd: CLIENT_COUNTS is neither on nor off: the clients on the list are NOT counted");
     }
     // Whether accounts are made here: where access is sold, or where a
     // socket was asked for by name.
     let sells = plain(std::env::var("ACCESS").ok().as_deref()) == "paid";
-    let mut clients = Clients {
-        count_listed,
-        ..Clients::default()
-    };
+    let mut clients = Clients { count_listed, ..Clients::default() };
     match std::fs::read_to_string(&args.clients) {
         Ok(text) => clients.set_list(parse_list(&text), Instant::now()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -2161,9 +1874,7 @@ fn run() -> Result<(), String> {
         clients_path: args.clients,
         clients: RwLock::new(clients),
         counters: Counters::default(),
-        epoch: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos() as u64),
+        epoch: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_nanos() as u64),
         resolver: AtomicBool::new(false),
         accounts: sells || !args.control.is_empty(),
         networks: RwLock::new(networks),
@@ -2172,17 +1883,12 @@ fn run() -> Result<(), String> {
         let (state, tun) = (state.clone(), args.tun.clone());
         std::thread::spawn(move || {
             let e = watch_networks(&state, changes.as_raw_fd(), &tun);
-            eprintln!(
-                "fips-exitd: this host's networks: {e}; stopping, as nobody could say where a client may go"
-            );
+            eprintln!("fips-exitd: this host's networks: {e}; stopping, as nobody could say where a client may go");
             std::process::exit(1);
         });
     }
 
-    for (socket, proto) in [
-        (socket4.as_raw_fd(), PROTO_IPV4),
-        (socket6.as_raw_fd(), PROTO_IPV6),
-    ] {
+    for (socket, proto) in [(socket4.as_raw_fd(), PROTO_IPV4), (socket6.as_raw_fd(), PROTO_IPV6)] {
         let (state, tun) = (state.clone(), tun.as_raw_fd());
         std::thread::spawn(move || {
             let e = from_mesh(&state, socket, proto, tun);
@@ -2201,21 +1907,15 @@ fn run() -> Result<(), String> {
             // came in by another interface is from no client fips vouched
             // for ([`bind_to_device`]).
             let listening =
-                UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(local)), DNS_PORT))
-                    .and_then(|socket| {
-                        bind_to_device(socket.as_raw_fd(), &args.mesh_if)?;
-                        Ok(socket)
-                    });
+                UdpSocket::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(local)), DNS_PORT)).and_then(|socket| {
+                    bind_to_device(socket.as_raw_fd(), &args.mesh_if)?;
+                    Ok(socket)
+                });
             match listening {
                 Ok(socket) => {
-                    on_mesh.push(OwnedFd::from(
-                        socket.try_clone().map_err(|e| e.to_string())?,
-                    ));
+                    on_mesh.push(OwnedFd::from(socket.try_clone().map_err(|e| e.to_string())?));
                     let list: Vec<String> = upstreams.iter().map(|u| u.ip().to_string()).collect();
-                    eprintln!(
-                        "fips-exitd: DNS for clients on port {DNS_PORT}, forwarding to {}",
-                        list.join(", ")
-                    );
+                    eprintln!("fips-exitd: DNS for clients on port {DNS_PORT}, forwarding to {}", list.join(", "));
                     let state = state.clone();
                     state.resolver.store(true, Ordering::Relaxed);
                     std::thread::spawn(move || {
@@ -2271,10 +1971,7 @@ fn run() -> Result<(), String> {
             }
             // The clients are counted all the same; the counts are in
             // nobody's reach until the daemon is started again with a socket.
-            Err(e) => eprintln!(
-                "fips-exitd: NO SOCKET FOR {}: {control}: {e}",
-                what.to_uppercase()
-            ),
+            Err(e) => eprintln!("fips-exitd: NO SOCKET FOR {}: {control}: {e}", what.to_uppercase()),
         }
     }
     // The list, read again whenever a SIGHUP says so.
@@ -2296,7 +1993,7 @@ fn run() -> Result<(), String> {
             let mut last = (0, 0, 0, 0, 0, 0, 0, 0, 0);
             loop {
                 std::thread::sleep(Duration::from_secs(60));
-                // A member that waits for its inner IPv4 address has it
+                        // A member that waits for its inner IPv4 address has it
                 // within a minute of its becoming free.
                 if state.clients().waiting {
                     state.clients_mut().seat_all(Instant::now());
@@ -2324,12 +2021,7 @@ fn run() -> Result<(), String> {
             }
         });
     }
-    let e = from_tun(
-        &state,
-        tun.as_raw_fd(),
-        socket4.as_raw_fd(),
-        socket6.as_raw_fd(),
-    );
+    let e = from_tun(&state, tun.as_raw_fd(), socket4.as_raw_fd(), socket6.as_raw_fd());
     Err(format!("TUN: {e}"))
 }
 
@@ -2359,9 +2051,7 @@ mod tests {
     }
 
     fn clients() -> Clients {
-        Clients::parse(&format!(
-            "# clients\n{A} alice-phone\n\n{B}   # bob\nnot-an-address x\n2001:db8::1\n"
-        ))
+        Clients::parse(&format!("# clients\n{A} alice-phone\n\n{B}   # bob\nnot-an-address x\n2001:db8::1\n"))
     }
 
     fn v4(src: [u8; 4], dst: [u8; 4], len: usize) -> Vec<u8> {
@@ -2384,14 +2074,7 @@ mod tests {
 
     /// A route as the kernel tells it over netlink (`RTM_NEWROUTE`), with
     /// its destination, interface and, if it has one, gateway.
-    fn route(
-        to: &str,
-        len: u8,
-        protocol: u8,
-        route_type: u8,
-        oif: u32,
-        via: Option<&str>,
-    ) -> Vec<u8> {
+    fn route(to: &str, len: u8, protocol: u8, route_type: u8, oif: u32, via: Option<&str>) -> Vec<u8> {
         let bytes = |a: &str| match a.parse::<IpAddr>().unwrap() {
             IpAddr::V4(a) => (libc::AF_INET as u8, a.octets().to_vec()),
             IpAddr::V6(a) => (libc::AF_INET6 as u8, a.octets().to_vec()),
@@ -2450,25 +2133,11 @@ mod tests {
         dump.extend(route("10.9.0.0", 16, BOOT, UNICAST, wan, Some("5.6.7.9")));
         dump.extend(route("2001:db9::", 32, RA, UNICAST, wan, Some("fe80::1")));
         dump.extend(route("5.6.7.1", 32, KERNEL, libc::RTN_LOCAL, wan, None));
-        dump.extend(route(
-            "5.6.7.255",
-            32,
-            KERNEL,
-            libc::RTN_BROADCAST,
-            wan,
-            None,
-        ));
+        dump.extend(route("5.6.7.255", 32, KERNEL, libc::RTN_BROADCAST, wan, None));
         dump.extend(route("100.64.0.0", 10, KERNEL, UNICAST, tun, None));
         // Nor a VPN's split default, out of its interface without a
         // gateway: wg-quick's and OpenVPN's.
-        for (to, len) in [
-            ("0.0.0.0", 1),
-            ("128.0.0.0", 1),
-            ("::", 1),
-            ("8000::", 1),
-            ("::", 3),
-            ("2000::", 4),
-        ] {
+        for (to, len) in [("0.0.0.0", 1), ("128.0.0.0", 1), ("::", 1), ("8000::", 1), ("::", 3), ("2000::", 4)] {
             dump.extend(route(to, len, BOOT, UNICAST, vpn, None));
         }
         dump.extend(route("192.0.2.0", 24, STATIC, UNICAST, wan, None));
@@ -2477,10 +2146,7 @@ mod tests {
         let half = route("5.6.7.0", 24, KERNEL, UNICAST, wan, None).len();
         assert!(!on_link(&dump[..half], tun, &mut networks).unwrap());
         assert!(on_link(&[&dump[half..], &done()[..]].concat(), tun, &mut networks).unwrap());
-        assert_eq!(
-            networks.and_sites().tidy().to_string(),
-            "5.6.7.0/24, 2a02:8100:1::/56, 2a02:8100:3::/56"
-        );
+        assert_eq!(networks.and_sites().tidy().to_string(), "5.6.7.0/24, 2a02:8100:1::/56, 2a02:8100:3::/56");
         // What the kernel would not send stops the daemon, rather than
         // leaving a network out.
         let mut cut = route("5.6.7.0", 24, KERNEL, UNICAST, wan, None);
@@ -2504,38 +2170,19 @@ mod tests {
         networks.add_v6(u128::from_be_bytes(addr("2a02:8100:1::")), 64);
         let networks = networks.tidy();
         // Each once, and none that another holds.
-        assert_eq!(
-            networks.to_string(),
-            "5.6.7.0/24, 8.8.8.1/32, 2a02:8100:1::/64"
-        );
+        assert_eq!(networks.to_string(), "5.6.7.0/24, 8.8.8.1/32, 2a02:8100:1::/64");
         let me = addr(A);
-        for (to, held) in [
-            ([5, 6, 7, 50], true),
-            ([8, 8, 8, 1], true),
-            ([8, 8, 8, 2], false),
-            ([5, 6, 8, 1], false),
-        ] {
-            assert_eq!(
-                networks.holds(&v4([100, 81, 34, 51], to, 40)),
-                held,
-                "{to:?}"
-            );
+        for (to, held) in [([5, 6, 7, 50], true), ([8, 8, 8, 1], true), ([8, 8, 8, 2], false), ([5, 6, 8, 1], false)] {
+            assert_eq!(networks.holds(&v4([100, 81, 34, 51], to, 40)), held, "{to:?}");
         }
-        for (to, held) in [
-            ("2a02:8100:1::50", true),
-            ("2a02:8100:1:1::50", false),
-            ("2001:4860::1", false),
-        ] {
+        for (to, held) in [("2a02:8100:1::50", true), ("2a02:8100:1:1::50", false), ("2001:4860::1", false)] {
             assert_eq!(networks.holds(&v6(me, addr(to), 60)), held, "{to}");
         }
         // A global network's site: the router's other networks, the guest
         // Wi-Fi's, the cameras'. Not the next site, nor around a network
         // that is not global (unique-local, link-local), nor around an
         // address alone, nor in IPv4.
-        let mut networks = Networks {
-            v4: networks.v4.clone(),
-            v6: vec![],
-        };
+        let mut networks = Networks { v4: networks.v4.clone(), v6: vec![] };
         networks.add_v6(u128::from_be_bytes(addr("2a02:8100:1::1")), 64);
         networks.add_v6(u128::from_be_bytes(addr("fd12:3456:789a::1")), 64);
         networks.add_v6(u128::from_be_bytes(addr("fe80::1")), 64);
@@ -2569,10 +2216,7 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert_eq!(c.by_v4.get(&[100, 0x51, 0x22, 0x33]), Some(&addr(A)));
         // The same list as it is read at a reload.
-        assert_eq!(
-            parse_list(&format!("{A}\n{A} again\nnot-an-address\n")),
-            vec![addr(A)]
-        );
+        assert_eq!(parse_list(&format!("{A}\n{A} again\nnot-an-address\n")), vec![addr(A)]);
     }
 
     /// The same vectors as fips2go's `exit::tests` and its exit container's
@@ -2612,86 +2256,34 @@ mod tests {
         let internet4 = [1, 1, 1, 1];
         let internet6 = [0x20; 16];
         // Its own addresses, the family the outer header names.
-        assert!(
-            c.admits(PROTO_IPV4, &a, &v4(inner_ipv4(&a), internet4, 60))
-                .carried()
-                .is_some()
-        );
-        assert!(
-            c.admits(PROTO_IPV6, &a, &v6(a, internet6, 60))
-                .carried()
-                .is_some()
-        );
+        assert!(c.admits(PROTO_IPV4, &a, &v4(inner_ipv4(&a), internet4, 60)).carried().is_some());
+        assert!(c.admits(PROTO_IPV6, &a, &v6(a, internet6, 60)).carried().is_some());
         // Another client's address, in either family.
-        assert!(
-            c.admits(PROTO_IPV4, &a, &v4(inner_ipv4(&b), internet4, 60))
-                .carried()
-                .is_none()
-        );
-        assert!(
-            c.admits(PROTO_IPV6, &a, &v6(b, internet6, 60))
-                .carried()
-                .is_none()
-        );
+        assert!(c.admits(PROTO_IPV4, &a, &v4(inner_ipv4(&b), internet4, 60)).carried().is_none());
+        assert!(c.admits(PROTO_IPV6, &a, &v6(b, internet6, 60)).carried().is_none());
         // An address that is nobody's.
-        assert!(
-            c.admits(PROTO_IPV4, &a, &v4([192, 168, 1, 5], internet4, 60))
-                .carried()
-                .is_none()
-        );
+        assert!(c.admits(PROTO_IPV4, &a, &v4([192, 168, 1, 5], internet4, 60)).carried().is_none());
         // The wrong family for the next-header, and a length that lies.
-        assert!(
-            c.admits(PROTO_IPV6, &a, &v4(inner_ipv4(&a), internet4, 60))
-                .carried()
-                .is_none()
-        );
-        assert!(
-            c.admits(PROTO_IPV4, &a, &v6(a, internet6, 60))
-                .carried()
-                .is_none()
-        );
+        assert!(c.admits(PROTO_IPV6, &a, &v4(inner_ipv4(&a), internet4, 60)).carried().is_none());
+        assert!(c.admits(PROTO_IPV4, &a, &v6(a, internet6, 60)).carried().is_none());
         let mut short = v4(inner_ipv4(&a), internet4, 60);
         short.truncate(40);
         assert!(c.admits(PROTO_IPV4, &a, &short).carried().is_none());
         // A node that is not a client, even with a plausible packet.
         let stranger = addr("fd77::7");
-        assert!(
-            c.admits(
-                PROTO_IPV4,
-                &stranger,
-                &v4(inner_ipv4(&stranger), internet4, 60)
-            )
-            .carried()
-            .is_none()
-        );
-        assert!(
-            c.admits(PROTO_IPV6, &stranger, &v6(stranger, internet6, 60))
-                .carried()
-                .is_none()
-        );
+        assert!(c.admits(PROTO_IPV4, &stranger, &v4(inner_ipv4(&stranger), internet4, 60)).carried().is_none());
+        assert!(c.admits(PROTO_IPV6, &stranger, &v6(stranger, internet6, 60)).carried().is_none());
     }
 
     #[test]
     fn a_reply_goes_to_the_client_its_destination_belongs_to() {
         let c = clients();
         let (a, b) = (addr(A), addr(B));
-        assert_eq!(
-            c.route(&v4([1, 1, 1, 1], inner_ipv4(&b), 60)).carried(),
-            Some((PROTO_IPV4, b))
-        );
-        assert_eq!(
-            c.route(&v6([0x20; 16], a, 60)).carried(),
-            Some((PROTO_IPV6, a))
-        );
+        assert_eq!(c.route(&v4([1, 1, 1, 1], inner_ipv4(&b), 60)).carried(), Some((PROTO_IPV4, b)));
+        assert_eq!(c.route(&v6([0x20; 16], a, 60)).carried(), Some((PROTO_IPV6, a)));
         // Nobody's address, too short, not IP.
-        assert_eq!(
-            c.route(&v4([1, 1, 1, 1], [100, 64, 9, 9], 60)).carried(),
-            None
-        );
-        assert_eq!(
-            c.route(&v6([0x20; 16], addr("fd77::7"), 60)).carried(),
-            None
-        );
+        assert_eq!(c.route(&v4([1, 1, 1, 1], [100, 64, 9, 9], 60)).carried(), None);
+        assert_eq!(c.route(&v6([0x20; 16], addr("fd77::7"), 60)).carried(), None);
         assert_eq!(c.route(&[0x45; 10]).carried(), None);
         assert_eq!(c.route(&[]).carried(), None);
     }
@@ -2752,18 +2344,9 @@ mod tests {
         // Not a client at all.
         assert!(!send(&c, m, 100));
         // A member of an account with nothing granted: known, and not carried.
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 0 0 0 {C}")),
-            format!("ok {C}=v4\n")
-        );
-        assert!(matches!(
-            c.admits(PROTO_IPV6, &m, &v6(m, [0x20; 16], 100)),
-            Verdict::Exhausted
-        ));
-        assert!(matches!(
-            c.route(&v6([0x20; 16], m, 100)),
-            Verdict::Exhausted
-        ));
+        assert_eq!(ctl(&mut c, &format!("put pkg 0 0 0 {C}")), format!("ok {C}=v4\n"));
+        assert!(matches!(c.admits(PROTO_IPV6, &m, &v6(m, [0x20; 16], 100)), Verdict::Exhausted));
+        assert!(matches!(c.route(&v6([0x20; 16], m, 100)), Verdict::Exhausted));
         assert!(!c.resolves_for(&m), "no names for an account without bytes");
         // Granted 250 bytes: 100 out, 100 back, and the packet that crosses
         // the line is the last one carried, in either direction.
@@ -2771,31 +2354,18 @@ mod tests {
         assert!(c.resolves_for(&m));
         assert!(send(&c, m, 100));
         assert!(reply_to(&c, m, 100));
-        assert!(
-            send(&c, m, 100),
-            "200 of 250 used: the next packet is carried"
-        );
+        assert!(send(&c, m, 100), "200 of 250 used: the next packet is carried");
         assert!(!send(&c, m, 100), "300 of 250 used");
         assert!(!reply_to(&c, m, 100));
         assert!(!c.resolves_for(&m));
-        assert_eq!(
-            ctl(&mut c, "usage pkg"),
-            "account pkg 250 200 100 0\nok 1\n"
-        );
+        assert_eq!(ctl(&mut c, "usage pkg"), "account pkg 250 200 100 0\nok 1\n");
         // More is granted: it is carried again, from where it stood.
         assert_eq!(ctl(&mut c, "grant pkg 1000"), "ok\n");
         assert!(send(&c, m, 100));
         assert_eq!(ctl(&mut c, "usage"), "account pkg 1000 300 100 0\nok 1\n");
         // IPv4 too, from its own derived address.
-        assert!(
-            c.admits(PROTO_IPV4, &m, &v4(inner_ipv4(&m), [1, 1, 1, 1], 60))
-                .carried()
-                .is_some()
-        );
-        assert_eq!(
-            c.route(&v4([1, 1, 1, 1], inner_ipv4(&m), 60)).carried(),
-            Some((PROTO_IPV4, m))
-        );
+        assert!(c.admits(PROTO_IPV4, &m, &v4(inner_ipv4(&m), [1, 1, 1, 1], 60)).carried().is_some());
+        assert_eq!(c.route(&v4([1, 1, 1, 1], inner_ipv4(&m), 60)).carried(), Some((PROTO_IPV4, m)));
         // A client on the operator's list is carried and never counted.
         assert!(send(&c, addr(A), 1280));
         assert_eq!(ctl(&mut c, "usage"), "account pkg 1000 300 100 0\nok 1\n");
@@ -2804,41 +2374,22 @@ mod tests {
     #[test]
     fn members_of_one_account_share_its_bytes() {
         let mut c = Clients::default();
-        assert_eq!(
-            ctl(&mut c, &format!("put shared 300 0 0 {C},{D}")),
-            format!("ok {C}=v4 {D}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("put shared 300 0 0 {C},{D}")), format!("ok {C}=v4 {D}=v4\n"));
         assert!(send(&c, addr(C), 200));
         assert!(send(&c, addr(D), 200), "200 of 300 used: carried");
         assert!(!send(&c, addr(C), 60), "what one used the other has not");
         assert!(!send(&c, addr(D), 60));
         // An address is in one account.
-        assert_eq!(
-            ctl(&mut c, &format!("put other 100 0 0 {D}")),
-            format!("err elsewhere {D}\n")
-        );
-        assert_eq!(
-            ctl(&mut c, "usage other"),
-            "err no-account\n",
-            "a refused put makes nothing"
-        );
+        assert_eq!(ctl(&mut c, &format!("put other 100 0 0 {D}")), format!("err elsewhere {D}\n"));
+        assert_eq!(ctl(&mut c, "usage other"), "err no-account\n", "a refused put makes nothing");
         // Taken out of the first, it can join the second, and is carried on that one's bytes.
-        assert_eq!(
-            ctl(&mut c, &format!("members shared {C}")),
-            format!("ok {C}=v4\n")
-        );
-        assert_eq!(
-            ctl(&mut c, &format!("put other 100 0 0 {D}")),
-            format!("ok {D}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("members shared {C}")), format!("ok {C}=v4\n"));
+        assert_eq!(ctl(&mut c, &format!("put other 100 0 0 {D}")), format!("ok {D}=v4\n"));
         assert!(send(&c, addr(D), 60));
         assert!(!send(&c, addr(C), 60));
         // Dropped: its member is nobody.
         assert_eq!(ctl(&mut c, "drop other"), "ok\n");
-        assert!(matches!(
-            c.admits(PROTO_IPV6, &addr(D), &v6(addr(D), [0x20; 16], 60)),
-            Verdict::Refused
-        ));
+        assert!(matches!(c.admits(PROTO_IPV6, &addr(D), &v6(addr(D), [0x20; 16], 60)), Verdict::Refused));
         assert_eq!(ctl(&mut c, "drop other"), "err no-account\n");
     }
 
@@ -2866,35 +2417,17 @@ mod tests {
         let mut c = Clients::default();
         let m = addr(C);
         let (past, future) = (unix_now() - 1, unix_now() + 3600);
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 1000 0 0 {C}")),
-            format!("ok {C}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("put pkg 1000 0 0 {C}")), format!("ok {C}=v4\n"));
         assert!(send(&c, m, 100), "no end");
         assert_eq!(ctl(&mut c, &format!("until pkg {future}")), "ok\n");
-        assert!(
-            send(&c, m, 100) && reply_to(&c, m, 100) && c.resolves_for(&m),
-            "before its end"
-        );
-        assert_eq!(
-            ctl(&mut c, "usage"),
-            format!("account pkg 1000 200 100 {future}\nok 1\n")
-        );
+        assert!(send(&c, m, 100) && reply_to(&c, m, 100) && c.resolves_for(&m), "before its end");
+        assert_eq!(ctl(&mut c, "usage"), format!("account pkg 1000 200 100 {future}\nok 1\n"));
         // Over: not for packets either way, and not for names. Its bytes are as they were.
         assert_eq!(ctl(&mut c, &format!("until pkg {past}")), "ok\n");
-        assert!(matches!(
-            c.admits(PROTO_IPV6, &m, &v6(m, [0x20; 16], 100)),
-            Verdict::Exhausted
-        ));
-        assert!(matches!(
-            c.route(&v6([0x20; 16], m, 100)),
-            Verdict::Exhausted
-        ));
+        assert!(matches!(c.admits(PROTO_IPV6, &m, &v6(m, [0x20; 16], 100)), Verdict::Exhausted));
+        assert!(matches!(c.route(&v6([0x20; 16], m, 100)), Verdict::Exhausted));
         assert!(!c.resolves_for(&m));
-        assert_eq!(
-            ctl(&mut c, "usage"),
-            format!("account pkg 1000 200 100 {past}\nok 1\n")
-        );
+        assert_eq!(ctl(&mut c, "usage"), format!("account pkg 1000 200 100 {past}\nok 1\n"));
         // At the second it ends, it has ended.
         let now = unix_now();
         assert_eq!(ctl(&mut c, &format!("until pkg {now}")), "ok\n");
@@ -2912,20 +2445,11 @@ mod tests {
         // whose time is over is not carried for a moment in between, and a
         // put without an end leaves the end as it is.
         let mut c = Clients::default();
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 1000 0 0 {C} {past}")),
-            format!("ok {C}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("put pkg 1000 0 0 {C} {past}")), format!("ok {C}=v4\n"));
         assert!(!send(&c, m, 100));
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 1000 0 0 {C}")),
-            format!("ok {C}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("put pkg 1000 0 0 {C}")), format!("ok {C}=v4\n"));
         assert!(!send(&c, m, 100));
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 1000 0 0 {C} {future}")),
-            format!("ok {C}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("put pkg 1000 0 0 {C} {future}")), format!("ok {C}=v4\n"));
         assert!(send(&c, m, 100));
         // On an account that is there, a put takes nothing back: the one
         // that made it, arriving again after the end was extended, does not
@@ -2933,48 +2457,17 @@ mod tests {
         // to an account that has none.
         let end_of = |c: &mut Clients| {
             let usage = ctl(c, "usage pkg");
-            usage
-                .lines()
-                .next()
-                .unwrap()
-                .rsplit(' ')
-                .next()
-                .unwrap()
-                .to_string()
+            usage.lines().next().unwrap().rsplit(' ').next().unwrap().to_string()
         };
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 1000 0 0 {C} {past}")),
-            format!("ok {C}=v4\n")
-        );
-        assert_eq!(
-            end_of(&mut c),
-            future.to_string(),
-            "an earlier end in a put"
-        );
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 1000 0 0 {C} 0")),
-            format!("ok {C}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("put pkg 1000 0 0 {C} {past}")), format!("ok {C}=v4\n"));
+        assert_eq!(end_of(&mut c), future.to_string(), "an earlier end in a put");
+        assert_eq!(ctl(&mut c, &format!("put pkg 1000 0 0 {C} 0")), format!("ok {C}=v4\n"));
         assert_eq!(end_of(&mut c), future.to_string(), "no end in a put");
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 1000 0 0 {C} {}", future + 60)),
-            format!("ok {C}=v4\n")
-        );
-        assert_eq!(
-            end_of(&mut c),
-            (future + 60).to_string(),
-            "a later end in a put"
-        );
+        assert_eq!(ctl(&mut c, &format!("put pkg 1000 0 0 {C} {}", future + 60)), format!("ok {C}=v4\n"));
+        assert_eq!(end_of(&mut c), (future + 60).to_string(), "a later end in a put");
         assert_eq!(ctl(&mut c, "until pkg 0"), "ok\n");
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 1000 0 0 {C} {past}")),
-            format!("ok {C}=v4\n")
-        );
-        assert_eq!(
-            end_of(&mut c),
-            "0",
-            "an end in a put for an account that has none"
-        );
+        assert_eq!(ctl(&mut c, &format!("put pkg 1000 0 0 {C} {past}")), format!("ok {C}=v4\n"));
+        assert_eq!(end_of(&mut c), "0", "an end in a put for an account that has none");
         assert!(send(&c, m, 100));
         assert_eq!(ctl(&mut c, &format!("until pkg {future}")), "ok\n");
         // A member on the operator's list is not the account's concern.
@@ -2992,51 +2485,27 @@ mod tests {
         // Not asked: carried, and nothing is kept.
         let mut c = clients();
         assert!(send(&c, a, 100) && reply_to(&c, a, 300));
-        assert!(matches!(
-            c.admits(PROTO_IPV6, &a, &v6(a, [0x20; 16], 60)),
-            Verdict::Carry((), None)
-        ));
+        assert!(matches!(c.admits(PROTO_IPV6, &a, &v6(a, [0x20; 16], 60)), Verdict::Carry((), None)));
         assert_eq!(ctl(&mut c, "clients"), "ok 0\n");
         assert!(ctl(&mut c, "stat").ends_with(" counts=0\n"));
         // Asked: bytes each way, per client, in the order of their addresses.
-        let mut c = Clients {
-            count_listed: true,
-            ..Clients::default()
-        };
+        let mut c = Clients { count_listed: true, ..Clients::default() };
         c.set_list(parse_list(&format!("{B}\n{A}\n")), Instant::now());
         assert!(ctl(&mut c, "stat").ends_with(" counts=1\n"));
-        assert_eq!(
-            ctl(&mut c, "clients"),
-            format!("client {A} 0 0\nclient {B} 0 0\nok 2\n")
-        );
+        assert_eq!(ctl(&mut c, "clients"), format!("client {A} 0 0\nclient {B} 0 0\nok 2\n"));
         assert!(send(&c, a, 100) && send(&c, a, 60) && reply_to(&c, a, 300) && send(&c, b, 40));
-        assert_eq!(
-            ctl(&mut c, "clients"),
-            format!("client {A} 160 300\nclient {B} 40 0\nok 2\n")
-        );
+        assert_eq!(ctl(&mut c, "clients"), format!("client {A} 160 300\nclient {B} 40 0\nok 2\n"));
         // The list is read again: who stays keeps its count, who is new
         // starts one, and who is gone leaves nothing, also when it comes back.
         c.set_list(parse_list(&format!("{A}\n{C}\n")), Instant::now());
-        assert_eq!(
-            ctl(&mut c, "clients"),
-            format!("client {A} 160 300\nclient {C} 0 0\nok 2\n")
-        );
+        assert_eq!(ctl(&mut c, "clients"), format!("client {A} 160 300\nclient {C} 0 0\nok 2\n"));
         c.set_list(parse_list(&format!("{A}\n{B}\n")), Instant::now());
-        assert_eq!(
-            ctl(&mut c, "clients"),
-            format!("client {A} 160 300\nclient {B} 0 0\nok 2\n")
-        );
+        assert_eq!(ctl(&mut c, "clients"), format!("client {A} 160 300\nclient {B} 0 0\nok 2\n"));
         // A listed client that is a member too is counted as a client, and
         // its account not at all; a member is no client here.
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 1000 0 0 {A},{D}")),
-            format!("ok {A}=static {D}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("put pkg 1000 0 0 {A},{D}")), format!("ok {A}=static {D}=v4\n"));
         assert!(send(&c, a, 40) && send(&c, addr(D), 70));
-        assert_eq!(
-            ctl(&mut c, "clients"),
-            format!("client {A} 200 300\nclient {B} 0 0\nok 2\n")
-        );
+        assert_eq!(ctl(&mut c, "clients"), format!("client {A} 200 300\nclient {B} 0 0\nok 2\n"));
         assert_eq!(ctl(&mut c, "usage"), "account pkg 1000 70 0 0\nok 1\n");
     }
 
@@ -3046,10 +2515,7 @@ mod tests {
     fn no_accounts_where_nothing_is_sold() {
         let state = State {
             clients_path: String::new(),
-            clients: RwLock::new(Clients {
-                count_listed: true,
-                ..Clients::default()
-            }),
+            clients: RwLock::new(Clients { count_listed: true, ..Clients::default() }),
             counters: Counters::default(),
             epoch: 1,
             resolver: AtomicBool::new(true),
@@ -3057,24 +2523,15 @@ mod tests {
             networks: RwLock::default(),
         };
         let say = |line: &str| control_reply(&state, line.as_bytes(), Instant::now());
-        for line in [
-            format!("put pkg 1000 0 0 {C}"),
-            "grant pkg 5".into(),
-            "until pkg 0".into(),
-            format!("members pkg {C}"),
-            "drop pkg".into(),
-        ] {
+        for line in [format!("put pkg 1000 0 0 {C}"), "grant pkg 5".into(), "until pkg 0".into(),
+                     format!("members pkg {C}"), "drop pkg".into()] {
             assert_eq!(say(&line), "err no-accounts-here\n", "{line}");
         }
         assert_eq!(say("usage"), "ok 0\n");
         assert_eq!(say("clients"), "ok 0\n");
         assert_eq!(say(&format!("check {C}")), "ok free v4\n");
         assert_eq!(say("stat"), "ok epoch=1 accounts=0 resolver=1 counts=1\n");
-        assert_eq!(
-            say("nonsense"),
-            "err command\n",
-            "what is no command is still said to be none"
-        );
+        assert_eq!(say("nonsense"), "err command\n", "what is no command is still said to be none");
         assert!(!state.clients().resolves_for(&addr(C)));
     }
 
@@ -3082,10 +2539,7 @@ mod tests {
     fn the_operators_list_wins_over_a_member() {
         let mut c = clients();
         // A is on the list: as a member it is carried as before, and not counted.
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 0 0 0 {A},{C}")),
-            format!("ok {A}=static {C}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("put pkg 0 0 0 {A},{C}")), format!("ok {A}=static {C}=v4\n"));
         assert!(send(&c, addr(A), 100));
         assert!(!send(&c, addr(C), 100));
         assert_eq!(ctl(&mut c, "usage"), "account pkg 0 0 0 0\nok 1\n");
@@ -3097,18 +2551,11 @@ mod tests {
         assert_eq!(inner_ipv4(&addr(rival)), inner_ipv4(&addr(C)));
         c.set_list(parse_list(&format!("{B}\n{rival}\n")), Instant::now());
         assert_eq!(c.len(), 2);
-        assert!(
-            !send(&c, addr(A), 100),
-            "a member now, of an account without bytes"
-        );
+        assert!(!send(&c, addr(A), 100), "a member now, of an account without bytes");
         assert_eq!(ctl(&mut c, "grant pkg 10000"), "ok\n");
         assert!(send(&c, addr(A), 100));
         assert_eq!(ctl(&mut c, &format!("check {C}")), "ok member pkg no4\n");
-        assert_eq!(
-            c.route(&v4([1, 1, 1, 1], inner_ipv4(&addr(C)), 60))
-                .carried(),
-            Some((PROTO_IPV4, addr(rival)))
-        );
+        assert_eq!(c.route(&v4([1, 1, 1, 1], inner_ipv4(&addr(C)), 60)).carried(), Some((PROTO_IPV4, addr(rival))));
         assert_eq!(ctl(&mut c, "usage"), "account pkg 10000 100 0 0\nok 1\n");
     }
 
@@ -3120,29 +2567,17 @@ mod tests {
         let (first, second) = (addr(C), addr("fd95:aaaa::9"));
         assert_eq!(inner_ipv4(&first), inner_ipv4(&second));
         assert_eq!(ctl(&mut c, &format!("check {C}")), "ok free v4\n");
-        assert_eq!(
-            ctl(&mut c, &format!("put one 10000 0 0 {C}")),
-            format!("ok {C}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("put one 10000 0 0 {C}")), format!("ok {C}=v4\n"));
         assert_eq!(ctl(&mut c, "check fd95:aaaa::9"), "ok free no4\n");
-        assert_eq!(
-            ctl(&mut c, "put two 10000 0 0 fd95:aaaa::9"),
-            "ok fd95:aaaa::9=no4\n"
-        );
+        assert_eq!(ctl(&mut c, "put two 10000 0 0 fd95:aaaa::9"), "ok fd95:aaaa::9=no4\n");
         // IPv6 for both, each as itself.
         assert!(send(&c, first, 60));
         assert!(send(&c, second, 60));
         // IPv4 from the address both derive: the holder's packet only.
         let packet = v4(inner_ipv4(&first), [1, 1, 1, 1], 60);
         assert!(c.admits(PROTO_IPV4, &first, &packet).carried().is_some());
-        assert!(matches!(
-            c.admits(PROTO_IPV4, &second, &packet),
-            Verdict::Refused
-        ));
-        assert_eq!(
-            c.route(&v4([1, 1, 1, 1], inner_ipv4(&first), 60)).carried(),
-            Some((PROTO_IPV4, first))
-        );
+        assert!(matches!(c.admits(PROTO_IPV4, &second, &packet), Verdict::Refused));
+        assert_eq!(c.route(&v4([1, 1, 1, 1], inner_ipv4(&first), 60)).carried(), Some((PROTO_IPV4, first)));
     }
 
     /// An inner IPv4 address that was given up is its last holder's alone
@@ -3152,45 +2587,26 @@ mod tests {
         let mut c = Clients::default();
         let t0 = Instant::now();
         let rival = "fd95:aaaa::9";
-        assert_eq!(
-            at(&mut c, &format!("put one 100 0 0 {C}"), t0),
-            format!("ok {C}=v4\n")
-        );
+        assert_eq!(at(&mut c, &format!("put one 100 0 0 {C}"), t0), format!("ok {C}=v4\n"));
         assert_eq!(at(&mut c, "drop one", t0), "ok\n");
         assert_eq!(at(&mut c, &format!("check {rival}"), t0), "ok free no4\n");
-        assert_eq!(
-            at(&mut c, &format!("put two 100 0 0 {rival}"), t0),
-            format!("ok {rival}=no4\n")
-        );
+        assert_eq!(at(&mut c, &format!("put two 100 0 0 {rival}"), t0), format!("ok {rival}=no4\n"));
         // The last holder may have it back at once.
         assert_eq!(at(&mut c, &format!("check {C}"), t0), "ok free v4\n");
         assert!(c.waiting);
         // Seated again before the wait is over: still without it.
         c.seat_all(t0 + HOLD_DOWN - Duration::from_secs(1));
-        assert_eq!(
-            at(&mut c, &format!("check {rival}"), t0),
-            "ok member two no4\n"
-        );
+        assert_eq!(at(&mut c, &format!("check {rival}"), t0), "ok member two no4\n");
         assert!(c.waiting);
         // After the wait the other gets it, without anyone asking: the
         // daemon seats those who wait once a minute.
         let later = t0 + HOLD_DOWN + Duration::from_secs(1);
         c.seat_all(later);
-        assert_eq!(
-            at(&mut c, &format!("check {rival}"), later),
-            "ok member two v4\n"
-        );
+        assert_eq!(at(&mut c, &format!("check {rival}"), later), "ok member two v4\n");
         assert!(!c.waiting && c.held.is_empty());
         let packet = v4(inner_ipv4(&addr(rival)), [1, 1, 1, 1], 60);
-        assert!(
-            c.admits(PROTO_IPV4, &addr(rival), &packet)
-                .carried()
-                .is_some()
-        );
-        assert_eq!(
-            at(&mut c, &format!("put one 100 0 0 {C}"), later),
-            format!("ok {C}=no4\n")
-        );
+        assert!(c.admits(PROTO_IPV4, &addr(rival), &packet).carried().is_some());
+        assert_eq!(at(&mut c, &format!("put one 100 0 0 {C}"), later), format!("ok {C}=no4\n"));
         assert!(c.waiting);
     }
 
@@ -3204,30 +2620,15 @@ mod tests {
         let mut c = Clients::default();
         let t0 = Instant::now();
         c.set_list(vec![listed], t0);
-        assert_eq!(
-            at(&mut c, &format!("put pkg 1000 0 0 {C}"), t0),
-            format!("ok {C}=no4\n")
-        );
+        assert_eq!(at(&mut c, &format!("put pkg 1000 0 0 {C}"), t0), format!("ok {C}=no4\n"));
         c.set_list(Vec::new(), t0);
-        assert_eq!(
-            at(&mut c, &format!("check {C}"), t0),
-            "ok member pkg no4\n",
-            "the wait for the removed client"
-        );
+        assert_eq!(at(&mut c, &format!("check {C}"), t0), "ok member pkg no4\n", "the wait for the removed client");
         c.seat_all(t0 + HOLD_DOWN + Duration::from_secs(1));
         assert_eq!(at(&mut c, &format!("check {C}"), t0), "ok member pkg v4\n");
-        assert_eq!(
-            c.route(&v4([1, 1, 1, 1], inner_ipv4(&member), 60))
-                .carried(),
-            Some((PROTO_IPV4, member))
-        );
+        assert_eq!(c.route(&v4([1, 1, 1, 1], inner_ipv4(&member), 60)).carried(), Some((PROTO_IPV4, member)));
         // Back on the list: the operator's client has the address at once.
         c.set_list(vec![listed], t0 + HOLD_DOWN + Duration::from_secs(2));
-        assert_eq!(
-            c.route(&v4([1, 1, 1, 1], inner_ipv4(&member), 60))
-                .carried(),
-            Some((PROTO_IPV4, listed))
-        );
+        assert_eq!(c.route(&v4([1, 1, 1, 1], inner_ipv4(&member), 60)).carried(), Some((PROTO_IPV4, listed)));
         assert_eq!(at(&mut c, &format!("check {C}"), t0), "ok member pkg no4\n");
         assert!(c.waiting);
     }
@@ -3235,10 +2636,7 @@ mod tests {
     #[test]
     fn a_reload_of_the_list_leaves_the_accounts() {
         let mut c = clients();
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 500 0 0 {C}")),
-            format!("ok {C}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("put pkg 500 0 0 {C}")), format!("ok {C}=v4\n"));
         assert!(send(&c, addr(C), 100));
         for list in [format!("{A}\n"), String::new(), format!("{A}\n{B}\n")] {
             c.set_list(parse_list(&list), Instant::now());
@@ -3251,40 +2649,16 @@ mod tests {
     #[test]
     fn the_limits_on_accounts_and_members_hold() {
         let mut c = Clients::default();
-        let many: Vec<String> = (0..=MAX_MEMBERS)
-            .map(|i| format!("fd00:{i:x}::1"))
-            .collect();
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 1 0 0 {}", many.join(","))),
-            "err too-many-members\n"
-        );
-        assert!(
-            ctl(
-                &mut c,
-                &format!("put pkg 1 0 0 {}", many[..MAX_MEMBERS].join(","))
-            )
-            .starts_with("ok ")
-        );
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 1 0 0 {C},{C}")),
-            "err duplicate\n"
-        );
+        let many: Vec<String> = (0..=MAX_MEMBERS).map(|i| format!("fd00:{i:x}::1")).collect();
+        assert_eq!(ctl(&mut c, &format!("put pkg 1 0 0 {}", many.join(","))), "err too-many-members\n");
+        assert!(ctl(&mut c, &format!("put pkg 1 0 0 {}", many[..MAX_MEMBERS].join(","))).starts_with("ok "));
+        assert_eq!(ctl(&mut c, &format!("put pkg 1 0 0 {C},{C}")), "err duplicate\n");
         for i in 1..MAX_ACCOUNTS {
             assert_eq!(ctl(&mut c, &format!("put a{i} 1 0 0 -")), "ok\n");
         }
-        assert_eq!(
-            ctl(&mut c, "put one-too-many 1 0 0 -"),
-            "err too-many-accounts\n"
-        );
-        assert_eq!(
-            ctl(&mut c, "put a1 2 0 0 -"),
-            "ok\n",
-            "an account that exists can still be put"
-        );
-        assert_eq!(
-            ctl(&mut c, "stat"),
-            format!("ok epoch=7 accounts={MAX_ACCOUNTS} resolver=1 counts=0\n")
-        );
+        assert_eq!(ctl(&mut c, "put one-too-many 1 0 0 -"), "err too-many-accounts\n");
+        assert_eq!(ctl(&mut c, "put a1 2 0 0 -"), "ok\n", "an account that exists can still be put");
+        assert_eq!(ctl(&mut c, "stat"), format!("ok epoch=7 accounts={MAX_ACCOUNTS} resolver=1 counts=0\n"));
     }
 
     #[test]
@@ -3301,32 +2675,13 @@ mod tests {
         );
         assert_eq!(
             parse_command(b"put x 1 0 0 - 1800000000"),
-            Ok(Command::Put {
-                name: "x".into(),
-                numbers: [1, 0, 0],
-                members: vec![],
-                until: Some(1_800_000_000)
-            })
+            Ok(Command::Put { name: "x".into(), numbers: [1, 0, 0], members: vec![], until: Some(1_800_000_000) })
         );
-        assert_eq!(
-            parse_command(b"until x 0"),
-            Ok(Command::Until {
-                name: "x".into(),
-                until: 0
-            })
-        );
+        assert_eq!(parse_command(b"until x 0"), Ok(Command::Until { name: "x".into(), until: 0 }));
         assert_eq!(parse_command(b"  stat  "), Ok(Command::Stat));
         assert_eq!(parse_command(b"usage"), Ok(Command::Usage { name: None }));
-        assert_eq!(
-            parse_command(b"members x -"),
-            Ok(Command::Members {
-                name: "x".into(),
-                members: vec![]
-            })
-        );
-        let bad = |line: &[u8], why: &str| {
-            assert_eq!(parse_command(line), Err(why.to_string()), "{:?}", line)
-        };
+        assert_eq!(parse_command(b"members x -"), Ok(Command::Members { name: "x".into(), members: vec![] }));
+        let bad = |line: &[u8], why: &str| assert_eq!(parse_command(line), Err(why.to_string()), "{:?}", line);
         bad(b"", "syntax");
         bad(b"   ", "syntax");
         bad(b"stat\t", "syntax");
@@ -3359,10 +2714,7 @@ mod tests {
         bad(b"grant pkg 0x10", "number");
         bad(b"grant pkg 18446744073709551615", "number");
         bad(b"grant pkg 99999999999999999999999", "number");
-        bad(
-            format!("grant pkg {}", MAX_NUMBER as u128 + 1).as_bytes(),
-            "number",
-        );
+        bad(format!("grant pkg {}", MAX_NUMBER as u128 + 1).as_bytes(), "number");
         assert!(parse_command(format!("grant pkg {MAX_NUMBER}").as_bytes()).is_ok());
         bad(b"check 2001:db8::1", "address");
         bad(b"check fd11::1%eth0", "address");
@@ -3377,27 +2729,11 @@ mod tests {
     #[test]
     fn no_line_makes_the_parser_panic_or_the_table_change() {
         let mut c = Clients::default();
-        assert_eq!(
-            ctl(&mut c, &format!("put pkg 500 1 2 {C}")),
-            format!("ok {C}=v4\n")
-        );
+        assert_eq!(ctl(&mut c, &format!("put pkg 500 1 2 {C}")), format!("ok {C}=v4\n"));
         let words: [&[u8]; 16] = [
-            b"put",
-            b"grant",
-            b"until",
-            b"members",
-            b"drop",
-            b"usage",
-            b"clients",
-            b"check",
-            b"stat",
-            b"pkg",
-            b"-",
+            b"put", b"grant", b"until", b"members", b"drop", b"usage", b"clients", b"check", b"stat", b"pkg", b"-",
             b"1",
-            b"fd55:aaaa:bbbb:cccc::3",
-            b",",
-            b"\xff",
-            b"99999999999999999999",
+            b"fd55:aaaa:bbbb:cccc::3", b",", b"\xff", b"99999999999999999999",
         ];
         // A fixed sequence, not a random one: the same lines every run.
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -3432,10 +2768,7 @@ mod tests {
             let reply = at(&mut c, &String::from_utf8_lossy(&line), Instant::now());
             assert!(reply.ends_with('\n') && !reply.is_empty());
             let last = reply.trim_end().lines().last().unwrap_or("");
-            assert!(
-                last.starts_with("ok") || last.starts_with("err "),
-                "{line:?} -> {reply:?}"
-            );
+            assert!(last.starts_with("ok") || last.starts_with("err "), "{line:?} -> {reply:?}");
         }
         assert_eq!(ctl(&mut c, "usage"), "account pkg 500 1 2 0\nok 1\n");
     }
@@ -3458,16 +2791,10 @@ mod tests {
         // A socket from an earlier run is replaced.
         drop(control_listener(path).unwrap());
         let listener = control_listener(path).unwrap();
-        assert_eq!(
-            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
         // A group there is not: root's alone, as it was.
         share_with_group(path, "no-such-group-for-fips-exitd");
-        assert_eq!(
-            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
         // A group this user is in: the socket becomes it, and its directory
         // is left as it was (systemd's, on a real host).
         let own = unsafe { libc::getegid() };
@@ -3477,24 +2804,14 @@ mod tests {
         let mut found: *mut libc::group = std::ptr::null_mut();
         unsafe { libc::getgrgid_r(own, &mut group, name.as_mut_ptr(), name.len(), &mut found) };
         if !found.is_null() {
-            let own_name = unsafe { std::ffi::CStr::from_ptr(group.gr_name) }
-                .to_str()
-                .unwrap()
-                .to_string();
+            let own_name = unsafe { std::ffi::CStr::from_ptr(group.gr_name) }.to_str().unwrap().to_string();
             assert_eq!(group_id(&own_name), Some(own));
             share_with_group(path, &own_name);
-            assert_eq!(
-                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
-                0o660
-            );
-            assert_eq!(
-                std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(path).unwrap()),
-                own
-            );
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o660);
+            assert_eq!(std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(path).unwrap()), own);
             use std::os::unix::fs::MetadataExt;
             let after = std::fs::metadata(&dir).unwrap();
-            let seen =
-                |m: &std::fs::Metadata| (m.mode(), m.uid(), m.gid(), m.ctime(), m.ctime_nsec());
+            let seen = |m: &std::fs::Metadata| (m.mode(), m.uid(), m.gid(), m.ctime(), m.ctime_nsec());
             assert_eq!(seen(&after), seen(&before), "the directory is not touched");
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
@@ -3518,16 +2835,10 @@ mod tests {
             stream.read_to_string(&mut reply).unwrap();
             reply
         };
-        assert_eq!(
-            talk(b"stat\n"),
-            "ok epoch=42 accounts=0 resolver=0 counts=0\n"
-        );
+        assert_eq!(talk(b"stat\n"), "ok epoch=42 accounts=0 resolver=0 counts=0\n");
         let mut lines = b"nonsense\n\xff\xfe\n".to_vec();
         lines.extend_from_slice(format!("put pkg 9 0 0 {C}\nusage\n").as_bytes());
-        assert_eq!(
-            talk(&lines),
-            format!("err command\nerr syntax\nok {C}=v4\naccount pkg 9 0 0 0\nok 1\n")
-        );
+        assert_eq!(talk(&lines), format!("err command\nerr syntax\nok {C}=v4\naccount pkg 9 0 0 0\nok 1\n"));
         // The account outlives the connection that made it.
         assert_eq!(talk(b"usage pkg\n"), "account pkg 9 0 0 0\nok 1\n");
         // A line with no end within the limit: one answer, and nothing after
@@ -3547,14 +2858,8 @@ mod tests {
     fn upstreams_come_from_the_setting_or_the_hosts_resolv_conf() {
         let at = |text: &str| SocketAddr::new(text.parse().unwrap(), 53);
         let conf = "# resolv.conf\nnameserver 127.0.0.53\nnameserver fe80::1%eth0\noptions edns0\nsearch lan\n";
-        assert_eq!(
-            dns_upstreams(None, conf),
-            Ok(Some(vec![at("127.0.0.53"), at("fe80::1")]))
-        );
-        assert_eq!(
-            dns_upstreams(Some(""), conf),
-            Ok(Some(vec![at("127.0.0.53"), at("fe80::1")]))
-        );
+        assert_eq!(dns_upstreams(None, conf), Ok(Some(vec![at("127.0.0.53"), at("fe80::1")])));
+        assert_eq!(dns_upstreams(Some(""), conf), Ok(Some(vec![at("127.0.0.53"), at("fe80::1")])));
         // The setting replaces the file, and is trimmed like the script's values.
         assert_eq!(
             dns_upstreams(Some("\"9.9.9.9, 2620:fe::fe 9.9.9.9\""), conf),
@@ -3562,23 +2867,14 @@ mod tests {
         );
         assert_eq!(dns_upstreams(Some("off"), conf), Ok(None));
         // A comment after the value arrives with it from the unit's environment.
-        assert_eq!(
-            dns_upstreams(Some("9.9.9.9  # quad9"), conf),
-            Ok(Some(vec![at("9.9.9.9")]))
-        );
+        assert_eq!(dns_upstreams(Some("9.9.9.9  # quad9"), conf), Ok(Some(vec![at("9.9.9.9")])));
         assert_eq!(dns_upstreams(Some("off # for now"), conf), Ok(None));
         // The same reading for every setting that comes that way.
         assert_eq!(plain(Some("\"paid\"  # sells access")), "paid");
         assert_eq!(plain(Some(" paid ")), "paid");
         assert_eq!(plain(None), "");
-        assert!(
-            dns_upstreams(Some("dns.example.org"), conf).is_err(),
-            "a name is not an address"
-        );
-        assert!(
-            dns_upstreams(None, "search lan\n").is_err(),
-            "nothing to forward to"
-        );
+        assert!(dns_upstreams(Some("dns.example.org"), conf).is_err(), "a name is not an address");
+        assert!(dns_upstreams(None, "search lan\n").is_err(), "nothing to forward to");
         // No more than four are asked.
         let many = "1.1.1.1 1.0.0.1 9.9.9.9 8.8.8.8 8.8.4.4";
         assert_eq!(dns_upstreams(Some(many), "").unwrap().unwrap().len(), 4);
@@ -3661,11 +2957,7 @@ mod tests {
         assert_eq!(fail[..2], q[..2], "the id");
         assert_eq!(fail[2], 0x81, "a response, recursion desired as asked");
         assert_eq!(fail[3], 0x82, "recursion available, SERVFAIL");
-        assert_eq!(
-            fail[4..12],
-            [0, 1, 0, 0, 0, 0, 0, 0],
-            "one question, no records"
-        );
+        assert_eq!(fail[4..12], [0, 1, 0, 0, 0, 0, 0, 0], "one question, no records");
         assert_eq!(fail[12..], q[12..], "the question as asked");
         let cut = dns_reply(&q, true, 0).unwrap();
         assert_eq!(cut[2], 0x83, "truncated");
@@ -3675,10 +2967,7 @@ mod tests {
         edns[11] = 1;
         edns.extend_from_slice(&[0, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(dns_reply(&edns, false, 2).unwrap(), fail);
-        assert_eq!(
-            dns_reply(&q[..14], false, 2),
-            None,
-            "no answer to what is not a question"
-        );
+        assert_eq!(dns_reply(&q[..14], false, 2), None, "no answer to what is not a question");
     }
+
 }

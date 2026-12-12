@@ -29,7 +29,8 @@
 //!   in it); left out where it did not say so. `unserved`: when it said so
 //!   while the tunnel had carried nothing back for a minute, this node
 //!   sending meanwhile ([`UNSERVED_AFTER`]): the first time in the session,
-//!   unix seconds; it says `paid` too. Left out where it did not.
+//!   unix seconds; it says `paid` too. Left out where it did not; 0 is the
+//!   same as left out.
 //!
 //! A word this reader does not know is passed over, so that a later
 //! daemon can say more. A line without `start`, `end`, `exit` and
@@ -160,7 +161,8 @@ impl Session {
                         _ => return None,
                     }
                 }
-                "unserved" => session.unserved = Some(number()?),
+                // 0 is none, as the daemon counts it.
+                "unserved" => session.unserved = Some(number()?).filter(|&at| at != 0),
                 _ => {}
             }
         }

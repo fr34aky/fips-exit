@@ -1,24 +1,29 @@
 //! Served as paid (docs/reputation.md, phase 1b): whether the exit's
-//! payment service says that this node's package is live.
+//! payment service says that this node's package is live, and whether the
+//! tunnel carries anything back while it says so.
 //!
 //! The exit's terms (`GET /v1/terms`, at its fips address, port 5170) say,
 //! of the address that asks, its package (`you.package`): its standing,
 //! `live` while it has bytes left, its date is not past and the address is
-//! in it. Asked from this node's fips address over the mesh, which fips
-//! vouches for, that is the exit's own account of this node's package, with
-//! no key: the key is `fips-exit-pay`'s, in the buyer's home. The daemon
-//! asks once a session is reached (`paid`), and when the tunnel has carried
-//! nothing back for a minute (`unserved`, history.rs).
+//! in it, and whether it is carried over IPv4 too. Asked from this node's
+//! fips address over the mesh, which fips vouches for, that is the exit's
+//! own account of this node's package, with no key: the key is
+//! `fips-exit-pay`'s, in the buyer's home. The daemon asks once a session
+//! is reached (`paid`), and when the tunnel has carried nothing back for a
+//! minute (history.rs). Then, where the exit says the package is live, it
+//! pings `CHECK_TO` through the tunnel itself; only where nothing at all
+//! comes back from the exit for [`PING_WAIT`] is the session `unserved`: a
+//! program that sends to a host that does not answer is not the exit's.
 //!
 //! What the exit answers is a stranger's: at most [`MOST`] bytes, within
 //! [`DEADLINE`] in all, and read strictly; anything else is no answer.
 
 use crate::daemon::State;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The payment service's port, as fips-exit-pay has it.
@@ -29,63 +34,104 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const MOST: usize = 64 * 1024;
 /// How deep the answer's JSON may nest.
 const DEPTH: usize = 32;
+/// After a question that got no answer, how long until the next.
+const AGAIN: Duration = Duration::from_secs(60);
+/// How long the ping through the tunnel waits for anything from the exit.
+const PING_WAIT: Duration = Duration::from_secs(5);
+
+/// What the exit's terms say of this node's package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Package {
+    /// None, or one that is not live.
+    NotLive,
+    /// Live. `ipv4`: carried over IPv4 too; false where another client of
+    /// the exit derives the same inner IPv4 address, and IPv4 sent and not
+    /// answered is no sign then.
+    Live { ipv4: bool },
+}
 
 /// When the daemon asks, the status thread looking: once a session is
 /// reached, whether it is paid; and once in each time the tunnel carried
 /// nothing back for a minute, whether it is served as paid. One question at
-/// a time, in a thread of its own, so that the status goes on meanwhile.
+/// a time, in a thread of its own, so that the status goes on meanwhile; a
+/// question that got no answer is asked again, [`AGAIN`] later.
 pub(crate) struct Asking {
     mesh_if: String,
+    check_to: IpAddr,
     busy: Arc<AtomicBool>,
-    /// The session whose `paid` was asked, by its epoch.
-    paid_asked: Option<u64>,
-    /// The stall under way was asked about.
-    stall_asked: bool,
+    /// The session whose `paid` was answered: its epoch, one more (0 for
+    /// none).
+    paid_answered: Arc<AtomicU64>,
+    /// The stall whose question was answered: when it began.
+    stall_answered: Arc<Mutex<Option<Instant>>>,
+    /// When a question last got no answer (unix seconds).
+    failed: Arc<AtomicU64>,
 }
 
 impl Asking {
-    pub(crate) fn new(mesh_if: String) -> Asking {
-        Asking { mesh_if, busy: Arc::new(AtomicBool::new(false)), paid_asked: None, stall_asked: false }
+    pub(crate) fn new(mesh_if: String, check_to: IpAddr) -> Asking {
+        Asking {
+            mesh_if,
+            check_to,
+            busy: Arc::new(AtomicBool::new(false)),
+            paid_answered: Arc::new(AtomicU64::new(0)),
+            stall_answered: Arc::new(Mutex::new(None)),
+            failed: Arc::new(AtomicU64::new(0)),
+        }
     }
 
-    /// A look: `stalled` is the sampler's `stalled_long`. The exit is asked
-    /// by its name, which the config gives where it names the exit by its
-    /// npub: by its address alone, it is not asked.
-    pub(crate) fn look(&mut self, state: &Arc<State>, stalled: bool) {
+    /// A look: `stalled` is the sampler's `stalled_long`, when the stall
+    /// under way began. The exit is asked by its name, which the config
+    /// gives where it names the exit by its npub: by its address alone, it
+    /// is not asked.
+    pub(crate) fn look(&mut self, state: &Arc<State>, stalled: Option<Instant>) {
         let c = &state.counters;
         let epoch = c.epoch.load(Ordering::Relaxed);
-        if !stalled {
-            self.stall_asked = false;
-        }
-        let stall = stalled && !self.stall_asked && c.unserved.load(Ordering::Relaxed) == 0;
+        let answered = *self.stall_answered.lock().unwrap_or_else(|e| e.into_inner());
+        let stall = stalled.filter(|since| answered != Some(*since) && c.unserved.load(Ordering::Relaxed) == 0);
         let reached = c.first_from_ms.load(Ordering::Relaxed) != 0;
-        let paid = reached && self.paid_asked != Some(epoch);
-        if !stall && !paid {
+        let paid = reached && self.paid_answered.load(Ordering::Relaxed) != epoch + 1;
+        if stall.is_none() && !paid {
+            return;
+        }
+        let now = crate::daemon::unix_now();
+        if now.saturating_sub(self.failed.load(Ordering::Relaxed)) < AGAIN.as_secs() {
             return;
         }
         let Some(npub) = state.exit_npub() else {
-            (self.stall_asked, self.paid_asked) = (stalled, Some(epoch));
+            self.paid_answered.store(epoch + 1, Ordering::Relaxed);
+            *self.stall_answered.lock().unwrap_or_else(|e| e.into_inner()) = stalled;
             return;
         };
         // One at a time: what is not asked now is asked at a later look.
         if self.busy.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.stall_asked |= stall;
-        if reached {
-            self.paid_asked = Some(epoch);
-        }
-        let (exit, own6, mesh_if, at) = (state.exit(), state.own6, self.mesh_if.clone(), crate::daemon::unix_now());
+        let (exit, own6, mesh_if, check_to) = (state.exit(), state.own6, self.mesh_if.clone(), self.check_to);
         let (state, busy) = (state.clone(), self.busy.clone());
+        let (paid_answered, stall_answered, failed) =
+            (self.paid_answered.clone(), self.stall_answered.clone(), self.failed.clone());
         let asked = std::thread::Builder::new().name("served".into()).spawn(move || {
-            let live = package_live(exit, &npub, own6, &mesh_if);
-            let c = &state.counters;
-            // Of the session it was asked in only: not where the exit was
-            // changed meanwhile, or a new session begun.
-            if live == Some(true) && c.epoch.load(Ordering::Relaxed) == epoch && state.exit() == exit {
-                c.paid.store(1, Ordering::Relaxed);
-                if stall {
-                    let _ = c.unserved.compare_exchange(0, at.max(1), Ordering::Relaxed, Ordering::Relaxed);
+            match package(exit, &npub, own6, &mesh_if) {
+                None => failed.store(crate::daemon::unix_now().max(1), Ordering::Relaxed),
+                Some(package) => {
+                    let live = matches!(package, Package::Live { .. });
+                    if reached || live {
+                        paid_answered.store(epoch + 1, Ordering::Relaxed);
+                    }
+                    if stall.is_some() {
+                        *stall_answered.lock().unwrap_or_else(|e| e.into_inner()) = stall;
+                    }
+                    // Not served: live, and the tunnel, tried, gave nothing
+                    // back. Not tried over IPv4 where the exit carries this
+                    // node over IPv6 alone.
+                    let unserved = match (stall, package) {
+                        (Some(_), Package::Live { ipv4 }) if ipv4 || check_to.is_ipv6() => {
+                            ping(&state, check_to) == Some(false)
+                        }
+                        _ => false,
+                    };
+                    state.answered(epoch, exit, live, unserved.then_some(now));
                 }
             }
             busy.store(false, Ordering::SeqCst);
@@ -96,15 +142,98 @@ impl Asking {
     }
 }
 
-/// Whether the exit at `exit`, named `npub`, says this node's package is
-/// live: `Some(true)` where it does, `Some(false)` where it answered and
-/// this node has no package there or one that is not live, `None` where it
-/// did not answer as it should. Asked from `own6` by `mesh_if` alone.
-pub(crate) fn package_live(exit: [u8; 16], npub: &str, own6: [u8; 16], mesh_if: &str) -> Option<bool> {
+/// What the exit at `exit`, named `npub`, says of this node's package;
+/// none where it did not answer as it should. Asked from `own6` by
+/// `mesh_if` alone.
+pub(crate) fn package(exit: [u8; 16], npub: &str, own6: [u8; 16], mesh_if: &str) -> Option<Package> {
     let since = Instant::now();
     let stream = connect(exit, PORT, own6, mesh_if).ok()?;
     let answer = exchange(stream, npub, since).ok()?;
-    standing_in(&answer).map(|standing| standing.as_deref() == Some("live"))
+    package_in(&answer)
+}
+
+/// An echo request to `to` through the tunnel, sent to the exit as any
+/// packet of the node's is, and whether anything came back from the exit
+/// within [`PING_WAIT`]: anything at all, the echo's reply or not. None
+/// where it could not be sent.
+fn ping(state: &State, to: IpAddr) -> Option<bool> {
+    let c = &state.counters;
+    let before = c.heard_from_exit();
+    let id = (std::process::id() as u16) ^ 0x6669;
+    let (socket, packet) = match to {
+        IpAddr::V4(to) => (state.sockets.0, echo_v4(state.own4(), to.octets(), id, 1)),
+        IpAddr::V6(to) => (state.sockets.1, echo_v6(&state.own6, &to.octets(), id, 1)),
+    };
+    let exit = fips_exit_net::sockaddr(&state.exit());
+    let size = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+    let sent = unsafe { libc::sendto(socket, packet.as_ptr().cast(), packet.len(), 0, (&raw const exit).cast(), size) };
+    if sent < 0 {
+        return None;
+    }
+    let since = Instant::now();
+    while since.elapsed() < PING_WAIT {
+        if c.heard_from_exit() != before {
+            return Some(true);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Some(c.heard_from_exit() != before)
+}
+
+/// The Internet checksum (RFC 1071) of `parts`, one after the other.
+fn checksum(parts: &[&[u8]]) -> u16 {
+    let data: Vec<u8> = parts.concat();
+    let mut sum: u32 =
+        data.chunks(2).map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]))).sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// The ICMP part of an echo request, of eight bytes of its own besides.
+fn echo_body(kind: u8, id: u16, seq: u16) -> [u8; 16] {
+    let mut body = [0u8; 16];
+    body[0] = kind;
+    body[4..6].copy_from_slice(&id.to_be_bytes());
+    body[6..8].copy_from_slice(&seq.to_be_bytes());
+    body[8..].copy_from_slice(b"fips-exi");
+    body
+}
+
+/// An IPv4 echo request from `from` to `to`, whole.
+fn echo_v4(from: [u8; 4], to: [u8; 4], id: u16, seq: u16) -> Vec<u8> {
+    let mut packet = vec![0u8; 20];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&36u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 1;
+    packet[12..16].copy_from_slice(&from);
+    packet[16..20].copy_from_slice(&to);
+    let sum = checksum(&[&packet]);
+    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    let mut body = echo_body(8, id, seq);
+    let sum = checksum(&[&body]);
+    body[2..4].copy_from_slice(&sum.to_be_bytes());
+    packet.extend_from_slice(&body);
+    packet
+}
+
+/// An IPv6 echo request from `from` to `to`, whole: its checksum covers
+/// the addresses too.
+fn echo_v6(from: &[u8; 16], to: &[u8; 16], id: u16, seq: u16) -> Vec<u8> {
+    let mut packet = vec![0u8; 40];
+    packet[0] = 0x60;
+    packet[4..6].copy_from_slice(&16u16.to_be_bytes());
+    packet[6] = 58;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(from);
+    packet[24..40].copy_from_slice(to);
+    let mut body = echo_body(128, id, seq);
+    let sum = checksum(&[from, to, &16u32.to_be_bytes(), &[0, 0, 0, 58], &body]);
+    body[2..4].copy_from_slice(&sum.to_be_bytes());
+    packet.extend_from_slice(&body);
+    packet
 }
 
 /// A connection to the exit's payment service, from this node's fips
@@ -134,7 +263,7 @@ fn connect(exit: [u8; 16], port: u16, own6: [u8; 16], mesh_if: &str) -> std::io:
 }
 
 /// Ask for the terms, and read the answer's body: at most [`MOST`] bytes,
-/// within [`DEADLINE`] of `since`.
+/// within [`DEADLINE`] of `since`; no more once the length it says is in.
 fn exchange(mut stream: TcpStream, npub: &str, since: Instant) -> std::io::Result<Vec<u8>> {
     let left = || DEADLINE.checked_sub(since.elapsed()).filter(|left| !left.is_zero());
     let timed_out = || std::io::Error::from(std::io::ErrorKind::TimedOut);
@@ -146,6 +275,9 @@ fn exchange(mut stream: TcpStream, npub: &str, since: Instant) -> std::io::Resul
     let mut answer = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
+        if whole(&answer) {
+            break;
+        }
         stream.set_read_timeout(Some(left().ok_or_else(timed_out)?))?;
         match stream.read(&mut buf) {
             Ok(0) => break,
@@ -158,38 +290,59 @@ fn exchange(mut stream: TcpStream, npub: &str, since: Instant) -> std::io::Resul
     body_of(&answer).map(<[u8]>::to_vec).ok_or_else(|| std::io::Error::other("not the terms"))
 }
 
+/// The head of `answer`, where it is all there, and where the body begins.
+fn head_of(answer: &[u8]) -> Option<(Head, usize)> {
+    let end = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let text = std::str::from_utf8(&answer[..end]).ok()?;
+    let mut lines = text.split("\r\n");
+    let mut words = lines.next()?.split(' ');
+    let version = words.next()?;
+    let status = words.next()?;
+    let mut head = Head { ok: matches!(version, "HTTP/1.0" | "HTTP/1.1") && status == "200", length: None };
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            head.ok = false;
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            head.length = Some(value.trim().parse::<usize>().ok()?);
+        }
+    }
+    Some((head, end + 4))
+}
+
+struct Head {
+    /// A `200` of HTTP/1.0 or 1.1, not sent in chunks.
+    ok: bool,
+    length: Option<usize>,
+}
+
+/// Whether all that `answer`'s head says is to come is in.
+fn whole(answer: &[u8]) -> bool {
+    head_of(answer).is_some_and(|(head, body)| head.length.is_some_and(|length| answer.len() >= body + length))
+}
+
 /// The body of an answer `200` whose length is said, or which ends with the
 /// connection; none of any other, or of one sent in chunks.
 fn body_of(answer: &[u8]) -> Option<&[u8]> {
-    let end = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&answer[..end]).ok()?;
-    let body = &answer[end + 4..];
-    let mut lines = head.split("\r\n");
-    let status = lines.next()?;
-    let mut words = status.split(' ');
-    if !words.next()?.starts_with("HTTP/1.") || words.next()? != "200" {
+    let (head, start) = head_of(answer)?;
+    if !head.ok {
         return None;
     }
-    let mut length = None;
-    for line in lines {
-        let (name, value) = line.split_once(':')?;
-        let value = value.trim();
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            return None;
-        }
-        if name.eq_ignore_ascii_case("content-length") {
-            length = Some(value.parse::<usize>().ok()?);
-        }
-    }
-    match length {
+    let body = &answer[start..];
+    match head.length {
         Some(length) => body.get(..length),
         None => Some(body),
     }
 }
 
-/// The standing of `you.package` in the terms `body`: `Some(None)` where
-/// the terms say no package, none where `body` is not JSON as it should be.
-fn standing_in(body: &[u8]) -> Option<Option<String>> {
+/// What the terms `body` say of the asker's package (`you.package`): its
+/// standing and whether it is carried over IPv4 (true where not said, as
+/// before the exit said it); none where `body` is not JSON as it should be.
+fn package_in(body: &[u8]) -> Option<Package> {
     let text = std::str::from_utf8(body).ok()?;
     let mut reader = Reader { text: text.as_bytes(), at: 0 };
     let value = reader.value(0)?;
@@ -199,11 +352,17 @@ fn standing_in(body: &[u8]) -> Option<Option<String>> {
     }
     let Json::Object(_) = value else { return None };
     let package = match value.get("you").and_then(|you| you.get("package")) {
-        None | Some(Json::Null) => return Some(None),
+        None | Some(Json::Null) => return Some(Package::NotLive),
         Some(package) => package,
     };
+    let ipv4 = match package.get("ipv4") {
+        None => true,
+        Some(Json::Bool(ipv4)) => *ipv4,
+        Some(_) => return None,
+    };
     match package.get("standing") {
-        Some(Json::String(standing)) => Some(Some(standing.clone())),
+        Some(Json::String(standing)) if standing == "live" => Some(Package::Live { ipv4 }),
+        Some(Json::String(_)) => Some(Package::NotLive),
         _ => None,
     }
 }
@@ -360,12 +519,20 @@ impl Reader<'_> {
                         b't' => out.push('\t'),
                         b'u' => {
                             let unit = self.hex4()?;
-                            let code = if (0xD800..0xDC00).contains(&unit) && self.eat(b"\\u").is_some() {
-                                let low = self.hex4()?;
-                                if (0xDC00..0xE000).contains(&low) {
-                                    0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
-                                } else {
-                                    0xFFFD
+                            // A high surrogate and a low one after it are one
+                            // character; any other surrogate is U+FFFD, and
+                            // what follows it is read on its own.
+                            let code = if (0xD800..0xDC00).contains(&unit) {
+                                let low = self.text.get(self.at..self.at + 2).filter(|e| *e == b"\\u").and_then(|_| {
+                                    let mut ahead = Reader { text: self.text, at: self.at + 2 };
+                                    ahead.hex4().filter(|low| (0xDC00..0xE000).contains(low)).map(|low| (low, ahead.at))
+                                });
+                                match low {
+                                    Some((low, at)) => {
+                                        self.at = at;
+                                        0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                                    }
+                                    None => 0xFFFD,
                                 }
                             } else {
                                 unit
@@ -389,8 +556,10 @@ impl Reader<'_> {
         }
     }
 
+    /// Four hex digits, and nothing else: no sign, as `from_str_radix`
+    /// would take.
     fn hex4(&mut self) -> Option<u32> {
-        let digits = self.text.get(self.at..self.at + 4)?;
+        let digits = self.text.get(self.at..self.at + 4).filter(|d| d.iter().all(u8::is_ascii_hexdigit))?;
         let code = u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
         self.at += 4;
         Some(code)
@@ -406,21 +575,29 @@ mod tests {
 
     #[test]
     fn the_standing_is_read_from_the_terms() {
-        assert_eq!(standing_in(TERMS.as_bytes()), Some(Some("live".into())));
+        assert_eq!(package_in(TERMS.as_bytes()), Some(Package::Live { ipv4: false }));
+        let four = TERMS.replace("\"ipv4\":false", "\"ipv4\":true");
+        assert_eq!(package_in(four.as_bytes()), Some(Package::Live { ipv4: true }));
+        let unsaid = TERMS.replace(",\"ipv4\":false", "");
+        assert_eq!(package_in(unsaid.as_bytes()), Some(Package::Live { ipv4: true }), "as before the exit said it");
         let over = TERMS.replace("\"live\"", "\"used-up\"");
-        assert_eq!(standing_in(over.as_bytes()), Some(Some("used-up".into())));
+        assert_eq!(package_in(over.as_bytes()), Some(Package::NotLive));
         // No package: none said, or null.
-        assert_eq!(standing_in(br#"{"version":1,"you":{"address":"fd99::2"}}"#), Some(None));
-        assert_eq!(standing_in(br#"{"you":{"package":null}}"#), Some(None));
-        assert_eq!(standing_in(br#"{"version":1}"#), Some(None));
+        assert_eq!(package_in(br#"{"version":1,"you":{"address":"fd99::2"}}"#), Some(Package::NotLive));
+        assert_eq!(package_in(br#"{"you":{"package":null}}"#), Some(Package::NotLive));
+        assert_eq!(package_in(br#"{"version":1}"#), Some(Package::NotLive));
         // Escapes, spaces, numbers of every form, and nesting.
         let odd = r#" { "you" : { "package" : { "standing" : "l\u0069ve", "n" : [-0.5e+3, 0, 12, {"a": [true, false, null]}], "s": "\ud83d\ude00\"\\\/" } } } "#;
-        assert_eq!(standing_in(odd.as_bytes()), Some(Some("live".into())));
+        assert_eq!(package_in(odd.as_bytes()), Some(Package::Live { ipv4: true }));
         // The last of a member said twice, as most readers take it.
         assert_eq!(
-            standing_in(br#"{"you":{"package":{"standing":"over","standing":"live"}}}"#),
-            Some(Some("live".into()))
+            package_in(br#"{"you":{"package":{"standing":"over","standing":"live"}}}"#),
+            Some(Package::Live { ipv4: true })
         );
+        // A high surrogate not followed by a low one: U+FFFD, and what comes
+        // after it read on its own.
+        let mut reader = Reader { text: br#""\ud83d\u0041""#, at: 0 };
+        assert_eq!(reader.string().as_deref(), Some("\u{FFFD}A"));
     }
 
     #[test]
@@ -441,11 +618,13 @@ mod tests {
             b"{\"a\":tru}",
             b"{\"a\":\"open",
             b"{\"a\":\"\xff\"}",
+            b"{\"you\":{\"package\":{\"standing\":\"l\\u+069ve\"}}}",
+            b"{\"you\":{\"package\":{\"standing\":\"live\",\"ipv4\":1}}}",
         ] {
-            assert_eq!(standing_in(wrong), None, "{}", String::from_utf8_lossy(wrong));
+            assert_eq!(package_in(wrong), None, "{}", String::from_utf8_lossy(wrong));
         }
         let deep = format!("{}{}", "[".repeat(100), "]".repeat(100));
-        assert_eq!(standing_in(deep.as_bytes()), None);
+        assert_eq!(package_in(deep.as_bytes()), None);
     }
 
     #[test]
@@ -459,6 +638,8 @@ mod tests {
         assert_eq!(body_of(b"HTTP/1.1 200 OK\r\ncontent-length: x\r\n\r\n{}"), None);
         assert_eq!(body_of(b"HTTP/1.1 200 OK\r\ncontent-length: 2"), None, "no end of the head");
         assert_eq!(body_of(b"SSH-2.0 200\r\n\r\n{}"), None);
+        assert_eq!(body_of(b"HTTP/1.x 200 OK\r\n\r\n{}"), None);
+        assert_eq!(body_of(b"HTTP/1.1 200 OK\r\ncontent-length : 2\r\n\r\n{}{}"), None, "a name with a space");
     }
 
     /// A local server that answers one request with `answer`, sent in
@@ -497,9 +678,43 @@ mod tests {
         let (port, server) = serve(answer.into_bytes(), Duration::ZERO);
         let stream = TcpStream::connect(("::1", port)).unwrap();
         let body = exchange(stream, "npub1exit", Instant::now()).unwrap();
-        assert_eq!(standing_in(&body), Some(Some("live".into())));
+        assert_eq!(package_in(&body), Some(Package::Live { ipv4: false }));
         let asked = server.join().unwrap();
         assert!(asked.starts_with("GET /v1/terms HTTP/1.1\r\nHost: npub1exit.fips:5170\r\n"), "{asked}");
+    }
+
+    /// An answer whose length is said is read no further than that, though
+    /// the connection stays open.
+    #[test]
+    fn an_answer_is_read_as_far_as_it_says() {
+        let listener = TcpListener::bind("[::1]:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let started = Instant::now();
+        let body = exchange(TcpStream::connect(("::1", port)).unwrap(), "npub1exit", started).unwrap();
+        assert_eq!(body, b"{}");
+        assert!(started.elapsed() < Duration::from_secs(2), "not until the connection ends");
+        server.join().unwrap();
+    }
+
+    /// The echo requests sent through the tunnel are whole: their checksums
+    /// hold, the IPv6 one over the addresses too.
+    #[test]
+    fn the_pings_are_whole() {
+        let v4 = echo_v4([100, 64, 1, 2], [1, 1, 1, 1], 7, 1);
+        assert_eq!((v4.len(), v4[9], v4[20]), (36, 1, 8));
+        assert_eq!(checksum(&[&v4[..20]]), 0, "the IPv4 header's");
+        assert_eq!(checksum(&[&v4[20..]]), 0, "the ICMP part's");
+        let (from, to) = ([0xfd; 16], std::net::Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111).octets());
+        let v6 = echo_v6(&from, &to, 7, 1);
+        assert_eq!((v6.len(), v6[6], v6[40]), (56, 58, 128));
+        assert_eq!(checksum(&[&from, &to, &16u32.to_be_bytes(), &[0, 0, 0, 58], &v6[40..]]), 0);
     }
 
     #[test]

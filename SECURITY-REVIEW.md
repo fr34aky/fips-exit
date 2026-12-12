@@ -666,10 +666,16 @@ IPv4 address derived from the client's fips address.
     ends with the connection, never one in chunks; and JSON read by a reader
     of its own, strictly (nesting at most 32 deep, strings as UTF-8, no
     trailing text), of which only `you.package.standing` is used, as one of
-    two words in the history (`paid`, `unserved`). It is the exit's word
-    about itself: an exit can always say a package is not live and keep the
-    word off its record, and saying it is live while not carrying counts
-    only against it. Nothing of the answer is printed or kept.
+    two words in the history (`paid`, `unserved`), with `you.package.ipv4`.
+    It is the exit's word about itself: an exit can always say a package
+    is not live and keep the word off its record, and saying it is live
+    while not carrying counts only against it. Nothing of the answer is
+    printed or kept. Before `unserved`, the daemon sends one packet of its
+    own making into the tunnel: an ICMP echo request from the node's inner
+    address (`own4`, or the fips address for IPv6) to `CHECK_TO`, which the
+    config holds to a public address, sent to the exit on the tunnel's own
+    raw sockets as any carried packet is; what comes back is carried or
+    refused as any packet from the exit, and only counted.
 
 ## Things that would be serious in this codebase
 

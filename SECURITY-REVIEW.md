@@ -299,6 +299,15 @@ IPv4 address derived from the client's fips address.
     held to numbers and cut of anything a terminal would act on; the terms
     that go into the advert are checked for their shape, then held to the
     advert's own bounds, and an advert that is out of them is not written.
+    The token keys the advert signs a certificate of with the exit's key
+    (`token-keys`) are each held to the one way a key of 2048 bits is
+    written, their key set's id computed again and matched with the
+    service's, and only of the current period or the next; anything else,
+    or no answer, and nothing is signed. A service that is taken over
+    could name keys of its own, which it could sign tokens with anyway: it
+    holds the real ones. The certificates kept in
+    `/var/lib/fips-exit/certificates/` are read back only where they hold,
+    by the exit's key, in a certificate's form, and only those are sent.
 
 14. **What an exit answers `fips-exit-pay`.** Here the exit is the
     untrusted side: somebody else's machine, chosen by its npub. The

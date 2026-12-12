@@ -8,12 +8,14 @@ Wants=network-online.target
 # exists, signed with the node's fips key, and with ADVERT_MDNS=on on the
 # local network too, through Avahi (its file in /etc/avahi/services, which
 # it takes away again when the setting is off or the exit is not running).
-# Does nothing else, and succeeds, when neither is set or the exit is not
-# running.
+# Signs the certificate of the token keys too, kept in
+# /var/lib/fips-exit/certificates and sent to the same relays. Does nothing
+# else, and succeeds, when neither is set or the exit is not running.
 Type=oneshot
 ExecStart=/usr/local/sbin/fips-exit advert
 # Twelve relays at most, one after the other, each with ten seconds to be
 # reached at each of its addresses and ten more to answer. The script starts
-# no relay after eight minutes (RUN_BUDGET); a run that is still going after
-# this is stuck, and the next hour must not wait for it.
+# no relay after eight minutes (RUN_BUDGET), which counts the wait for the
+# payment service's token keys too; a run that is still going after this is
+# stuck, and the next hour must not wait for it.
 TimeoutStartSec=10min

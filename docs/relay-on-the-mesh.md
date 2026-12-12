@@ -111,6 +111,13 @@ event as a client reads it, and refuses the rest with its reason:
   `/opt/fips-relay/operator-lists-pruned`, so that the policy refuses an
   older list of the same operator sent again. Why, in
   [the design](reputation.md#the-relay-on-the-mesh).
+- **Exits' certificates of their token keys:** kind 30078, `d` =
+  `fips-exit-tokens:<period>:<key set>`, exactly as `fips-exit advert`
+  signs them ([Reputation](reputation.md), *The certificate*): five token
+  keys or none, dated by their period, no expiration, at most 8 tags and
+  4 KiB, of one of the last four periods or the next. The prune job
+  deletes older ones once a day. Buyers' reports, and the names put to
+  them, are taken from the release that makes them (phase 3b).
 
 To have it take everything from keys of your own as well, put them in
 `/opt/fips-relay/authors`, in hex, one a line. It is read again when it

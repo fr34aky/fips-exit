@@ -3,6 +3,10 @@ docs/relay-on-the-mesh.md), run as strfry runs them: the policy as a program
 that answers a JSON line for each event, the job against a stand-in for the
 `strfry` command."""
 
+import base64
+import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
@@ -17,6 +21,26 @@ POLICY = os.path.join(RELAY, "write-policy.py")
 PRUNE = os.path.join(RELAY, "prune-operator-lists")
 
 EXIT, OPERATOR, OTHER = "0a" * 32, "0b" * 32, "0c" * 32
+
+with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "tokens.json")) as _file:
+    TOKEN_VECTORS = json.load(_file)
+KEYS = [base64.b64decode(key["der"]) for key in TOKEN_VECTORS["keys"]]
+PERIOD, AHEAD = 2_592_000, 7 * 86400
+
+_loader = importlib.machinery.SourceFileLoader("write_policy", POLICY)
+policy = importlib.util.module_from_spec(importlib.util.spec_from_loader("write_policy", _loader))
+_loader.exec_module(policy)
+
+
+def certificate(period=None, keys=KEYS, pubkey=EXIT, more=(), created_at=None, **kw):
+    """An exit's certificate of `period` (the current one by default), as
+    fips-exit advert signs it."""
+    period = int(time.time()) // PERIOD if period is None else period
+    ids = b"".join(hashlib.sha256(der).digest() for der in keys)
+    key_set = hashlib.sha256(ids).hexdigest() if keys else "none"
+    tags = [["d", f"fips-exit-tokens:{period}:{key_set}"], ["t", "fips-exit-tokens"], ["period", str(period)]]
+    tags += [["key", str(sat), base64.b64encode(der).decode()] for sat, der in zip((1, 10, 100, 1000, 10000), keys)]
+    return event(pubkey, tags + list(more), period * PERIOD - AHEAD if created_at is None else created_at, **kw)
 
 
 def event(pubkey, tags, created_at=None, content="", kind=30078, id=None):
@@ -115,6 +139,40 @@ class Policy(unittest.TestCase):
         self.assertEqual([a["action"] for a in answers], ["reject", "reject", "accept", "accept", "accept", "accept"])
         self.assertEqual(answers[0]["msg"], "blocked: an operator's list older than one pruned here")
 
+    def test_a_certificate_is_read_as_the_vectors_say(self):
+        for case in TOKEN_VECTORS["certificates"]["read"]:
+            read = policy.certificate_read(case["tags"], case["created_at"])
+            got = None if read is None else (read[0], policy.key_set_id(read[1]))
+            want = None if case["key_set"] is None else (case["period"], case["key_set"])
+            self.assertEqual(got, want, case["case"])
+        for case in TOKEN_VECTORS["not_keys"]:
+            self.assertFalse(policy.token_key(base64.b64decode(case["der"])), case["case"])
+        self.assertEqual(policy.key_set_id(KEYS), TOKEN_VECTORS["key_set"])
+
+    def test_an_exits_certificate_is_taken_in_its_form_of_the_periods_it_keeps(self):
+        now = int(time.time())
+        current = now // PERIOD
+        taken = [certificate(), certificate(keys=[]), certificate(current - 3), certificate(pubkey=OTHER)]
+        # The next period's, once it is dated: a week before it begins.
+        if now >= (current + 1) * PERIOD - AHEAD:
+            taken.append(certificate(current + 1))
+        self.assertEqual(self.verdicts(*taken), ["accept"] * len(taken))
+        refused = [
+            certificate(current - 4),                                   # pruned here
+            certificate(current + 2),                                   # dated ahead
+            certificate(more=[["expiration", str(now + 86400)]]),        # never to go away
+            certificate(more=[["name", "x"]]),                          # nothing else
+            certificate(keys=KEYS[:4]),
+            certificate(keys=KEYS[:4] + KEYS[:1]),
+            certificate(created_at=current * PERIOD),                   # not dated as its period's
+            certificate(content="hello"),
+            certificate(more=[["t", "fips-exit-tokens"]] * 3),          # more than 8 tags
+        ]
+        answers = self.answers(*refused)
+        self.assertEqual([a["action"] for a in answers], ["reject"] * len(refused))
+        self.assertTrue(all(a["msg"].startswith("blocked: ") for a in answers))
+        self.assertIn("keeps no more", answers[0]["msg"])
+
     def test_anything_else_only_from_the_hosts_authors_or_strfry_itself(self):
         note = event(OTHER, [], kind=1, content="hello")
         self.assertEqual(self.verdicts(note, event(OTHER, [["d", "something else"]])), ["reject", "reject"])
@@ -165,7 +223,8 @@ events = json.load(open(db))
 if sys.argv[2] == "scan":
     want = json.loads(sys.argv[3])
     for e in events:
-        if e["kind"] in want["kinds"] and any(t[0] == "d" and t[1] in want["#d"] for t in e["tags"]):
+        name, values = ("d", want["#d"]) if "#d" in want else ("t", want["#t"])
+        if e["kind"] in want["kinds"] and any(t[0] == name and t[1] in values for t in e["tags"]):
             print(json.dumps(e))
 elif sys.argv[2] == "delete":
     ids = json.loads(sys.argv[3].split("=", 1)[1])["ids"]
@@ -202,6 +261,26 @@ elif sys.argv[2] == "delete":
             # Nothing more to prune: nothing more noted.
             subprocess.run([sys.executable, "-I", PRUNE], env=env, check=True, capture_output=True, timeout=20)
             self.assertEqual(len(read(pruned).splitlines()), 3)
+
+    def test_certificates_older_than_the_last_four_periods_go(self):
+        current = int(time.time()) // PERIOD
+        events = [certificate(current - n, pubkey=key) for n in (0, 3, 4, 9) for key in (EXIT, OTHER)]
+        events.append(advert())
+        with tempfile.TemporaryDirectory() as dir:
+            db, stand_in, pruned = (os.path.join(dir, name) for name in ("db.json", "strfry.py", "pruned"))
+            with open(db, "w") as file:
+                json.dump(events, file)
+            with open(stand_in, "w") as file:
+                file.write(self.STAND_IN)
+            env = {**os.environ, "STRFRY": f"{sys.executable} -I {stand_in} {db}", "PRUNED": pruned}
+            done = subprocess.run([sys.executable, "-I", PRUNE], env=env, check=True, capture_output=True,
+                                  text=True, timeout=20)
+            self.assertIn("pruned 4 certificate(s)", done.stderr)
+            left = json.loads(read(db))
+            periods = sorted(int(e["tags"][2][1]) for e in left if e["tags"][0][1].startswith("fips-exit-tokens:"))
+            self.assertEqual(periods, [current - 3, current - 3, current, current])
+            self.assertEqual(len(left), 5, "the advert stays")
+            self.assertFalse(os.path.exists(pruned), "nothing is noted of certificates")
 
 
 if __name__ == "__main__":

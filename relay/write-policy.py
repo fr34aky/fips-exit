@@ -16,17 +16,27 @@ exits and clients need, and nothing else from strangers:
   16 KiB of them; and not older than a list of the same author that
   prune-operator-lists deleted (that list itself is taken again: its exits
   carry it once they are back).
+- An exit's certificate of its token keys (docs/reputation.md, *The
+  certificate*): kind 30078, `d` = `fips-exit-tokens:<period>:<key set>`,
+  from any key; its content empty, not dated more than ten minutes ahead,
+  at most 8 tags and 4 KiB of them, exactly as payd/proto's
+  `Certificate::read` reads one (five token keys or none, dated by its
+  period, no expiration: it is never meant to go away), and of one of the
+  last four periods, or the next: older ones are pruned.
 
 Besides those, what the host chooses: every event of the keys in the file
 `authors` beside this one (hex, one a line), and what strfry itself brings
 in (`strfry import`, `stream`, `router` and `sync`). Everything else is
 refused, with a reason.
 
-The checks are fips-exit's own (payd/proto: `Advert::read`, `operator`),
-as loose as a client's where a client would cut instead of refuse; strfry
-has checked each event's id and signature before it gets here.
+The checks are fips-exit's own (payd/proto: `Advert::read`, `operator`,
+`tokens`), as loose as a client's where a client would cut instead of
+refuse; strfry has checked each event's id and signature before it gets
+here.
 """
 
+import base64
+import hashlib
 import json
 import os
 import re
@@ -51,6 +61,23 @@ LIST = "fips-exit-operator-list"
 AHEAD = 600                # a reader's clock may be this far behind, in seconds
 LIFETIME = 31 * 86400      # an advert's expiration at most this far ahead
 HEX64 = re.compile(r"[0-9a-f]{64}")
+
+# The certificate of an exit's token keys, as payd/proto/src/tokens.rs
+# writes it, and fips-exit advert signs it; payd/proto/vectors/tokens.json
+# holds this to it.
+TOKENS = "fips-exit-tokens"
+PERIOD = 2_592_000          # a period of the token keys, in seconds
+TOKEN_AHEAD = 7 * 86400     # a certificate is dated this long before its period
+PERIODS_KEPT = 4            # certificates of this many periods, the current one among them
+DENOMINATIONS = (1, 10, 100, 1000, 10000)
+# A token key: a SubjectPublicKeyInfo as RFC 9578 writes it (RSASSA-PSS,
+# SHA-384), of a modulus of exactly 2048 bits and the exponent 65537, and so
+# always these bytes around the modulus.
+KEY_HEAD = bytes.fromhex(
+    "30820152303d06092a864886f70d01010a3030a00d300b0609608648016503040202a11a301806092a864886f70d010108300b06"
+    "09608648016503040202a2030201300382010f003082010a0282010100")
+KEY_TAIL = bytes.fromhex("0203010001")
+KEY_LEN = len(KEY_HEAD) + 256 + len(KEY_TAIL)
 
 
 def newer(a, b):
@@ -148,14 +175,97 @@ def operator_list(event, now):
     return None
 
 
+def token_key(der):
+    """Is `der` a token key, written as payd/proto writes one?"""
+    return len(der) == KEY_LEN and der.startswith(KEY_HEAD) and der.endswith(KEY_TAIL) and der[len(KEY_HEAD)] & 0x80
+
+
+def from_base64(text):
+    """The bytes `text` is, in base64 written one way, or None."""
+    try:
+        data = base64.b64decode(text, validate=True)
+    except (ValueError, TypeError):
+        return None
+    return data if base64.b64encode(data).decode() == text else None
+
+
+def key_set_id(ders):
+    """The SHA-256 of the keys' ids (each the SHA-256 of the key), hex;
+    "none" for no keys."""
+    if not ders:
+        return "none"
+    return hashlib.sha256(b"".join(hashlib.sha256(der).digest() for der in ders)).hexdigest()
+
+
+def dated(period):
+    return max(period * PERIOD - TOKEN_AHEAD, 0)
+
+
+def certificate_read(tags, created_at):
+    """(period, keys) of a certificate's tags, dated `created_at`, as
+    payd/proto's Certificate::read reads them; None where it would not read
+    them: a tag it does not take, a key out of its place or not a key, one
+    twice, neither five nor none, the `d` not of its period and keys, or a
+    date not its period's."""
+    d = period = None
+    t = False
+    ders = []
+    for tag in tags:
+        if not (isinstance(tag, list) and all(isinstance(word, str) for word in tag)):
+            return None
+        if len(tag) == 2 and tag[0] == "d" and d is None:
+            d = tag[1]
+        elif tag == ["t", TOKENS] and not t:
+            t = True
+        elif len(tag) == 2 and tag[0] == "period" and period is None:
+            if not (re.fullmatch(r"0|[1-9][0-9]{0,19}", tag[1]) and int(tag[1]) < 2**64):
+                return None
+            period = int(tag[1])
+        elif len(tag) == 3 and tag[0] == "key" and len(ders) < len(DENOMINATIONS):
+            der = from_base64(tag[2])
+            if tag[1] != str(DENOMINATIONS[len(ders)]) or der is None:
+                return None
+            ders.append(der)
+        else:
+            return None
+    if period is None or not t or created_at != dated(period):
+        return None
+    if len(ders) not in (0, len(DENOMINATIONS)) or len(set(ders)) != len(ders) or not all(map(token_key, ders)):
+        return None
+    return (period, ders) if d == f"{TOKENS}:{period}:{key_set_id(ders)}" else None
+
+
+def certificate(event, now):
+    """Why an exit's certificate of its token keys is refused, or None."""
+    tags = event["tags"]
+    if event.get("content") != "":
+        return "a certificate says nothing in its content"
+    if event["created_at"] > now + AHEAD:
+        return "dated ahead"
+    if len(tags) > 8 or len(json.dumps(tags)) > 4096:
+        return "a certificate is smaller"
+    read = certificate_read(tags, event["created_at"])
+    if read is None:
+        return "a certificate as payd/proto writes one: five token keys or none, dated by its period, nothing else"
+    if read[0] <= now // PERIOD - PERIODS_KEPT:
+        return "a certificate of a period this relay keeps no more"
+    return None
+
+
 def decide(request, now):
     """("accept" or "reject", the reason) for a new event."""
     event = request["event"]
     if request.get("sourceType") in OWN_SOURCES or event["pubkey"] in read(AUTHORS, authors_of):
         return "accept", ""
     d = marked(event)
-    why = advert(event, now) if d == ADVERT else operator_list(event, now) if d == LIST else (
-        "this relay on the mesh takes fips-exit's adverts and operators' lists")
+    if d == ADVERT:
+        why = advert(event, now)
+    elif d == LIST:
+        why = operator_list(event, now)
+    elif isinstance(d, str) and d.startswith(TOKENS + ":"):
+        why = certificate(event, now)
+    else:
+        why = "this relay on the mesh takes fips-exit's adverts, operators' lists and exits' certificates"
     return ("reject", f"blocked: {why}") if why else ("accept", "")
 
 

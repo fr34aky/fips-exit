@@ -741,10 +741,10 @@ class Command(AdvertCommand):
         # No relay named: the advert goes to the local network only.
         self.configure(ADVERT_MDNS="on", ADVERT_NAME="Here", COUNTRY="DE")
         status, out = self.run_advert()
-        # Its certificates are signed, and kept, before it is announced.
+        # Its certificates are signed, and kept, once it is announced.
         signed = [f"certificate of period {period} signed: no token keys\n"
                   for period in x.token_periods(int(time.time()))]
-        self.assertEqual((status, out), (0, "".join(signed) + "local network: announced (_fips-exit._udp, through Avahi)\n"))
+        self.assertEqual((status, out), (0, "local network: announced (_fips-exit._udp, through Avahi)\n" + "".join(signed)))
         self.assertEqual((self.advert_state()["lan"], self.advert_state()["advertised"]), ("announced", True))
         with open(service) as file:
             text = file.read()
@@ -1431,6 +1431,22 @@ class Operator(AdvertCommand):
         x.write_advert_state({"at": 2})
         self.assertEqual(os.stat(os.path.dirname(x.ADVERT_STATE)).st_mode & 0o777, 0o750)
 
+    def test_the_certificates_made_first_leave_the_record_readable_too(self):
+        # On a fresh host the certificates' directory is made before the
+        # record's, under the same new one: each directory made is 0755.
+        x.ADVERT_STATE = os.path.join(self.dir.name, "new", "state", "advert.json")
+        x.CERTIFICATES = os.path.join(self.dir.name, "new", "state", "certificates")
+        old = os.umask(0o077)
+        try:
+            event = x.build_event(KEY, x.certificate_tags(700, []), x.certificate_dated(700))
+            self.assertTrue(x.keep_certificate(event, "700-none.json"))
+            x.write_advert_state({"at": 1})
+        finally:
+            os.umask(old)
+        for directory in ("new", "new/state", "new/state/certificates"):
+            self.assertEqual(os.stat(os.path.join(self.dir.name, directory)).st_mode & 0o777, 0o755, directory)
+        self.assertEqual(os.stat(x.ADVERT_STATE).st_mode & 0o777, 0o644)
+
     def test_each_run_keeps_what_it_did_for_anyone_to_read(self):
         relay = self.relay()
         self.configure(ADVERT_RELAYS=relay.url)
@@ -1774,6 +1790,48 @@ class Certificates(AdvertCommand):
         self.run_quietly()
         self.assertEqual(sorted(self.kept()), [(695, "none"), (697, "none"), (700, "none")])
         self.assertEqual([e["tags"][2][1] for e in self.certificates(self.relay)], ["697", "700"])
+
+    def test_the_advert_goes_out_first_and_whatever_the_certificates_meet_stops_nothing(self):
+        self.at(self.MID)
+        self.configure(ADVERT_RELAYS=self.relay.url, ACCESS="paid")
+        # A digit Python counts as one, and int() does not take.
+        self.selling(self.listed((700, self.KEYS)).replace("period 700", "period \u00b97"))
+        status, out, said = self.run_quietly()
+        self.assertEqual(status, 0, said)
+        self.assertIn(f"{self.relay.url}: accepted", out)
+        self.assertIn("not a key set", said)
+        # Anything at all, said and kept, and the advert went out before it.
+        with unittest.mock.patch.object(x, "certify", side_effect=RuntimeError("boom")):
+            status, out, said = self.run_quietly()
+        self.assertEqual(status, 0)
+        self.assertEqual(out.splitlines()[0], f"{self.relay.url}: accepted")
+        self.assertEqual(self.advert_state()["certificates"]["why"], "stopped: RuntimeError: boom")
+        self.assertTrue(self.advert_state()["advertised"])
+        # Past the run's budget, the payment service is not asked.
+        with unittest.mock.patch.object(x, "RUN_BUDGET", 0), unittest.mock.patch.object(x, "key_sets") as asked:
+            self.run_quietly()
+        asked.assert_not_called()
+        self.assertEqual(self.advert_state()["certificates"]["why"], "the run took too long")
+
+    def test_a_line_whose_keys_do_not_read_is_not_a_set_without_keys(self):
+        self.at(self.MID)
+        self.configure(ADVERT_RELAYS=self.relay.url, ACCESS="paid")
+        self.selling("period 700 0 none 1:!! 10:!! 100:!! 1000:!! 10000:!!\nok 1\n")
+        status, out, said = self.run_quietly()
+        self.assertIn("not a key set", said)
+        self.assertEqual(self.kept(), {})
+
+    def test_a_service_still_making_its_keys_is_said_to_be(self):
+        self.at(self.MID)
+        self.configure(ACCESS="paid")
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(x.PAYD_ADMIN)
+        server.listen(4)  # and never answers
+        self.addCleanup(server.close)
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(x.key_sets(x.load_config(), self.MID, wait=1)[0], None)
+        self.assertIn("within 1 seconds; it is likely still making them", said.getvalue())
 
     def test_a_directory_that_cannot_be_read_signs_nothing(self):
         self.at(self.MID)

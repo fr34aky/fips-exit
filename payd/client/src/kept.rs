@@ -10,8 +10,14 @@
 //! ```text
 //! { "package": "p…",                                   the package used here when none is named
 //!   "keys":    [ { "package": "p…", "key": "…" } ],     a key for each package, the newest last
-//!   "orders":  [ { "order": "o…", "method", "package": <what was ordered>, "sat", "at" } ] }
+//!   "orders":  [ { "order": "o…", "method", "package": <what was ordered>, "sat", "at" } ],
+//!   "bought":  [ { "package": "p…", "by": "<order or channel>", "sat" } ] }   what was paid into each package
 //! ```
+//!
+//! `bought` is what weighs a package in this node's own history
+//! (docs/reputation.md): of each purchase, once, by what made it, so that
+//! one told again, or a channel's balance grown, takes the place of what
+//! was kept of it.
 //!
 //! A build that pays by channel keeps more, and what it keeps then is
 //! money: the channel under way with its key and its proofs, and of those
@@ -31,10 +37,11 @@ use serde_json::{Value, json};
 
 use crate::show::{is_key, is_order_id, is_package_id};
 
-/// How many orders are remembered for an exit, and how many keys: the
-/// newest.
+/// How many orders are remembered for an exit, how many keys, and how
+/// many purchases' sat: the newest.
 const ORDERS: usize = 20;
 const KEYS: usize = 32;
+const BOUGHT: usize = 100;
 /// How many channels that are over are remembered, with what came home of
 /// each: those whose token is in a file of its own as well. One that was
 /// set aside with its key, or whose token is nowhere else, is not counted
@@ -487,6 +494,39 @@ impl Kept {
             kept["package"] = json!(package);
         })?;
         Ok((file, before))
+    }
+
+    /// Keep that `sat` were paid into `package` at `npub`, by the order or
+    /// the channel named `by`: in the place of what was kept of the same
+    /// before. Nothing is kept of a name not as the exit's are, or of
+    /// nothing paid.
+    pub fn keep_bought(&self, npub: &str, package: &str, by: &str, sat: u64) -> Result<Option<PathBuf>, String> {
+        if !is_package_id(package) || by.is_empty() || by.len() > 128 || sat == 0 {
+            return Ok(None);
+        }
+        self.change(npub, |kept| {
+            let mut bought: Vec<Value> = kept["bought"].as_array().cloned().unwrap_or_default();
+            bought.retain(|kept| kept["by"] != by);
+            bought.push(json!({ "package": package, "by": by, "sat": sat }));
+            let from = bought.len().saturating_sub(BOUGHT);
+            kept["bought"] = Value::Array(bought.split_off(from));
+        })
+        .map(Some)
+    }
+
+    /// The sat paid into each package at `npub`, as kept: what weighs it in
+    /// this node's own history.
+    pub fn bought(&self, npub: &str) -> HashMap<String, u64> {
+        let mut paid: HashMap<String, u64> = HashMap::new();
+        for kept in self.read(npub)["bought"].as_array().into_iter().flatten() {
+            if let (Some(package), Some(sat)) =
+                (kept["package"].as_str().filter(|id| is_package_id(id)), kept["sat"].as_u64())
+            {
+                let sum = paid.entry(package.to_string()).or_default();
+                *sum = sum.saturating_add(sat);
+            }
+        }
+        paid
     }
 
     /// Keep that order `order` was made at `npub`: `made` is how it is
@@ -1045,5 +1085,26 @@ mod tests {
         assert!(kept.keep_key("npub1x", B, &"cd".repeat(32)).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), slipped);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What was paid into each package: each purchase once, by what made
+    /// it, the same told again taking the place of what was kept of it;
+    /// nothing of a name not as the exit's are, or of nothing paid.
+    #[test]
+    fn what_was_paid_into_each_package() {
+        let dir = std::env::temp_dir().join(format!("fips-exit-pay-test-{}-bought", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kept = Kept { dir: Some(dir.clone()) };
+        let (one, two) = ("p0123456789abcdef", "pfedcba9876543210");
+        kept.keep_bought("npub1x", one, "o0000000000000001", 100).unwrap();
+        kept.keep_bought("npub1x", one, "o0000000000000002", 50).unwrap();
+        kept.keep_bought("npub1x", two, "channel-a", 10).unwrap();
+        kept.keep_bought("npub1x", two, "channel-a", 30).unwrap();
+        assert_eq!(kept.keep_bought("npub1x", "P0123", "o0000000000000003", 5), Ok(None));
+        assert_eq!(kept.keep_bought("npub1x", one, "o0000000000000004", 0), Ok(None));
+        let bought = kept.bought("npub1x");
+        assert_eq!((bought.get(one), bought.get(two), bought.len()), (Some(&150), Some(&30), 2));
+        assert!(kept.bought("npub1y").is_empty(), "another exit's are its own");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

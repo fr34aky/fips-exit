@@ -96,6 +96,13 @@ pub(crate) struct Session {
     pub paid: bool,
     /// When it said so while the tunnel carried nothing (unix seconds).
     pub unserved: Option<u64>,
+    /// The package it said was live: its name and its date; whether it said
+    /// later that it was not live any more; and the seconds of `seconds`
+    /// that went unserved while it said it was.
+    pub package: Option<String>,
+    pub until: Option<u64>,
+    pub over: bool,
+    pub unserved_seconds: u64,
 }
 
 impl Session {
@@ -117,11 +124,23 @@ impl Session {
             " drops={} seconds={} bytes_to={} bytes_from={}",
             self.drops, self.seconds, self.bytes_to, self.bytes_from
         ));
-        if self.paid || self.unserved.is_some() {
+        if self.paid || self.unserved.is_some() || self.package.is_some() {
             line.push_str(" paid=1");
         }
         if let Some(at) = self.unserved {
             line.push_str(&format!(" unserved={at}"));
+        }
+        if let Some(package) = &self.package {
+            line.push_str(&format!(" package={package}"));
+        }
+        if let Some(until) = self.until.filter(|&until| until != 0) {
+            line.push_str(&format!(" until={until}"));
+        }
+        if self.over {
+            line.push_str(" over=1");
+        }
+        if self.unserved_seconds > 0 {
+            line.push_str(&format!(" unserved_seconds={}", self.unserved_seconds));
         }
         line
     }
@@ -310,6 +329,11 @@ pub(crate) struct Sampler {
     /// packets went meanwhile and questions went unanswered, and when the
     /// last went.
     stalled: Option<(Instant, u64, u64, Instant)>,
+    /// Of the time under way with nothing back, the seconds counted as
+    /// `active_secs` are, and how many of them went into `unserved_secs`
+    /// since the exit said that time was unserved.
+    stall_secs: u64,
+    stall_unserved: u64,
     in_drop: bool,
     /// The session was said to end, for a long drop.
     ended: bool,
@@ -369,12 +393,14 @@ impl Sampler {
             let quiet = packets == 0 && self.stalled.is_none_or(|(_, packets, ..)| packets == 0);
             let sent = packets + questions > 0;
             let got = counts[1] > before[1] || (answers > 0 && quiet);
+            let secs = now.duration_since(then).as_secs_f64().round() as u64;
             if (sent || got) && ours() {
-                c.active_secs.fetch_add(now.duration_since(then).as_secs_f64().round() as u64, Ordering::Relaxed);
+                c.active_secs.fetch_add(secs, Ordering::Relaxed);
             }
             if got || wall.saturating_sub(then_wall) > ASLEEP {
-                (self.stalled, self.in_drop) = (None, false);
+                (self.stalled, self.in_drop, self.stall_secs, self.stall_unserved) = (None, false, 0, 0);
             } else if sent {
+                self.stall_secs += secs;
                 let (since, stalled_packets, stalled_questions, last) = self.stalled.get_or_insert((then, 0, 0, now));
                 *stalled_packets += packets;
                 *stalled_questions += unanswered;
@@ -392,6 +418,16 @@ impl Sampler {
                     }
                 }
             }
+        }
+        // The time under way said to be unserved (served.rs): its seconds
+        // so far, and from now on as they come.
+        let said = *c.unserved_stall.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((since, ..)) = self.stalled
+            && said == Some(since)
+            && ours()
+        {
+            c.unserved_secs.fetch_add(self.stall_secs - self.stall_unserved, Ordering::Relaxed);
+            self.stall_unserved = self.stall_secs;
         }
         self.last = Some((now, wall, counts));
         self.window.push_back((now, from_bytes));
@@ -433,6 +469,10 @@ mod tests {
             bytes_from: 2,
             paid: false,
             unserved: None,
+            package: None,
+            until: None,
+            over: false,
+            unserved_seconds: 0,
         }
     }
 
@@ -455,6 +495,10 @@ mod tests {
             bytes_from: 20000000,
             paid: true,
             unserved: None,
+            package: Some("p0123456789abcdef".into()),
+            until: Some(1800086400),
+            over: false,
+            unserved_seconds: 0,
         }
         .line();
         let vectors = include_str!("../../payd/proto/vectors/history.json");
@@ -662,6 +706,42 @@ mod tests {
     /// still sending, whether or not the exit ever answered; not for a lone
     /// connection unanswered, and no longer once anything comes back from
     /// the exit, carried or refused here.
+    /// A time with nothing back that the exit said was unserved counts
+    /// toward `unserved_secs` whole, from its start, as `active_secs` counts
+    /// it, until something comes back; another, not said to be, does not.
+    #[test]
+    fn a_time_said_unserved_counts_from_its_start() {
+        let c = Counters::default();
+        let mut sampler = Sampler::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let send = |sampler: &mut Sampler, s: u64| {
+            c.to_exit_packets.fetch_add(10, Ordering::Relaxed);
+            sampler.tick(&c, at(s), WALL + s);
+        };
+        sampler.tick(&c, at(0), WALL);
+        for s in (3..=60).step_by(3) {
+            send(&mut sampler, s);
+        }
+        let since = sampler.stalled_long(at(60)).expect("a minute of nothing back");
+        assert_eq!(c.unserved_secs.load(Ordering::Relaxed), 0, "not said yet");
+        *c.unserved_stall.lock().unwrap() = Some(since);
+        send(&mut sampler, 63);
+        assert_eq!(c.unserved_secs.load(Ordering::Relaxed), 63, "from its start");
+        send(&mut sampler, 66);
+        assert_eq!(c.unserved_secs.load(Ordering::Relaxed), 66);
+        // Something back: it ends there.
+        c.from_exit_packets.fetch_add(1, Ordering::Relaxed);
+        sampler.tick(&c, at(69), WALL + 69);
+        assert_eq!(c.unserved_secs.load(Ordering::Relaxed), 66);
+        // Another time with nothing back, not said to be unserved.
+        for s in (72..=150).step_by(3) {
+            send(&mut sampler, s);
+        }
+        assert_eq!(c.unserved_secs.load(Ordering::Relaxed), 66, "the time said was another");
+        assert_eq!(c.active_secs.load(Ordering::Relaxed), 150);
+    }
+
     #[test]
     fn a_minute_with_nothing_back_is_the_time_to_ask() {
         let c = Counters::default();

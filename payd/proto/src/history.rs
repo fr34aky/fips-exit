@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! # fips-exit-client: the sessions this node had through exits (docs/reputation.md)
-//! start=1800000000 end=1800003600 exit=fd12:3456::1 npub=npub1… reached=1 connect_ms=120 latency_ms=42 peak_bps=18000000 drops=0 seconds=3400 bytes_to=1000000 bytes_from=20000000 paid=1
+//! start=1800000000 end=1800003600 exit=fd12:3456::1 npub=npub1… reached=1 connect_ms=120 latency_ms=42 peak_bps=18000000 drops=0 seconds=3400 bytes_to=1000000 bytes_from=20000000 paid=1 package=p0123456789abcdef until=1800086400
 //! ```
 //!
 //! - `start`, `end`: unix seconds. `exit`: its fips address. `npub`: where
@@ -32,6 +32,14 @@
 //!   through the tunnel then got nothing back either: the first time in the
 //!   session, unix seconds; it says `paid` too. Left out where it did not;
 //!   0 is the same as left out.
+//! - `package`: the exit's name for that package (`p` and 16 hex digits),
+//!   where it said one; it says `paid` too. `until`: the package's date,
+//!   as the exit said it; left out where it said none, and 0 is none.
+//!   `over`: 1 where the exit said later in the session that the package
+//!   was not live any more (spent, past its date, this node taken out).
+//!   `unserved_seconds`: of `seconds`, those in which the tunnel carried
+//!   nothing back while the exit said the package was live, counted from
+//!   the start of each time that was `unserved`; left out where none.
 //!
 //! A word this reader does not know is passed over, so that a later
 //! daemon can say more. A line without `start`, `end`, `exit` and
@@ -57,6 +65,10 @@ pub const AVOID_DAYS: usize = 2;
 /// exit's payment service is asked whether this node's package is live: a
 /// session in which it said so was not served as paid (`unserved`).
 pub const UNSERVED_AFTER: u64 = 60;
+/// A package is not served as paid where more than one part in this many
+/// of the time it was in use went unserved (`unserved_seconds` of
+/// `seconds`): a tenth.
+pub const UNSERVED_PART: u64 = 10;
 
 /// One session: the daemon carrying traffic to one exit, from its start or
 /// the exit's change to its stop or the next change.
@@ -78,6 +90,19 @@ pub struct Session {
     pub paid: bool,
     /// When it said so while the tunnel carried nothing (unix seconds).
     pub unserved: Option<u64>,
+    /// The package it said was live: the exit's name for it, and its date.
+    pub package: Option<String>,
+    pub until: Option<u64>,
+    /// It said later in the session that the package was not live.
+    pub over: bool,
+    /// Of `seconds`, those the tunnel carried nothing back in while it
+    /// said the package was live.
+    pub unserved_seconds: u64,
+}
+
+/// An exit's name for a package, as it says one: `p` and 16 hex digits.
+pub fn is_package_id(id: &str) -> bool {
+    id.len() == 17 && id.starts_with('p') && id[1..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl Session {
@@ -99,11 +124,23 @@ impl Session {
             " drops={} seconds={} bytes_to={} bytes_from={}",
             self.drops, self.seconds, self.bytes_to, self.bytes_from
         ));
-        if self.paid || self.unserved.is_some() {
+        if self.paid || self.unserved.is_some() || self.package.is_some() {
             line.push_str(" paid=1");
         }
         if let Some(at) = self.unserved {
             line.push_str(&format!(" unserved={at}"));
+        }
+        if let Some(package) = &self.package {
+            line.push_str(&format!(" package={package}"));
+        }
+        if let Some(until) = self.until.filter(|&until| until != 0) {
+            line.push_str(&format!(" until={until}"));
+        }
+        if self.over {
+            line.push_str(" over=1");
+        }
+        if self.unserved_seconds > 0 {
+            line.push_str(&format!(" unserved_seconds={}", self.unserved_seconds));
         }
         line
     }
@@ -126,6 +163,10 @@ impl Session {
             bytes_from: 0,
             paid: false,
             unserved: None,
+            package: None,
+            until: None,
+            over: false,
+            unserved_seconds: 0,
         };
         for word in line.split_ascii_whitespace() {
             let (key, value) = word.split_once('=')?;
@@ -164,6 +205,21 @@ impl Session {
                 }
                 // 0 is none, as the daemon counts it.
                 "unserved" => session.unserved = Some(number()?).filter(|&at| at != 0),
+                "package" => {
+                    if !is_package_id(value) {
+                        return None;
+                    }
+                    session.package = Some(value.to_string());
+                }
+                "until" => session.until = Some(number()?).filter(|&until| until != 0),
+                "over" => {
+                    session.over = match value {
+                        "1" => true,
+                        "0" => false,
+                        _ => return None,
+                    }
+                }
+                "unserved_seconds" => session.unserved_seconds = number()?,
                 _ => {}
             }
         }
@@ -171,7 +227,7 @@ impl Session {
         session.end = end?;
         session.exit = exit?;
         session.reached = reached?;
-        session.paid |= session.unserved.is_some();
+        session.paid |= session.unserved.is_some() || session.package.is_some();
         (session.end >= session.start).then_some(session)
     }
 }
@@ -194,8 +250,9 @@ pub enum Standing {
     /// Neither: sessions that did not reach it, too few or on one day.
     None,
     /// The newest [`AVOID_AFTER`] sessions in [`WINDOW`] did not reach it,
-    /// on [`AVOID_DAYS`] days at least; or a session in [`WINDOW`] was not
-    /// served as paid (`unserved`).
+    /// on [`AVOID_DAYS`] days at least; or of its packages in [`WINDOW`]
+    /// that are over, those not served as paid weigh more than those that
+    /// were ([`InUse::served`], [`summary_weighed`]).
     Avoid,
 }
 
@@ -207,6 +264,22 @@ impl Standing {
             Standing::None => "none",
             Standing::Avoid => "avoid",
         }
+    }
+}
+
+/// Of a package, its sessions in [`WINDOW`] summed up: how long it was in
+/// use (`seconds`), and how much of that went unserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InUse {
+    pub seconds: u64,
+    pub unserved_seconds: u64,
+}
+
+impl InUse {
+    /// Served as paid: no more than one part in [`UNSERVED_PART`] of its
+    /// time in use unserved.
+    pub fn served(self) -> bool {
+        self.unserved_seconds.saturating_mul(UNSERVED_PART) <= self.seconds
     }
 }
 
@@ -226,12 +299,21 @@ pub struct Summary {
     pub seconds: u64,
     pub bytes_to: u64,
     pub bytes_from: u64,
-    /// Whether it served as paid: false where a session was not
-    /// (`unserved`), true where a session was paid and none was not; none
-    /// where no session was paid, as of an exit that sells nothing.
+    /// Whether it served as paid, of its packages that are over: false
+    /// where those it did not serve weigh more than those it did, true
+    /// where it served them all; none where neither, or where none is over
+    /// (as of an exit that sells nothing).
     pub served_as_paid: Option<bool>,
-    /// When it last did not (unix seconds).
+    /// When it last did not serve a package that is over as paid (unix
+    /// seconds): the first time in that package's newest session that was
+    /// `unserved`.
     pub unserved: Option<u64>,
+    /// Its packages that are over: how many it served as paid, and how
+    /// many not.
+    pub packages_served: usize,
+    pub packages_unserved: usize,
+    /// The package in use, not over yet: it is judged once it is.
+    pub running: Option<InUse>,
 }
 
 /// The middle value, the lower of two; none of none.
@@ -240,9 +322,74 @@ fn middle(mut values: Vec<u64>) -> Option<u64> {
     values.get(values.len().saturating_sub(1) / 2).copied()
 }
 
+/// One package's sessions, summed up.
+struct Package<'a> {
+    id: &'a str,
+    in_use: InUse,
+    until: Option<u64>,
+    over: bool,
+    /// When its newest session started.
+    newest: u64,
+    /// The newest `unserved` of its sessions.
+    unserved: Option<u64>,
+}
+
+/// The packages `of`'s sessions name, the newest first (`of` is), each
+/// with whether it is over at `now`: the exit said so, its date is past,
+/// or a later session names another.
+fn packages<'a>(of: &[&'a Session], now: u64) -> Vec<(Package<'a>, bool)> {
+    let mut packages: Vec<Package> = Vec::new();
+    for session in of {
+        let Some(id) = session.package.as_deref() else { continue };
+        let package = match packages.iter_mut().find(|p| p.id == id) {
+            Some(package) => package,
+            None => {
+                packages.push(Package {
+                    id,
+                    in_use: InUse::default(),
+                    until: None,
+                    over: false,
+                    newest: session.start,
+                    unserved: None,
+                });
+                packages.last_mut().expect("just pushed")
+            }
+        };
+        package.in_use.seconds = package.in_use.seconds.saturating_add(session.seconds);
+        package.in_use.unserved_seconds =
+            package.in_use.unserved_seconds.saturating_add(session.unserved_seconds.min(session.seconds));
+        package.until = package.until.max(session.until);
+        package.over |= session.over;
+        package.newest = package.newest.max(session.start);
+        package.unserved = package.unserved.max(session.unserved);
+    }
+    packages
+        .into_iter()
+        .map(|p| {
+            let later = of.iter().any(|s| s.start > p.newest && s.package.as_deref().is_some_and(|id| id != p.id));
+            let over = p.over || p.until.is_some_and(|until| until <= now) || later;
+            (p, over)
+        })
+        .collect()
+}
+
 /// Of `sessions`, those of the exit at `exit`, in [`WINDOW`] before `now`,
-/// summed up; none where there is none.
+/// summed up; none where there is none. Its packages each weigh the same.
 pub fn summary(sessions: &[Session], exit: Ipv6Addr, now: u64) -> Option<Summary> {
+    summary_weighed(sessions, exit, now, &|_| None)
+}
+
+/// [`summary`], each package that is over weighing what `sat_of` says was
+/// paid for it, where it says: what this node's own purchases say, which
+/// the history does not hold. One it says nothing of, or nothing paid for,
+/// weighs the middle of those it does say, and each the same where it
+/// says of none.
+pub fn summary_weighed(
+    sessions: &[Session],
+    exit: Ipv6Addr,
+    now: u64,
+    sat_of: &dyn Fn(&str) -> Option<u64>,
+) -> Option<Summary> {
     let mut of: Vec<&Session> =
         sessions.iter().filter(|s| s.exit == exit && s.end.saturating_add(WINDOW) >= now && s.start <= now).collect();
     if of.is_empty() {
@@ -254,13 +401,30 @@ pub fn summary(sessions: &[Session], exit: Ipv6Addr, now: u64) -> Option<Summary
     let mut days: Vec<u64> = newest.iter().map(|s| s.start / DAY).collect();
     days.dedup();
     let reached = of.iter().filter(|s| s.reached).count();
-    let unserved = of.iter().filter_map(|s| s.unserved).max();
-    let served_as_paid = match unserved {
-        Some(_) => Some(false),
-        None => of.iter().any(|s| s.paid).then_some(true),
+    let packages = packages(&of, now);
+    let ended: Vec<&Package> = packages.iter().filter(|(_, over)| *over).map(|(p, _)| p).collect();
+    let paid = |p: &Package| sat_of(p.id).filter(|&sat| sat > 0);
+    let otherwise = middle(ended.iter().filter_map(|p| paid(p)).collect()).unwrap_or(1);
+    let (mut served, mut unserved) = (0u64, 0u64);
+    for p in &ended {
+        let weight = paid(p).unwrap_or(otherwise);
+        match p.in_use.served() {
+            true => served = served.saturating_add(weight),
+            false => unserved = unserved.saturating_add(weight),
+        }
+    }
+    let not_served: Vec<&&Package> = ended.iter().filter(|p| !p.in_use.served()).collect();
+    let served_as_paid = if ended.is_empty() {
+        None
+    } else if unserved > served {
+        Some(false)
+    } else if not_served.is_empty() {
+        Some(true)
+    } else {
+        None
     };
     let unreached = newest.len() == AVOID_AFTER && newest.iter().all(|s| !s.reached) && days.len() >= AVOID_DAYS;
-    let standing = if unreached || unserved.is_some() {
+    let standing = if unreached || served_as_paid == Some(false) {
         Standing::Avoid
     } else if reached > 0 {
         Standing::Worked
@@ -281,7 +445,10 @@ pub fn summary(sessions: &[Session], exit: Ipv6Addr, now: u64) -> Option<Summary
         bytes_to: of.iter().map(|s| s.bytes_to).sum(),
         bytes_from: of.iter().map(|s| s.bytes_from).sum(),
         served_as_paid,
-        unserved,
+        unserved: not_served.iter().filter_map(|p| p.unserved).max(),
+        packages_served: ended.len() - not_served.len(),
+        packages_unserved: not_served.len(),
+        running: packages.iter().find(|(_, over)| !over).map(|(p, _)| p.in_use),
     })
 }
 
@@ -312,6 +479,8 @@ mod tests {
         assert_eq!(session.npub.as_deref(), fields["npub"].as_str());
         assert_eq!(session.peak_bps, opt(&fields["peak_bps"]));
         assert_eq!(session.paid, fields["paid"].as_bool().unwrap());
+        assert_eq!(session.package.as_deref(), fields["package"].as_str());
+        assert_eq!(session.until, opt(&fields["until"]));
     }
 
     #[test]
@@ -331,6 +500,12 @@ mod tests {
                     assert_eq!(read.drops, fields["drops"].as_u64().unwrap(), "{about}");
                     assert_eq!(read.paid, fields["paid"].as_bool().unwrap_or(false), "{about}");
                     assert_eq!(read.unserved, opt(&fields["unserved"]), "{about}");
+                    assert_eq!(read.package.as_deref(), fields["package"].as_str(), "{about}");
+                    assert_eq!(read.until, opt(&fields["until"]), "{about}");
+                    assert_eq!(read.over, fields["over"].as_bool().unwrap_or(false), "{about}");
+                    assert_eq!(read.unserved_seconds, fields["unserved_seconds"].as_u64().unwrap_or(0), "{about}");
+                    // Written again, it reads as the same session.
+                    assert_eq!(Session::read(&read.line()).as_ref(), Some(&read), "{about}");
                 }
             }
         }
@@ -342,7 +517,12 @@ mod tests {
             let about = case["case"].as_str().unwrap();
             let sessions = parse(case["history"].as_str().unwrap());
             let exit: Ipv6Addr = case["exit"].as_str().unwrap().parse().unwrap();
-            let got = summary(&sessions, exit, case["now"].as_u64().unwrap());
+            let sat = case["sat"].as_object().cloned().unwrap_or_default();
+            let sat_of = |id: &str| sat.get(id).and_then(Value::as_u64);
+            let got = summary_weighed(&sessions, exit, case["now"].as_u64().unwrap(), &sat_of);
+            if sat.is_empty() {
+                assert_eq!(got, summary(&sessions, exit, case["now"].as_u64().unwrap()), "{about}");
+            }
             match &case["summary"] {
                 Value::Null => assert_eq!(got, None, "{about}"),
                 want => {
@@ -359,6 +539,14 @@ mod tests {
                     assert_eq!(got.bytes_from, want["bytes_from"].as_u64().unwrap(), "{about}");
                     assert_eq!(got.served_as_paid, want["served_as_paid"].as_bool(), "{about}");
                     assert_eq!(got.unserved, opt(&want["unserved"]), "{about}");
+                    let count = |name: &str| want[name].as_u64().unwrap_or(0) as usize;
+                    assert_eq!(got.packages_served, count("packages_served"), "{about}");
+                    assert_eq!(got.packages_unserved, count("packages_unserved"), "{about}");
+                    let running = want["running"].as_object().map(|running| InUse {
+                        seconds: running["seconds"].as_u64().unwrap(),
+                        unserved_seconds: running["unserved_seconds"].as_u64().unwrap(),
+                    });
+                    assert_eq!(got.running, running, "{about}");
                 }
             }
         }

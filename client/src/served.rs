@@ -44,19 +44,30 @@ const LONGEST: Duration = Duration::from_secs(3600);
 const PING_WAIT: Duration = Duration::from_secs(5);
 
 /// What the exit's terms say of this node's package.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Package {
     /// None, or one that is not live.
     NotLive,
     /// Live. `ipv4`: carried over IPv4 too; false where another client of
     /// the exit derives the same inner IPv4 address, and IPv4 sent and not
-    /// answered is no sign then.
-    Live { ipv4: bool },
+    /// answered is no sign then. `id`: the exit's name for it, where it
+    /// said one as it should (`p` and 16 hex digits); `until`: its date,
+    /// where it said one (unix seconds). Without them the package is not
+    /// told from the next, and is not judged (docs/reputation.md).
+    Live { ipv4: bool, id: Option<String>, until: Option<u64> },
+}
+
+/// An exit's name for a package, as it says one: as fips-exit-proto's
+/// `history::is_package_id`.
+pub(crate) fn is_package_id(id: &str) -> bool {
+    id.len() == 17 && id.starts_with('p') && id[1..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// When the daemon asks, the status thread looking: once a session is
 /// reached, whether it is paid; and once in each time the tunnel carried
-/// nothing back for a minute, whether it is served as paid. One question at
+/// nothing back for a minute, whether it is served as paid, and so whether
+/// that time counts as unserved (`unserved_seconds`), or the package is
+/// over. One question at
 /// a time, in a thread of its own, so that the status goes on meanwhile; a
 /// question that got no answer is asked again, [`AGAIN`] later, and longer
 /// after each more in a row (`Unanswered`).
@@ -123,7 +134,7 @@ impl Asking {
         let c = &state.counters;
         let epoch = c.epoch.load(Ordering::Relaxed);
         let answered = *self.stall_answered.lock().unwrap_or_else(|e| e.into_inner());
-        let stall = stalled.filter(|since| answered != Some(*since) && c.unserved.load(Ordering::Relaxed) == 0);
+        let stall = stalled.filter(|since| answered != Some(*since));
         let reached = c.first_from_ms.load(Ordering::Relaxed) != 0;
         let paid = reached && self.paid_answered.load(Ordering::Relaxed) != epoch + 1;
         if stall.is_none() && !paid {
@@ -163,13 +174,13 @@ impl Asking {
                     // Not served: live, and the tunnel, tried, gave nothing
                     // back. Not tried over IPv4 where the exit carries this
                     // node over IPv6 alone.
-                    let unserved = match (stall, package) {
-                        (Some(_), Package::Live { ipv4 }) if ipv4 || check_to.is_ipv6() => {
-                            ping(&state, check_to) == Some(false)
+                    let unserved = match (stall, &package) {
+                        (Some(since), Package::Live { ipv4, .. }) if *ipv4 || check_to.is_ipv6() => {
+                            (ping(&state, check_to) == Some(false)).then_some((now, since))
                         }
-                        _ => false,
+                        _ => None,
                     };
-                    state.answered(epoch, exit, live, unserved.then_some(now));
+                    state.answered(epoch, exit, &package, unserved);
                 }
             }
             busy.store(false, Ordering::SeqCst);
@@ -379,7 +390,9 @@ fn body_of(answer: &[u8]) -> Option<&[u8]> {
 
 /// What the terms `body` say of the asker's package (`you.package`): its
 /// standing and whether it is carried over IPv4 (true where not said, as
-/// before the exit said it); none where `body` is not JSON as it should be.
+/// before the exit said it), its name and its date; none where `body` is
+/// not JSON as it should be. A name or a date not as it should be is
+/// none, and the standing stands.
 fn package_in(body: &[u8]) -> Option<Package> {
     let text = std::str::from_utf8(body).ok()?;
     let mut reader = Reader { text: text.as_bytes(), at: 0 };
@@ -398,20 +411,28 @@ fn package_in(body: &[u8]) -> Option<Package> {
         Some(Json::Bool(ipv4)) => *ipv4,
         Some(_) => return None,
     };
+    let id = match package.get("id") {
+        Some(Json::String(id)) if is_package_id(id) => Some(id.clone()),
+        _ => None,
+    };
+    let until = match package.get("until") {
+        Some(Json::Number(Some(until))) if *until != 0 => Some(*until),
+        _ => None,
+    };
     match package.get("standing") {
-        Some(Json::String(standing)) if standing == "live" => Some(Package::Live { ipv4 }),
+        Some(Json::String(standing)) if standing == "live" => Some(Package::Live { ipv4, id, until }),
         Some(Json::String(_)) => Some(Package::NotLive),
         _ => None,
     }
 }
 
-/// JSON, as much of it as the terms need read: numbers are checked and
-/// passed over.
+/// JSON, as much of it as the terms need read: numbers are checked, and
+/// kept where they are whole and not below 0 (a package's date).
 #[derive(Debug, PartialEq)]
 enum Json {
     Null,
     Bool(bool),
-    Number,
+    Number(Option<u64>),
     String(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
@@ -502,14 +523,16 @@ impl Reader<'_> {
                     }
                 }
             }
-            b'-' | b'0'..=b'9' => self.number().map(|()| Json::Number),
+            b'-' | b'0'..=b'9' => self.number().map(Json::Number),
             _ => None,
         }
     }
 
     /// A number as JSON writes one: `-`, then `0` or digits not starting
-    /// with it, then a fraction and an exponent, each if there.
-    fn number(&mut self) -> Option<()> {
+    /// with it, then a fraction and an exponent, each if there. Its value
+    /// where it is digits alone and fits.
+    fn number(&mut self) -> Option<Option<u64>> {
+        let from = self.at;
         let digits = |r: &mut Self| {
             let from = r.at;
             while r.text.get(r.at).is_some_and(u8::is_ascii_digit) {
@@ -531,7 +554,8 @@ impl Reader<'_> {
             }
             digits(self)?;
         }
-        Some(())
+        let written = std::str::from_utf8(&self.text[from..self.at]).ok()?;
+        Some(written.bytes().all(|b| b.is_ascii_digit()).then(|| written.parse().ok()).flatten())
     }
 
     /// A string, its escapes read; an unpaired surrogate is U+FFFD.
@@ -611,13 +635,23 @@ mod tests {
 
     const TERMS: &str = r#"{"version":1,"name":"An exit","price_msat_per_gb":1500,"packages":[{"id":"1gb","bytes":1000000000,"days":1,"sat":50,"note":null}],"you":{"address":"fd99::2","package":{"id":"p0123456789abcdef","standing":"live","bytes_left":750000000,"until":1800000000,"members":2,"ipv4":false}}}"#;
 
+    /// Live, as `TERMS` has it: carried over IPv4 or not.
+    fn live(ipv4: bool) -> Package {
+        Package::Live { ipv4, id: Some("p0123456789abcdef".into()), until: Some(1_800_000_000) }
+    }
+
+    /// Live, with neither a name nor a date.
+    fn live_unnamed(ipv4: bool) -> Package {
+        Package::Live { ipv4, id: None, until: None }
+    }
+
     #[test]
     fn the_standing_is_read_from_the_terms() {
-        assert_eq!(package_in(TERMS.as_bytes()), Some(Package::Live { ipv4: false }));
+        assert_eq!(package_in(TERMS.as_bytes()), Some(live(false)));
         let four = TERMS.replace("\"ipv4\":false", "\"ipv4\":true");
-        assert_eq!(package_in(four.as_bytes()), Some(Package::Live { ipv4: true }));
+        assert_eq!(package_in(four.as_bytes()), Some(live(true)));
         let unsaid = TERMS.replace(",\"ipv4\":false", "");
-        assert_eq!(package_in(unsaid.as_bytes()), Some(Package::Live { ipv4: true }), "as before the exit said it");
+        assert_eq!(package_in(unsaid.as_bytes()), Some(live(true)), "as before the exit said it");
         let over = TERMS.replace("\"live\"", "\"used-up\"");
         assert_eq!(package_in(over.as_bytes()), Some(Package::NotLive));
         // No package: none said, or null.
@@ -626,16 +660,36 @@ mod tests {
         assert_eq!(package_in(br#"{"version":1}"#), Some(Package::NotLive));
         // Escapes, spaces, numbers of every form, and nesting.
         let odd = r#" { "you" : { "package" : { "standing" : "l\u0069ve", "n" : [-0.5e+3, 0, 12, {"a": [true, false, null]}], "s": "\ud83d\ude00\"\\\/" } } } "#;
-        assert_eq!(package_in(odd.as_bytes()), Some(Package::Live { ipv4: true }));
+        assert_eq!(package_in(odd.as_bytes()), Some(live_unnamed(true)));
         // The last of a member said twice, as most readers take it.
         assert_eq!(
             package_in(br#"{"you":{"package":{"standing":"over","standing":"live"}}}"#),
-            Some(Package::Live { ipv4: true })
+            Some(live_unnamed(true))
         );
         // A high surrogate not followed by a low one: U+FFFD, and what comes
         // after it read on its own.
         let mut reader = Reader { text: br#""\ud83d\u0041""#, at: 0 };
         assert_eq!(reader.string().as_deref(), Some("\u{FFFD}A"));
+    }
+
+    /// A name or a date not as it should be is none, and the standing
+    /// stands: the package is still live, only not told from the next.
+    #[test]
+    fn a_name_or_a_date_not_as_it_should_be_is_none() {
+        for (from, to) in [
+            ("\"p0123456789abcdef\"", "\"P0123456789ABCDEF\""),
+            ("\"p0123456789abcdef\"", "\"p0123\""),
+            ("\"p0123456789abcdef\"", "17"),
+        ] {
+            let terms = TERMS.replace(from, to);
+            let Some(Package::Live { id, until, .. }) = package_in(terms.as_bytes()) else { panic!("{to}") };
+            assert_eq!((id, until), (None, Some(1_800_000_000)), "{to}");
+        }
+        for until in ["0", "null", "-5", "1.8e9", "\"soon\"", "99999999999999999999"] {
+            let terms = TERMS.replace("1800000000", until);
+            let Some(Package::Live { id, until: read, .. }) = package_in(terms.as_bytes()) else { panic!("{until}") };
+            assert_eq!((id.as_deref(), read), (Some("p0123456789abcdef"), None), "{until}");
+        }
     }
 
     #[test]
@@ -716,7 +770,7 @@ mod tests {
         let (port, server) = serve(answer.into_bytes(), Duration::ZERO);
         let stream = TcpStream::connect(("::1", port)).unwrap();
         let body = exchange(stream, "npub1exit", Instant::now()).unwrap();
-        assert_eq!(package_in(&body), Some(Package::Live { ipv4: false }));
+        assert_eq!(package_in(&body), Some(live(false)));
         let asked = server.join().unwrap();
         assert!(asked.starts_with("GET /v1/terms HTTP/1.1\r\nHost: npub1exit.fips:5170\r\n"), "{asked}");
     }

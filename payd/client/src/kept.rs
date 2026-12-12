@@ -416,8 +416,11 @@ impl Kept {
             }
         }
         // What each exit of this node's names: by its newest advert read,
-        // never by one older than what was counted already.
-        named.retain(|exit, _| own(exit));
+        // never by one older than what was counted already. A date counted
+        // that is later than any advert may be (MAX_SKEW_SECS), read while
+        // the clocks were ahead, counts no more: it would hold the exit to
+        // what it named then until that date came.
+        named.retain(|exit, (_, at)| own(exit) && *at <= now.saturating_add(fips_exit_proto::MAX_SKEW_SECS));
         for (exit, (operator, at)) in named_by_own {
             if own(exit) && named.get(exit).is_none_or(|(_, counted)| at >= counted) {
                 named.insert(exit.clone(), (operator.clone(), *at));
@@ -876,6 +879,13 @@ mod tests {
         kept.keep_lists(&[], &[], &HashMap::new(), &|_: &str| false, 10_000).unwrap();
         assert!(pinned().is_empty());
         assert!(kept.state().unwrap().1.is_empty());
+        // A date counted while the clocks were ahead counts no more once it
+        // is later than any advert may be: the advert read now decides.
+        let ahead = 10_000 + 10 * 86_400;
+        kept.keep_lists(&[&next], &[&next.operator], &names(Some(&next), ahead), &own, ahead).unwrap();
+        assert_eq!(pinned(), vec![next.operator.clone()]);
+        kept.keep_lists(&[&runs], &[&runs.operator], &names(Some(&runs), 10_001), &own, 10_001).unwrap();
+        assert_eq!(pinned(), vec![runs.operator.clone()], "not held to a date from the future");
         // A file written without "named": what "runs" says counts, as of no
         // date, until an advert is read.
         let line = |runs: Value| {

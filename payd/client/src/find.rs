@@ -981,18 +981,18 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     );
     let run: Vec<Option<&(operators::Known, bool)>> = found.iter().map(runs).collect();
     // Kept: the newer list of each operator kept already, and of each shown
-    // now; never one that an exit this node used has named in its advert.
+    // now; never one that the newest advert of an exit this node used names.
     // That is the exit's word, signed with its key: a list naming the exit
     // is anyone's (docs/reputation.md, phase 5, Kept). Of every advert read,
     // not only those listed. An exit leaves it only where the history said
     // it is not in it: a history that could not be read takes nothing away.
     let used: std::collections::HashSet<std::net::Ipv6Addr> = sessions.iter().map(|session| session.exit).collect();
     let own = |exit: &str| operators::key_of(exit).is_some_and(|key| used.contains(&identity::key_address(&key)));
-    let named_by_own: std::collections::HashMap<String, String> = newest_adverts(&events, at)
+    let named_by_own: std::collections::HashMap<String, (Option<String>, u64)> = newest_adverts(&events, at)
         .into_iter()
         .filter_map(|found| {
             let exit = identity::npub_key(&found.npub).map(|key| hex(&key))?;
-            own(&exit).then_some((exit, found.advert.operator?))
+            own(&exit).then_some((exit, (found.advert.operator, found.created_at)))
         })
         .collect();
     let still_own = |exit: &str| !history_said || own(exit);

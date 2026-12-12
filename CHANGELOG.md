@@ -14,12 +14,14 @@ exit is to weigh what the buyer paid there, without saying who they are:
 the exit signs blind tokens at each purchase, one for each part of the
 price, and publishes the keys they are checked with. This release is that
 side, phase 3a of the [reputation of
-exits](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/reputation.md): an exit that sells makes token keys from its
-wallet's seed and signs the blinded messages a purchase or a channel
-payment sends, and `fips-exit advert` signs and publishes the certificate
-of those keys; the relay on the mesh takes certificates. The buyer's side,
-which blinds, keeps the tokens and sends reports, is phase 3b: until then
-no client sends anything to sign, and nothing a buyer sees changes.
+exits](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/reputation.md).
+An exit that sells makes token keys from its wallet's seed and signs the
+blinded messages a purchase or a channel payment sends, and `fips-exit
+advert` signs and publishes the certificate of those keys; the relay on
+the mesh takes certificates. The buyers' side, which blinds, keeps the
+tokens and sends reports, is phase 3b, and the reports shown in `find`
+and fips2go are 3c: until then no client sends anything to sign, and
+nothing a buyer sees changes.
 
 The payment service (`fips-exit-payd`), the `fips-exit` script,
 `fips-exit-proto` (0.8.0, with the feature `tokens` and its vectors) and
@@ -32,10 +34,12 @@ instead, as an archive's is built without them), then `sudo systemctl
 restart fips-exit-payd`. The payment service makes its token keys in the
 background once it starts again, and the next hourly run of `fips-exit
 advert` after that signs and sends their certificate. An exit that sells
-nothing need not be updated; updated, it signs a certificate without keys,
-which says it gives no tokens. A client need not be updated. On a relay on the mesh: the files of `relay/` from
-`v0.15.0`, as [Keeping it up to
-date](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/relay-on-the-mesh.md#keeping-it-up-to-date) says.
+nothing need not be updated; updated, it signs a certificate without
+keys, which says it gives no tokens. A client need not be updated. On a
+relay on the mesh: the files of `relay/` from `v0.15.0`, as [Keeping it
+up to
+date](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/relay-on-the-mesh.md#keeping-it-up-to-date)
+says.
 
 ### Added
 
@@ -45,9 +49,11 @@ date](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/relay-on-the-mesh.m
   restored from its seed makes the same keys; it keeps them in `payd.db`
   for six periods. `/v1/terms` names the key set (`"tokens": {"period",
   "keys"}`) where something is sold and its keys exist. `fips-exit
-  token-keys` lists the current and the next period's public keys, and
-  `fips-exit token-keys renew [<generation>]` moves to new keys after a
-  leak, and never back ([Selling access](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/selling-access.md)).
+  token-keys` lists the current period's public keys, and the next one's
+  from a week before it begins. `fips-exit token-keys renew
+  [<generation>]` moves to new keys after a leak, and never back: note the
+  generation it shows beside the seed, as a machine restored at generation
+  0 makes the leaked keys again ([Selling access](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/selling-access.md)).
 - Tokens at purchase: `POST /v1/orders` takes `"tokens": {"keys",
   "blinded"}` with a purchase by token, by invoice or on the chain, one
   blinded message for each token the price is split into (at most 50).
@@ -84,7 +90,8 @@ date](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/relay-on-the-mesh.m
 
 - The relay on the mesh takes exits' certificates of their token keys, in
   the form `fips-exit advert` signs them, of the last four periods or the
-  next, and at most three of a period from one key; its daily prune job
+  next, and at most three of a period from one key since its policy last
+  started; its daily prune job
   deletes older ones. Reports, and the names put to them, come with phase
   3b ([Running a relay on the mesh](https://github.com/fr34aky/fips-exit/blob/v0.15.0/docs/relay-on-the-mesh.md)).
 

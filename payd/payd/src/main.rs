@@ -224,16 +224,9 @@ async fn run() -> Result<(), String> {
         tokio::spawn(wallets.keep());
     }
     let site = Arc::new(site);
-    // The token keys, before the terms name them: made from the seed where
-    // the store has none of the current period (docs/reputation.md, *Token
-    // keys*).
-    match tokens::ensure(&site).await {
-        Ok(sets) if !sets.is_empty() => {
-            eprintln!("fips-exit-payd: tokens are signed with key set {} (period {})", sets[0].id(), sets[0].period)
-        }
-        Ok(_) => {}
-        Err(e) => eprintln!("fips-exit-payd: token keys: {e}; no tokens are given until they are made"),
-    }
+    // The token keys: made from the seed where the store has none of the
+    // current period (docs/reputation.md, *Token keys*), off the service's
+    // threads, while it answers. The terms name no key set until then.
     tokio::spawn(tokens::keep(site.clone()));
     // Which tokens are out, and what each mint's wallet holds, before
     // anything is sold: a wallet that is full sells nothing from the start.

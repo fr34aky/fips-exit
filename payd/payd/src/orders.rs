@@ -355,6 +355,8 @@ pub struct Desk {
     /// And of the payment channels, in a build that takes them.
     #[cfg(feature = "channels")]
     pub channels: crate::channels::Channels,
+    /// Held while token keys are made: one making at a time.
+    pub making_keys: tokio::sync::Mutex<()>,
 }
 
 /// An order being worked on by a request, until this is dropped.
@@ -387,6 +389,7 @@ impl Desk {
             sweeping: crate::payouts::Sweeping::default(),
             #[cfg(feature = "channels")]
             channels: crate::channels::Channels::default(),
+            making_keys: tokio::sync::Mutex::new(()),
         }
     }
 

@@ -238,8 +238,9 @@ const SCHEMA: &[&str] = &[
 ",
 ];
 
-/// A token key as it is kept: of a period and a generation, for `sat`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A token key as it is made and kept: of a period and a generation, for
+/// `sat`. Shown, it shows nothing of its secret.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenKey {
     pub period: u64,
     pub generation: u32,
@@ -250,6 +251,17 @@ pub struct TokenKey {
     pub public: Vec<u8>,
     /// PKCS#8, DER.
     pub secret: Vec<u8>,
+}
+
+impl std::fmt::Debug for TokenKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenKey")
+            .field("period", &self.period)
+            .field("generation", &self.generation)
+            .field("sat", &self.sat)
+            .field("id", &hex(&self.id))
+            .finish_non_exhaustive()
+    }
 }
 
 /// The most a package may be granted: what the daemon takes.
@@ -1406,19 +1418,6 @@ impl Store {
 
     // ---- token keys -----------------------------------------------------------
 
-    const TOKEN_KEY: &str = "SELECT period, generation, sat, id, public, secret FROM token_keys";
-
-    fn token_key_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<TokenKey> {
-        Ok(TokenKey {
-            period: as_u64(row.get(0)?),
-            generation: u32::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-            sat: as_u64(row.get(2)?),
-            id: row.get::<_, Vec<u8>>(3)?.try_into().unwrap_or([0; 32]),
-            public: row.get(4)?,
-            secret: row.get(5)?,
-        })
-    }
-
     /// The generation token keys are made of now.
     pub fn token_generation(&self) -> Result<u32, Refused> {
         let kept: Option<i64> =
@@ -1442,13 +1441,15 @@ impl Store {
         Ok(u32::try_from(now).unwrap_or(u32::MAX))
     }
 
-    /// The keys of `period` and `generation`, from the least denomination
-    /// up.
-    pub fn token_keys(&self, period: u64, generation: u32) -> Result<Vec<TokenKey>, Refused> {
+    /// The public keys of `period` and `generation`, with the denomination
+    /// each is for, from the least up. Their secrets are read only where
+    /// something is signed.
+    pub fn token_publics(&self, period: u64, generation: u32) -> Result<Vec<(u64, Vec<u8>)>, Refused> {
         let db = self.db();
         let mut query =
-            db.prepare_cached(&format!("{} WHERE period = ?1 AND generation = ?2 ORDER BY sat", Store::TOKEN_KEY))?;
-        let keys = query.query_map(params![as_i64(period), i64::from(generation)], Store::token_key_of)?;
+            db.prepare_cached("SELECT sat, public FROM token_keys WHERE period = ?1 AND generation = ?2 ORDER BY sat")?;
+        let keys = query
+            .query_map(params![as_i64(period), i64::from(generation)], |row| Ok((as_u64(row.get(0)?), row.get(1)?)))?;
         Ok(keys.collect::<rusqlite::Result<_>>()?)
     }
 

@@ -25,6 +25,8 @@ arrives in a wallet of the service's own:
   fips-exit wallet                                       what the wallet holds at each mint, and what was sold
   fips-exit orders                                       what was paid, by whom, for what
   fips-exit channels                                     the payment channels, where the service takes them
+  fips-exit token-keys                                   the keys the tokens buyers are given are signed with
+  fips-exit token-keys renew [generation]                new ones, after a leak of the seed or of payd.db
 
 What the wallet holds is taken out of it by these, and by nothing a buyer
 does. SWEEP_TO in the config (a Lightning address, a BOLT12 offer or a
@@ -2414,6 +2416,46 @@ def cmd_orders(as_json=False):
         print("(none)")
 
 
+# A period of the token keys, in seconds (payd/proto/src/tokens.rs: PERIOD).
+TOKEN_PERIOD = 2_592_000
+
+
+def cmd_token_keys(*args):
+    """The keys the payment service signs the tokens buyers are given with
+    (docs/reputation.md, phase 3): the current period's and the next one's,
+    once they are made. `renew [generation]` moves to new keys, after a leak
+    of the seed or of payd.db: the generation is to be noted beside the
+    seed, as a machine restored from it makes generation 0's keys again."""
+    if not args:
+        line = "token-keys"
+    elif args[0] == "renew" and len(args) <= 2:
+        generation = args[1] if len(args) == 2 else None
+        if generation is not None and not (generation.isdigit() and len(generation) <= 9):
+            die("a generation is a number")
+        line = "token-keys renew" + (f" {int(generation)}" if generation is not None else "")
+    else:
+        sys.exit(__doc__)
+    # Making keys takes a while on a small machine.
+    lines = payd(line, wait=300)
+    if lines[-1] == "ok 0":
+        print("Nothing is sold here (no mint in MINTS, or no package), and there are no token keys.")
+        return
+    shown_generation = None
+    for words in (each.split(" ") for each in lines[:-1]):
+        try:
+            _, period, generation, key_set = words[:4]
+            begins = time.strftime("%Y-%m-%d", time.gmtime(int(period) * TOKEN_PERIOD))
+            ends = time.strftime("%Y-%m-%d", time.gmtime((int(period) + 1) * TOKEN_PERIOD))
+            shown_generation = int(generation)
+        except (ValueError, OverflowError, OSError):
+            die(f"the payment service said something that is not a key set: {shown(' '.join(words), 200)}")
+        print(f"period {shown(period, 20)} ({begins} to {ends}): key set {shown(key_set, 64)}, "
+              f"generation {shown_generation}, {len(words) - 4} keys")
+    if args:
+        print(f"The token keys are of generation {shown_generation} now. Write that down beside the wallet's "
+              "seed: a machine restored from the seed makes generation 0's keys, and is to be renewed to it.")
+
+
 def cmd_channels():
     """The payment channels: what was found of each mint named for them, and
     the newest channels."""
@@ -2557,7 +2599,8 @@ def main(argv):
     commands = {"up": cmd_up, "down": cmd_down, "add": cmd_add, "remove": cmd_remove,
                 "list": cmd_list, "status": cmd_status, "accounts": cmd_accounts, "advert": cmd_advert,
                 "grant": cmd_grant, "packages": cmd_packages, "top-up": cmd_top_up, "members": cmd_members,
-                "revoke": cmd_revoke, "wallet": cmd_wallet, "orders": cmd_orders, "channels": cmd_channels}
+                "revoke": cmd_revoke, "wallet": cmd_wallet, "orders": cmd_orders, "channels": cmd_channels,
+                "token-keys": cmd_token_keys}
     if len(argv) < 2 or argv[1] not in commands:
         sys.exit(__doc__)
     if argv[1] in ("status", "accounts", "wallet", "orders", "packages") and "--json" in argv[2:]:

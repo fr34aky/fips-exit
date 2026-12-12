@@ -564,17 +564,22 @@ tried* is what nobody has run yet.
   release to the next. Where it does not, a restored machine makes other
   keys: *changed its token keys* for the rest of that period, as when keys
   are lost.
-- **After a leak,** `fips-exit-payd token-keys renew` moves to the next
+- **After a leak,** `fips-exit token-keys renew` moves to the next
   generation: new keys for the current and the next period, a second key
   set, shown as *changed its token keys*, which is what it is. A leaked
   key lets its holder sign tokens, and so reports of any weight, until
   then. The generation is in `payd.db`; the operator notes it beside the
   seed, as a machine restored at generation 0 would make the leaked keys
-  again.
+  again. The terms name the new key set at once, and its certificate is
+  on the relays from the advert's next run, within the hour: a buyer in
+  between is told that the exit's keys are not those on the relays, and
+  buys without tokens.
 - **Made ahead.** A period's keys are made 7 days before it begins, so that
   its certificate is on the relays before any buyer needs it. A period's
-  private keys are kept 4 periods, longer than an onchain order waits (90
-  days), and then deleted.
+  private keys are kept 6 periods, and then deleted: an order by address
+  can still be paid some 100 days after it was made (two days of the
+  address, a week of patience, 90 days kept for what comes late), and its
+  tokens are signed then.
 - **Shown to the advert, not to buyers.** A new admin command,
   `token-keys`, lists the public keys of the current and the next period
   for `fips-exit advert`, or says that payd sells nothing. payd's terms

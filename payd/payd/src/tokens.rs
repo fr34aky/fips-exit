@@ -12,7 +12,10 @@
 //!
 //! A period's keys are made a week (`AHEAD`) before it begins, so that its
 //! certificate is on the relays before any buyer needs it, and forgotten
-//! once it is [`KEPT`] periods old, longer than an order waits to be paid.
+//! once it is [`KEPT`] periods old: longer than an order made with them can
+//! still be paid. They are made off the service's threads, one making at a
+//! time, and the service answers meanwhile: its terms name no key set until
+//! there is one.
 //! The operator's command `token-keys` lists the current period's keys and
 //! the next one's, once they are made, for `fips-exit advert`, which signs
 //! them; `token-keys renew` moves to the next generation after a leak. The
@@ -38,10 +41,17 @@ use crate::sync::unix_now;
 /// What a token key's stream is keyed with, before the period, the
 /// denomination and the generation.
 const INFO: &[u8] = b"fips-exit token key";
-/// How many periods a period's keys are kept, its own among them.
-pub const KEPT: u64 = 4;
-/// How often keys that are due are made, and old ones forgotten.
+/// How many periods a period's keys are kept, its own among them. An order
+/// is made with the keys of its period, or of the next within a day of its
+/// end, and an order by address can still be paid some 100 days after it
+/// was made (two days of the address, a week of patience, 90 days kept for
+/// what comes late: `invoices`); its tokens are signed then. Six periods are
+/// 150 days after the period ends.
+pub const KEPT: u64 = 6;
+/// How often keys that are due are made, and old ones forgotten; and how
+/// soon again where they could not be.
 const AGAIN: Duration = Duration::from_secs(3600);
+const SOON: Duration = Duration::from_secs(60);
 
 /// What the token keys are made from: HKDF-Extract (SHA-256) of the
 /// wallet's seed, without a salt.
@@ -69,17 +79,18 @@ fn stream(root: &[u8; 32], period: u64, sat: u64, generation: u32) -> [u8; 32] {
     stream
 }
 
-/// A period's keys, of one generation, from the least denomination up.
+/// A period's public keys, of one generation, each with the denomination
+/// it is for, from the least up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySet {
     pub period: u64,
     pub generation: u32,
-    pub keys: Vec<TokenKey>,
+    pub keys: Vec<(u64, Vec<u8>)>,
 }
 
 impl KeySet {
     pub fn id(&self) -> String {
-        key_set_id(&self.keys.iter().map(|key| key.public.clone()).collect::<Vec<_>>())
+        key_set_id(&self.keys.iter().map(|(_, public)| public.clone()).collect::<Vec<_>>())
     }
 }
 
@@ -105,8 +116,8 @@ fn periods(now: u64) -> Vec<u64> {
 
 /// The key set of `period` at `generation`, if it is whole.
 fn kept(store: &Store, period: u64, generation: u32) -> Result<Option<KeySet>, String> {
-    let keys = store.token_keys(period, generation).map_err(|e| e.to_string())?;
-    let whole = keys.len() == DENOMINATIONS.len() && keys.iter().zip(DENOMINATIONS).all(|(key, sat)| key.sat == sat);
+    let keys = store.token_publics(period, generation).map_err(|e| e.to_string())?;
+    let whole = keys.len() == DENOMINATIONS.len() && keys.iter().zip(DENOMINATIONS).all(|((sat, _), of)| *sat == of);
     Ok(whole.then_some(KeySet { period, generation, keys }))
 }
 
@@ -114,6 +125,16 @@ fn kept(store: &Store, period: u64, generation: u32) -> Result<Option<KeySet>, S
 /// and the keys of periods no longer kept, forgotten.
 fn at(store: &Store, root: &[u8; 32], now: u64) -> Result<Vec<KeySet>, String> {
     let generation = store.token_generation().map_err(|e| e.to_string())?;
+    let sets = of_generation(store, root, now, generation)?;
+    let forgotten = store.token_keys_forget(period_of(now).saturating_sub(KEPT - 1)).map_err(|e| e.to_string())?;
+    if forgotten > 0 {
+        eprintln!("fips-exit-payd: {forgotten} token key(s) of periods no longer kept forgotten");
+    }
+    Ok(sets)
+}
+
+/// The key sets of `generation` at `now`, made where they are not kept.
+fn of_generation(store: &Store, root: &[u8; 32], now: u64, generation: u32) -> Result<Vec<KeySet>, String> {
     let mut sets = Vec::new();
     for period in periods(now) {
         if let Some(set) = kept(store, period, generation)? {
@@ -129,10 +150,6 @@ fn at(store: &Store, root: &[u8; 32], now: u64) -> Result<Vec<KeySet>, String> {
         eprintln!("fips-exit-payd: token keys made for period {period}, generation {generation}: key set {}", set.id());
         sets.push(set);
     }
-    let forgotten = store.token_keys_forget(period_of(now).saturating_sub(KEPT - 1)).map_err(|e| e.to_string())?;
-    if forgotten > 0 {
-        eprintln!("fips-exit-payd: {forgotten} token key(s) of periods no longer kept forgotten");
-    }
     Ok(sets)
 }
 
@@ -141,25 +158,33 @@ fn at(store: &Store, root: &[u8; 32], now: u64) -> Result<Vec<KeySet>, String> {
 /// service's threads.
 pub async fn ensure(site: &Site) -> Result<Vec<KeySet>, String> {
     let Some(desk) = site.desk.as_ref().filter(|_| sells(site)) else { return Ok(Vec::new()) };
+    let _one = desk.making_keys.lock().await;
     let (store, root) = (site.store.clone(), desk.wallets.token_root);
     tokio::task::spawn_blocking(move || at(&store, &root, unix_now())).await.map_err(|e| e.to_string())?
 }
 
 /// Move to `generation`, or to the one after the current: new keys, a new
-/// key set, for the current period and the next. Never back. The key sets
-/// there are then.
+/// key set, for the current period and the next. Never back. The keys are
+/// made first, and the generation moves only once they are kept: a renewal
+/// that fails leaves it where it was. The key sets there are then.
 pub async fn renew(site: &Site, generation: Option<u32>) -> Result<Vec<KeySet>, String> {
-    if !sells(site) {
+    let Some(desk) = site.desk.as_ref().filter(|_| sells(site)) else {
         return Err("nothing is sold here, and there are no token keys".into());
-    }
+    };
+    let one = desk.making_keys.lock().await;
     let now = site.store.token_generation().map_err(|e| e.to_string())?;
     let to = match generation {
         Some(to) if to > now => to,
         Some(to) => return Err(format!("the token keys are of generation {now}: {to} is not later")),
         None => now.checked_add(1).ok_or("no generation after this one")?,
     };
+    let (store, root) = (site.store.clone(), desk.wallets.token_root);
+    tokio::task::spawn_blocking(move || of_generation(&store, &root, unix_now(), to))
+        .await
+        .map_err(|e| e.to_string())??;
     site.store.token_generation_set(to).map_err(|e| e.to_string())?;
     eprintln!("fips-exit-payd: the token keys are renewed: generation {to}, from {now}");
+    drop(one);
     ensure(site).await
 }
 
@@ -178,10 +203,14 @@ pub fn terms(site: &Site, now: u64) -> Option<Terms> {
 /// every hour.
 pub async fn keep(site: Arc<Site>) {
     loop {
-        if let Err(e) = ensure(&site).await {
-            eprintln!("fips-exit-payd: token keys: {e}");
-        }
-        tokio::time::sleep(AGAIN).await;
+        let wait = match ensure(&site).await {
+            Ok(_) => AGAIN,
+            Err(e) => {
+                eprintln!("fips-exit-payd: token keys: {e}; no tokens are given until they are made");
+                SOON
+            }
+        };
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -190,11 +219,8 @@ pub async fn keep(site: Arc<Site>) {
 pub fn listed(sets: &[KeySet]) -> String {
     let mut out = String::new();
     for set in sets {
-        let keys: Vec<String> = set
-            .keys
-            .iter()
-            .map(|key| format!("{}:{}", key.sat, fips_exit_proto::tokens::base64(&key.public)))
-            .collect();
+        let keys: Vec<String> =
+            set.keys.iter().map(|(sat, public)| format!("{sat}:{}", fips_exit_proto::tokens::base64(public))).collect();
         out.push_str(&format!("period {} {} {} {}\n", set.period, set.generation, set.id(), keys.join(" ")));
     }
     format!("{out}ok {}\n", sets.len())
@@ -215,6 +241,9 @@ mod tests {
         let root = root(&SEED);
         let key = make(&root, 700, 100, 0).unwrap();
         assert_eq!(make(&root, 700, 100, 0), Some(key.clone()));
+        // Shown, it shows nothing of its secret.
+        assert!(!format!("{key:?}").contains(&hex(&key.secret)[..16]));
+        assert!(!format!("{key:?}").contains(&format!("{:?}", &key.secret[..8])));
         // Another denomination, period, generation or seed: another key.
         let others = [
             make(&root, 700, 10, 0).unwrap(),
@@ -260,12 +289,12 @@ mod tests {
         let sets = at(&store, &root, begins + PERIOD - AHEAD).unwrap();
         assert_eq!(sets.iter().map(|set| set.period).collect::<Vec<_>>(), vec![700, 701]);
         assert_eq!(sets[0], first);
-        // Kept four periods; the keys of the one before those go.
-        at(&store, &root, begins + 3 * PERIOD).unwrap();
-        assert_eq!(store.token_keys(700, 0).unwrap().len(), 5);
-        at(&store, &root, begins + 4 * PERIOD).unwrap();
-        assert!(store.token_keys(700, 0).unwrap().is_empty());
-        assert_eq!(store.token_keys(701, 0).unwrap().len(), 5);
+        // Kept six periods; the keys of the one before those go.
+        at(&store, &root, begins + 5 * PERIOD).unwrap();
+        assert_eq!(store.token_publics(700, 0).unwrap().len(), 5);
+        at(&store, &root, begins + 6 * PERIOD).unwrap();
+        assert!(store.token_publics(700, 0).unwrap().is_empty());
+        assert_eq!(store.token_publics(701, 0).unwrap().len(), 5);
     }
 
     #[test]
@@ -279,7 +308,7 @@ mod tests {
         assert_eq!((after.period, after.generation), (700, 1));
         assert_ne!(after.id(), before.id());
         // Kept beside them: what was asked of the first is still signed.
-        assert_eq!(store.token_keys(700, 0).unwrap(), before.keys);
+        assert_eq!(store.token_publics(700, 0).unwrap(), before.keys);
         // Not back to keys that were left behind.
         assert_eq!(store.token_generation_set(0).unwrap(), 1);
         assert_eq!(at(&store, &root, now).unwrap().remove(0), after);
@@ -294,10 +323,10 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let words: Vec<&str> = lines[0].split(' ').collect();
         assert_eq!(&words[..4], &["period", "700", "0", sets[0].id().as_str()]);
-        for (word, key) in words[4..].iter().zip(&sets[0].keys) {
-            let (sat, public) = word.split_once(':').unwrap();
-            assert_eq!(sat, key.sat.to_string());
-            assert_eq!(fips_exit_proto::tokens::from_base64(public), Some(key.public.clone()));
+        for (word, (sat, public)) in words[4..].iter().zip(&sets[0].keys) {
+            let (shown_sat, shown) = word.split_once(':').unwrap();
+            assert_eq!(shown_sat, sat.to_string());
+            assert_eq!(fips_exit_proto::tokens::from_base64(shown).as_ref(), Some(public));
         }
         assert_eq!(words.len(), 9);
         assert_eq!(lines[1], "ok 1");

@@ -193,7 +193,7 @@ pub(crate) struct Counters {
     from_exit_malformed: AtomicU64,
     from_exit_not_to_us: AtomicU64,
     from_exit_blocked_source: AtomicU64,
-    from_exit_blocked_icmp_error: AtomicU64,
+    pub(crate) from_exit_blocked_icmp_error: AtomicU64,
     /// From the exit and to be carried, but the TUN did not take it.
     tun_write_failed: AtomicU64,
     tun_malformed: AtomicU64,
@@ -234,6 +234,11 @@ pub(crate) struct Counters {
     pub(crate) peak_bps: AtomicU64,
     pub(crate) drops: AtomicU64,
     pub(crate) active_secs: AtomicU64,
+    /// Served as paid (served.rs): 1 where the exit's payment service said,
+    /// in the session, that this node's package was live; when it first
+    /// said so while the tunnel carried nothing (unix seconds; 0 for never).
+    pub(crate) paid: AtomicU64,
+    pub(crate) unserved: AtomicU64,
     /// One more at each new session, for the sampler to start again.
     pub(crate) epoch: AtomicU64,
 }
@@ -282,13 +287,38 @@ impl Counters {
     /// The session's own counts back to nothing, its bytes counted from
     /// `to` and `from`.
     fn new_session(&self, now: u64, to: u64, from: u64) {
-        for counter in [&self.first_to_ms, &self.first_from_ms, &self.peak_bps, &self.drops, &self.active_secs] {
+        for counter in [
+            &self.first_to_ms,
+            &self.first_from_ms,
+            &self.peak_bps,
+            &self.drops,
+            &self.active_secs,
+            &self.paid,
+            &self.unserved,
+        ] {
             counter.store(0, Ordering::Relaxed);
         }
         self.base_to_bytes.store(to, Ordering::Relaxed);
         self.base_from_bytes.store(from, Ordering::Relaxed);
         self.latency.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.session_start.store(now, Ordering::Relaxed);
+    }
+
+    /// Packets from the exit, whatever became of them here: carried, or
+    /// refused (malformed, not to this node, from a source or an ICMP error
+    /// the lists hold, not taken by the TUN). Something came back.
+    pub(crate) fn heard_from_exit(&self) -> u64 {
+        [
+            &self.from_exit_packets,
+            &self.from_exit_malformed,
+            &self.from_exit_not_to_us,
+            &self.from_exit_blocked_source,
+            &self.from_exit_blocked_icmp_error,
+            &self.tun_write_failed,
+        ]
+        .iter()
+        .map(|counter| counter.load(Ordering::Relaxed))
+        .sum()
     }
 
     /// An answer of the exit's resolver, `ms` after its question went.
@@ -325,6 +355,9 @@ pub(crate) struct State {
     history: crate::history::History,
     /// The daemon stops: the session under way has ended, once.
     finished: AtomicBool,
+    /// The sockets to the exit, IPv4-in-IPv6 and IPv6-in-IPv6, for the ping
+    /// through the tunnel (served.rs); open while the daemon runs.
+    pub(crate) sockets: (RawFd, RawFd),
 }
 
 impl State {
@@ -342,7 +375,32 @@ impl State {
         self.exit.read().unwrap_or_else(|e| e.into_inner()).0
     }
 
-    fn exit_npub(&self) -> Option<String> {
+    /// This node's inner IPv4 address, what it sends through the tunnel as.
+    pub(crate) fn own4(&self) -> [u8; 4] {
+        self.own4
+    }
+
+    /// The exit's payment service answered (served.rs), of the session
+    /// numbered `epoch` with `exit`: `live`, and `unserved`, when it was not
+    /// served as paid. Noted only where that session is the one under way,
+    /// held as a change of exit or a new session is, so that it cannot go
+    /// into the next.
+    pub(crate) fn answered(&self, epoch: u64, exit: [u8; 16], live: bool, unserved: Option<u64>) {
+        self.history.held(|| {
+            let c = &self.counters;
+            if c.epoch.load(Ordering::Relaxed) != epoch || self.exit() != exit {
+                return;
+            }
+            if live {
+                c.paid.store(1, Ordering::Relaxed);
+            }
+            if let Some(at) = unserved {
+                let _ = c.unserved.compare_exchange(0, at.max(1), Ordering::Relaxed, Ordering::Relaxed);
+            }
+        });
+    }
+
+    pub(crate) fn exit_npub(&self) -> Option<String> {
         self.exit.read().unwrap_or_else(|e| e.into_inner()).1.clone()
     }
 
@@ -412,6 +470,8 @@ impl State {
             seconds: n(&c.active_secs),
             bytes_to: n(&c.to_exit_bytes).saturating_sub(n(&c.base_to_bytes)),
             bytes_from: n(&c.from_exit_bytes).saturating_sub(n(&c.base_from_bytes)),
+            paid: n(&c.paid) != 0,
+            unserved: Some(n(&c.unserved)).filter(|&at| at != 0),
         })
     }
 
@@ -470,7 +530,7 @@ impl State {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -743,6 +803,7 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
             crate::history::History::load(path, every)
         },
         finished: AtomicBool::new(false),
+        sockets: (socket4.as_raw_fd(), socket6.as_raw_fd()),
     });
     state.counters.session_start.store(unix_now(), Ordering::Relaxed);
     let hangup = {
@@ -836,12 +897,15 @@ pub fn run(config_path: String, up_too: bool) -> Result<(), String> {
         // and what the history keeps of the session under way, noted.
         let state = state.clone();
         let path = config.status;
+        let (mesh_if, check_to) = (config.mesh_if.clone(), config.check_to);
         std::thread::spawn(move || {
             let mut failed = false;
             let mut sampler = crate::history::Sampler::default();
             let mut written = Instant::now();
+            let mut asking = crate::served::Asking::new(mesh_if, check_to);
             loop {
                 let long_drop = sampler.tick(&state.counters, Instant::now(), unix_now());
+                asking.look(&state, sampler.stalled_long(Instant::now()));
                 let now = unix_now();
                 if state.session_over(now, long_drop) {
                     state.split(now);
@@ -887,6 +951,7 @@ mod tests {
             kept: Arc::default(),
             history: crate::history::History::load(Some(dir.join("history").to_string_lossy().into_owned()), 3600),
             finished: AtomicBool::new(false),
+            sockets: (-1, -1),
         }
     }
 
@@ -1137,5 +1202,35 @@ mod tests {
         // A later fragment: no ports to read, carried.
         p[42..44].copy_from_slice(&(185u16 << 3).to_be_bytes());
         assert_eq!(from_tun(&p, own4, &own6, &[2121]), FromTun::Carry(PROTO_IPV6));
+    }
+
+    /// What the exit's payment service answered goes into the session it
+    /// was asked in, and no other: not after a change of exit, nor after a
+    /// new session begun with the same exit.
+    #[test]
+    fn an_answer_goes_into_its_own_session() {
+        let dir = std::env::temp_dir().join(format!("fips-exit-client-test-{}-answered", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = state_in(&dir, "fd12::1");
+        let c = &state.counters;
+        let exit = state.exit();
+        let epoch = c.epoch.load(Ordering::Relaxed);
+        state.answered(epoch, exit, true, None);
+        assert_eq!((c.paid.load(Ordering::Relaxed), c.unserved.load(Ordering::Relaxed)), (1, 0));
+        state.answered(epoch, exit, true, Some(1_800_000_000));
+        state.answered(epoch, exit, true, Some(1_800_000_060));
+        assert_eq!(c.unserved.load(Ordering::Relaxed), 1_800_000_000, "the first time");
+        // A new session: what was asked in the last does not count in it.
+        c.split(1_800_000_100);
+        let later = c.epoch.load(Ordering::Relaxed);
+        assert_eq!((c.paid.load(Ordering::Relaxed), c.unserved.load(Ordering::Relaxed)), (0, 0));
+        state.answered(epoch, exit, true, Some(1_800_000_200));
+        assert_eq!((c.paid.load(Ordering::Relaxed), c.unserved.load(Ordering::Relaxed)), (0, 0));
+        // Another exit, the same session number: not counted either.
+        state.answered(later, "fd12::2".parse::<Ipv6Addr>().unwrap().octets(), true, Some(1_800_000_300));
+        assert_eq!(c.unserved.load(Ordering::Relaxed), 0);
+        state.answered(later, exit, false, None);
+        assert_eq!(c.paid.load(Ordering::Relaxed), 0, "not live is not paid");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

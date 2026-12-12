@@ -27,6 +27,7 @@ mod openwrt;
 mod relay;
 mod rules;
 mod run;
+mod served;
 mod status;
 mod up;
 

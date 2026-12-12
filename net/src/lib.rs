@@ -259,7 +259,7 @@ pub fn sockaddr(addr: &[u8; 16]) -> libc::sockaddr_in6 {
 /// A socket that is not inherited by a program the process runs. Linux and
 /// FreeBSD say so when it is made; macOS has no `SOCK_CLOEXEC`, and is told
 /// at once after.
-fn socket_cloexec(domain: i32, kind: i32, proto: i32) -> io::Result<OwnedFd> {
+pub fn socket_cloexec(domain: i32, kind: i32, proto: i32) -> io::Result<OwnedFd> {
     #[cfg(not(target_os = "macos"))]
     let fd = unsafe { libc::socket(domain, kind | libc::SOCK_CLOEXEC, proto) };
     #[cfg(target_os = "macos")]

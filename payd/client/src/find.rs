@@ -789,6 +789,9 @@ fn history_line(summary: &Summary, now: u64) -> String {
                 1 => "1 drop".into(),
                 n => format!("{n} drops"),
             });
+            if summary.served_as_paid == Some(true) {
+                said.push("served as paid".into());
+            }
             format!("worked for you: {sessions}, {last}; {}", said.join(", "))
         }
         Standing::Avoid => {
@@ -796,11 +799,19 @@ fn history_line(summary: &Summary, now: u64) -> String {
                 0 => String::new(),
                 reached => format!("; reached {reached} of {}", summary.sessions),
             };
-            format!(
-                "avoid: the last {} sessions did not reach it (last {}){before}",
-                history::AVOID_AFTER,
-                day(summary.last)
-            )
+            // Not served as paid says more than not reached: it is said
+            // where both hold.
+            match summary.unserved {
+                Some(at) => format!(
+                    "avoid: it stopped carrying on {} while it said this node's package was live{before}",
+                    day(at)
+                ),
+                None => format!(
+                    "avoid: the last {} sessions did not reach it (last {}){before}",
+                    history::AVOID_AFTER,
+                    day(summary.last)
+                ),
+            }
         }
         Standing::None => format!("used: {sessions}, {last}; none reached it"),
     }
@@ -820,6 +831,8 @@ fn history_json(summary: &Summary) -> Value {
         "hours": (summary.seconds as f64 / 360.0).round() / 10.0,
         "bytes_to": summary.bytes_to,
         "bytes_from": summary.bytes_from,
+        "served_as_paid": summary.served_as_paid,
+        "unserved": summary.unserved,
     })
 }
 
@@ -1294,6 +1307,50 @@ pub(crate) mod tests {
         format!("start={start} end={} exit={exit} reached={} {more}\n", start + 3600, u8::from(reached))
     }
 
+    /// An exit that stopped carrying while it said this node's package was
+    /// live is to be avoided, and that is what its line says, before any
+    /// sessions that did not reach it.
+    #[test]
+    fn not_served_as_paid_is_said() {
+        let (now, day) = (1_800_000_000, history::DAY);
+        let exit: std::net::Ipv6Addr = "fd12:3456::1".parse().unwrap();
+        let line = |text: &str| history_line(&history::summary(&history::parse(text), exit, now).unwrap(), now);
+        let unserved = format!(
+            "start={} end={} exit={exit} reached=1 drops=1 seconds=600 bytes_to=1 bytes_from=1 paid=1 unserved={}\n",
+            now - 5 * day,
+            now - 5 * day + 3600,
+            now - 5 * day + 100
+        );
+        let served = format!(
+            "start={} end={} exit={exit} reached=1 drops=0 seconds=600 bytes_to=1 bytes_from=1 paid=1\n",
+            now - day,
+            now - day + 600
+        );
+        assert_eq!(
+            line(&format!("{unserved}{served}")),
+            format!(
+                "avoid: it stopped carrying on {} while it said this node's package was live; reached 2 of 2",
+                day_of(now - 5 * day + 100)
+            )
+        );
+        let unreached: String = [3, 2, 1]
+            .iter()
+            .map(|back| {
+                format!(
+                    "start={} end={} exit={exit} reached=0 drops=0 seconds=60 bytes_to=1 bytes_from=0\n",
+                    now - back * day,
+                    now - back * day + 60
+                )
+            })
+            .collect();
+        assert!(
+            line(&format!("{unserved}{unreached}")).starts_with("avoid: it stopped carrying on "),
+            "both: not served says more"
+        );
+        assert!(line(&unreached).starts_with("avoid: the last 3 sessions did not reach it"));
+        assert!(line(&served).ends_with("no drops, served as paid"));
+    }
+
     #[test]
     fn what_this_node_had_through_each_is_shown() {
         let now = crate::now();
@@ -1314,7 +1371,7 @@ pub(crate) mod tests {
             address(&heard[2]),
             now - 3 * day - 7200,
             true,
-            "connect_ms=150 latency_ms=42 peak_bps=18000000 drops=1 seconds=3600 bytes_to=10 bytes_from=20",
+            "connect_ms=150 latency_ms=42 peak_bps=18000000 drops=1 seconds=3600 bytes_to=10 bytes_from=20 paid=1",
         );
         for back in [2 * day, day, 2 * 3600] {
             text += &session_line(address(&heard[0]), now - back - 3600, false, "seconds=60");
@@ -1355,7 +1412,7 @@ pub(crate) mod tests {
         assert!(at("gamma") < at("beta") && at("beta") < at("Alpha"), "{out}");
         assert!(
             out.contains(&format!(
-                "  {} (announced on this network)\n  worked for you: 1 session, last 3 days ago; reached 1 of 1, 42 ms, 18 Mbit/s, 1 drop\n",
+                "  {} (announced on this network)\n  worked for you: 1 session, last 3 days ago; reached 1 of 1, 42 ms, 18 Mbit/s, 1 drop, served as paid\n",
                 npub(&heard[2])
             )),
             "{out}"
@@ -1380,8 +1437,10 @@ pub(crate) mod tests {
         assert_eq!(lines[0]["history"]["mbit_s"], 18.0);
         assert_eq!(lines[0]["history"]["hours"], 1.0);
         assert_eq!(lines[0]["history"]["connect_ms"], 150);
+        assert_eq!(lines[0]["history"]["served_as_paid"], true);
         assert_eq!(lines[1]["history"], Value::Null);
         assert_eq!(lines[2]["history"]["state"], "avoid");
+        assert_eq!(lines[2]["history"]["served_as_paid"], Value::Null, "no session was paid");
         assert_eq!(lines[2]["known_since"], 1764000000);
         assert!(lines[0]["known_since"].as_u64().is_some_and(|first| first + 60 > now), "noted now");
         // No history kept: nothing said, the list by name.

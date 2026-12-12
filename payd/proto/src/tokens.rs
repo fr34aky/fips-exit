@@ -405,8 +405,13 @@ mod tests {
         assert!(!verify(&pair.pk, &token, &super::message(&[1; 32], &[2; 32], &[4; 32])));
         // What another key signed, or nothing that fits, gives no token.
         let other = KeyPair::generate(&mut DefaultRng, KEY_BITS).unwrap();
-        let wrong = sign(&other.sk, &blinded.blinded).unwrap();
+        let wrong = sign(&other.sk, &blind(&other.pk, &message).unwrap().blinded).unwrap();
         assert_eq!(finalize(&pair.pk, &blinded.secret, &wrong, &message), None);
+        // A message blinded for one key is, about half the time, too large
+        // for another's modulus: not signed then, and nothing panics.
+        if !fits(&other.pk, &blinded.blinded) {
+            assert_eq!(sign(&other.sk, &blinded.blinded), None);
+        }
         assert!(!fits(&pair.pk, &[0xff; SIZE]));
         assert!(!fits(&pair.pk, &blinded.blinded[1..]));
         assert_eq!(sign(&pair.sk, &blinded.blinded[1..]), None);

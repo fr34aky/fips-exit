@@ -343,16 +343,16 @@ without the exit knowing which purchase they came from.
   A token is of use only to whoever holds the report key: one copied out of
   a report cannot be put into another.
 - **Kept** with the package's key, in `fips-exit-pay`'s state directory,
-  for 90 days, or until they are used.
+  for 90 days, sent or not, as a report can be replaced.
 - **Checked when given.** The client checks that its tokens were signed
   with the keys of the period's certificate as the relays have it, not as
   the payment service says: an exit could otherwise sign each buyer's
   tokens with a key of its own, shown to that buyer alone, and know whose
   every report is. Tokens signed with any other key count as none given.
 - **A payment channel is one purchase.** One report key for the channel;
-  tokens are given as each payment comes, in the denominations of that
-  payment; the default weight (below) rounds down what the channel paid in
-  all.
+  tokens are given as payments come, for every 100 sat or more paid since
+  the last ones and at the close (*Payment channels* below); the default
+  weight (below) rounds down what the channel paid in all.
 - Cashu's own blind signatures do not fit: checking one in public gives
   the exit what it needs to match it to the purchase.
 
@@ -526,11 +526,14 @@ tried* is what nobody has run yet.
   A token is of use only to whoever holds the report key, and only for this
   exit. Each one shown in a report is checked against the message made from
   the report's own author and the exit it names.
-- **A key's id** is the SHA-256 of its public key's DER encoding
-  (SubjectPublicKeyInfo), in hex. A **key set** is a period's five keys,
-  for 1, 10, 100, 1000 and 10000 sat; its id is the first 16 hex digits of
-  the SHA-256 of the five key ids, in that order. A period without keys
-  (an exit that sells nothing) has the key set `none`.
+- **A key is encoded** as RFC 9578 encodes its token keys: a
+  SubjectPublicKeyInfo with the id-RSASSA-PSS algorithm and its SHA-384
+  parameters, in DER. Its **id** is the SHA-256 of those bytes, in hex. A
+  **key set** is a period's five keys, for 1, 10, 100, 1000 and 10000 sat;
+  its id is the SHA-256 of the five key ids, as 32 bytes each, in that
+  order, in hex: the whole hash, as a shorter one could be made to collide
+  by trying keys. A period without keys (an exit that sells nothing) has
+  the key set `none`.
 - **The library:** `blind-rsa-signatures` 0.19, on `rsa` 0.10 with its
   `hazmat` feature. RUSTSEC-2023-0071 (Marvin) lists `rsa` 0.10.0 and later
   as patched: the 0.10 series moved to `crypto-bigint` and to the
@@ -548,25 +551,34 @@ tried* is what nobody has run yet.
 ### Token keys
 
 - **Made by fips-exit-payd, from the wallet's seed.** The key for a period
-  and a denomination is made from a ChaCha20 stream keyed by
-  HKDF-SHA256(seed, "fips-exit token key", period ‖ denomination), and kept
-  in `payd.db`. An operator copies the seed once already (*Selling access*),
-  so a machine restored from it has the same keys and no *changed its token
-  keys*. This differs from *The period certificate* above, which kept the
+  and a denomination is made from a ChaCha20 stream keyed by HKDF-SHA256
+  over the seed, with the info `"fips-exit token key"` ‖ the period (u64,
+  big-endian) ‖ the denomination in sat (u64) ‖ a generation (u32), and
+  kept in `payd.db`. An operator copies the seed once already (*Selling
+  access*), so a machine restored from it has the same keys and no
+  *changed its token keys*. This differs from *The period certificate* above, which kept the
   keys with the fips key: payd has the seed and never reads the fips key.
   Anyone with the seed could sign tokens; they could take the money too.
   *To be tried:* that `rsa` makes the same key from the same stream from
   one release to the next. Where it does not, a restored machine makes
   other keys: *changed its token keys* for the rest of that period, as
   when keys are lost.
+- **After a leak,** `fips-exit-payd token-keys renew` moves to the next
+  generation: new keys for the current and the next period, a second key
+  set, shown as *changed its token keys*, which is what it is. A leaked
+  key lets its holder sign tokens, and so reports of any weight, until
+  then. The generation is in `payd.db`; the operator notes it beside the
+  seed, as a machine restored at generation 0 would make the leaked keys
+  again.
 - **Made ahead.** A period's keys are made 7 days before it begins, so that
   its certificate is on the relays before any buyer needs it. A period's
   private keys are kept 4 periods, longer than an onchain order waits (90
   days), and then deleted.
 - **Shown to the advert, not to buyers.** A new admin command,
   `token-keys`, lists the public keys of the current and the next period
-  for `fips-exit advert`. payd's terms name only the key set it signs with
-  now: `"tokens": {"period": n, "keys": "<key set id>"}` in `/v1/terms`.
+  for `fips-exit advert`, or says that payd sells nothing. payd's terms
+  name only the key set it signs with now: `"tokens": {"period": n,
+  "keys": "<key set id>"}` in `/v1/terms`.
   The keys themselves a client takes from the relays, never from payd.
 
 ### The certificate
@@ -575,28 +587,43 @@ Signed by `fips-exit advert`, with the fips key it signs the advert with:
 
 ```text
 kind 30078 (NIP-78), by the exit's fips key
-created_at  when it is signed
+created_at  7 days before the period begins, whenever it is signed
 tags        ["d", "fips-exit-tokens:<period>:<key set id>"]
+            ["t", "fips-exit-tokens"]
             ["period", "<n>"]
             ["key", "<sat>", <the key, DER, base64>]   five, or none
 content     ""
 ```
 
 - **Its `d` names the key set,** so a second key set for one period is
-  another event, which relays keep beside the first, and every client that
-  asks sees both: an exit cannot swap its keys quietly by replacing the
-  certificate. Signing the same key set again changes nothing.
+  another event, which relays keep beside the first: an exit cannot swap
+  its keys by replacing the certificate. Its `created_at` is fixed, so
+  signing the same key set again, after `/var/lib/fips-exit` is lost, gives
+  the same event and the same id, which phase 4 stamps. The `t` tag lets
+  anyone ask for every exit's certificates, which the relay on the mesh
+  and the exits carrying reports need.
+- **It is never meant to go away.** A certificate with an `expiration` tag
+  is refused by readers and by the relay on the mesh. An exit could still
+  ask relays to delete a key set it gave to one buyer (NIP-09), and some
+  would. So the buyer's client keeps the certificate its tokens are of and
+  sends it again with its report, as it is: a key set an exit hid comes
+  back with the reports made with it, and readers see the change. Before
+  sending, the client looks for it on the relays; where it is gone, it
+  tells the user that the exit may know whose report this is.
 - **Every run of `fips-exit advert`** (hourly) asks payd for the keys of the
   current and the next period, signs a certificate for each that it has not
   signed yet, and keeps every certificate it signs in
   `/var/lib/fips-exit/certificates/`. It sends them to the advert's relays
   that do not have them, as it carries the operator's list: those of the
   last 4 periods for phase 3, all of them once phase 4 counts age.
-- **An exit that sells nothing signs one too,** with no keys, when payd is
-  not running or offers no package. Signed from the release that brings
-  phase 3, so that phase 4 has a record of the months before it.
-- Some 2.5 KB for a certificate with keys: within the relay on the mesh's
-  8 KiB, and nothing of it goes into the mDNS record.
+- **An exit that sells nothing signs one too,** with no keys, where payd
+  answers that it offers no package and no certificate with keys exists
+  for the period. A run that cannot reach payd signs nothing, so that a
+  payd restarting never gives a selling exit a second, empty key set.
+  Signed from the release that brings phase 3, so that phase 4 has a record
+  of the months before it.
+- Some 2.5 KB for a certificate with keys, within the 4 KiB the relay on
+  the mesh takes for one; nothing of it goes into the mDNS record.
 - `build_event` in `fips-exit` fixes the kind and an empty content today; it
   takes the tags already, which is all a certificate needs.
 
@@ -606,15 +633,20 @@ content     ""
   certificates from its relays, as `find` reads adverts, and takes the key
   set of the current period. It makes a report key, splits the price into
   denominations (the fewest tokens, from 10000 down), makes a nonce for each
-  token, blinds each message with the key of its denomination, and sends
-  the blinded messages with the order:
+  token, blinds each message with the key of its denomination, and keeps
+  the report key, the nonces, the blinded messages and their blinding
+  secrets with the order (*What the client keeps*) before it sends the
+  blinded messages with it:
 
   ```json
   {"package": "1gb", "method": "bolt11", "tokens": {"keys": "<key set id>", "blinded": ["<base64>", "..."]}}
   ```
 
   Only where payd's terms name `tokens`: payd's `Asked` refuses fields it
-  does not know, so an older exit is asked as it is today.
+  does not know, so an older exit is asked as it is today. A request sent
+  again (a retry, or the same cashu token again) carries the same blinded
+  messages, never new ones: payd answers with the signatures it made for
+  the first.
 - **Before paying, it compares.** If payd's terms name another key set than
   the relays' certificate for the period, or none while the certificate
   has keys, the client says so (*the exit's token keys are not those on
@@ -650,30 +682,43 @@ content     ""
 ### Payment channels
 
 - **One report key for the channel,** made when it opens.
-- **Each payment's request** (`POST /v1/channel` with `channel`, `balance`
-  and `signature`) carries blinded messages for that payment's sats in
-  denominations, and its answer the signatures: a payment is already one
-  request and one answer (`Store::channel_pay`), so the tokens are given
-  there, at most 50 for a payment.
-- A channel paid in many small steps gets many small tokens: 1000 payments
-  of 1 sat are 1000 tokens, some 400 KB kept for 90 days. *To be tried*
-  once channels are in use: whether that needs a coarser rule.
+- **Given with a payment,** for what the channel paid since its last
+  tokens, in denominations: a payment's request (`POST /v1/channel` with
+  `channel`, `balance` and `signature`) carries the blinded messages, and
+  its answer the signatures, as a payment is already one request and one
+  answer (`Store::channel_pay`). The client asks once 100 sat or more were
+  paid since, and with the request that closes the channel, at most 50
+  tokens at a time. A channel paid in many small steps thus gets tokens
+  like a purchase, not one for each step, and its reports do not stand out
+  by their small tokens.
+- **The same balance sent again** (an answer lost) gets the signatures of
+  that payment again: payd keeps them with the channel, and today's
+  `pay()` answers such a request with the channel's view alone.
 
 ### What the client keeps
 
 `fips-exit-pay` keeps, in the exit's file in its state directory (0600, as
-the package keys are), one entry for each purchase that got tokens:
+the package keys are), one entry for each purchase that asked for tokens,
+written before the order is sent:
 
 ```json
 "reports": [{"order": "o…", "package": "p…", "at": 1797096350, "sat": 350,
              "key": "<report key's secret, hex>",
+             "asked": [{"key": "<key id>", "nonce": "<hex>", "blinded": "<base64>", "secret": "<base64>"}],
              "tokens": [{"key": "<key id>", "nonce": "<hex>", "signature": "<base64>"}],
+             "certificate": {<the certificate event, as signed>},
              "sent": null}]
 ```
 
-For 90 days after `at`, then dropped, and at most 100 entries. fips2go
-keeps the same in its shop file. A purchase without tokens is noted in the
-same place, `"tokens": []`, so that the history can say *gave no tokens*.
+- `asked` holds what unblinds the signatures when they come, in this run or
+  a later one: for bolt11 and onchain they come through `GET
+  /v1/orders/<id>`, often days later. Once they are unblinded and checked,
+  `asked` is emptied and `tokens` filled; where they do not check, both
+  are emptied, and the purchase is one *without tokens*.
+- For 90 days after `at`, sent or not, as a report can be replaced; then
+  dropped. At most 100 entries. fips2go keeps the same in its shop file.
+- A purchase without tokens is noted the same way, `"tokens": []` and no
+  `asked`, so that the history can say *gave no tokens*.
 
 ### The report
 
@@ -681,8 +726,10 @@ same place, `"tokens": []`, so that the history can say *gave no tokens*.
 kind 30078 (NIP-78), by the report key
 created_at  the start of the day (UTC) the problem was on
 tags        ["d", "fips-exit-report:<the exit's key, hex>"]
+            ["p", <the exit's key, hex>]
+            ["t", "fips-exit-report"]
             ["problem", "unreachable" | "not-served" | "broken" | "advert-wrong"]
-            ["token", <key id>, <nonce, hex>, <signature, base64>]   one or more, at most 20
+            ["token", <key id>, <nonce, hex>, <signature, base64>]   one or more, at most 50
             ["expiration", <created_at + 90 days>]
 content     ""
 ```
@@ -690,14 +737,21 @@ content     ""
 - **Replaceable** (NIP-01): one report for each report key and exit, so
   one purchase cannot pass for several. A report replaced on the day it
   is dated takes one second more, as relays keep the newer and, of two of
-  the same second, the lower id.
+  the same second, the lower id. A replacement is never dated before the
+  report it replaces: the client refuses an earlier `--day`, which relays
+  would drop.
+- **`p` and `t`** let a reader ask for one exit's reports (`#p`) and a
+  carrier for all of them (`#t`): relays match a `d` only whole, never by
+  its beginning.
 - **Its weight** is the sum of its tokens' denominations, each token
   counted once, and only tokens that check against a certificate of that
   exit's, of any period. The default rounds down to the largest power of
   ten not over the price, and the denominations are powers of ten, so a
   report usually carries one token; `--sat` puts in less, never more than
-  was bought.
-- Under 1 KB with one token, some 10 KB with 20.
+  was bought. 50 tokens of 10000 sat are the most a report carries: a
+  purchase of more than 500,000 sat reports with 500,000.
+- Under 1 KB with one token, some 25 KB with 50. *To be tried:* that the
+  default public relays take an event of that size.
 
 ### A name to a report
 
@@ -706,6 +760,8 @@ An event of the reporter's own key, never the node's fips key:
 ```text
 kind 30078, by the reporter's key
 tags        ["d", "fips-exit-named:<the report key, hex>"]
+            ["p", <the exit's key, hex>]
+            ["t", "fips-exit-named"]
             ["a", "30078:<the report key, hex>:fips-exit-report:<the exit's key, hex>"]
             ["proof", <BIP-340 signature by the report key, hex>]
 content     ""
@@ -730,9 +786,15 @@ weight is the report's.
   *Report a problem*, never by itself. Where the history judged a package
   not served (phase 1c), `find` adds the command that reports it.
 - **Queued with a time,** at random between 2 and 26 hours ahead, and sent
-  by the first run of `fips-exit-pay` after it (`find`, `buy`, `package`,
-  `report`), or by `report --send`, which a user timer may run every hour.
-  fips2go sends at its next start or connect after the time.
+  only by `report --send`, which a user timer runs every hour and which
+  talks to no exit: it waits a fresh random time of up to an hour, and its
+  connection to the relays carries the reports alone. Never by a run that
+  talks to an exit (`buy`, `package`), whose request the exit would see a
+  moment before the report appears. fips2go sends from a periodic job of
+  its own, with the same fresh wait, never at its start or connect.
+- **With the report go** the certificate its tokens are of (*The
+  certificate*) and its name, if any: the certificate first, so that a
+  relay that checks tokens has its keys, and the name last.
 - **Where:** the default public relays (`DEFAULT_RELAYS` without the relay
   on the mesh, where the sending node's npub is known). fips2go's own
   traffic never goes through the VPN, so never through the exit either.
@@ -742,10 +804,11 @@ weight is the report's.
 ### Reading reports
 
 - **`find`** asks its relays, beside the adverts, for the reports of the
-  exits it lists (`"#d": ["fips-exit-report:<hex>", ...]`) dated in the last
-  30 days, their exits' certificates (by author), and the names of those
-  reports (`"#d": ["fips-exit-named:<report key>", ...]`); it checks every
-  token and proof, and counts each token once:
+  exits it lists (`"#p"`, `"#t": ["fips-exit-report"]`) dated in the last
+  30 days, paging with `until` past a relay's limit, up to 2000 for an
+  exit; their certificates (`"#t": ["fips-exit-tokens"]`, by author); and
+  the names of those reports (`"#d": ["fips-exit-named:<report key>",
+  ...]`). It checks every token and proof, and counts each token once:
 
   ```text
     3 reports in 30 days, backed by 1,200 sat: 2 paid but not served, 1 unreachable
@@ -754,7 +817,9 @@ weight is the report's.
   ```
 
   *You follow them* only where the user's npub is in `client.conf`
-  (`NOSTR_NPUB=`), whose follow list `find` then reads: never by default.
+  (`NOSTR_NPUB=`): never by default. `find` then reads its follow list from
+  the public relays alone, on a connection of its own, never from the
+  relay on the mesh, which would learn which fips node that npub is.
   With `--json`: `reports` (`sat`, `count`, `by_problem`, `named`) and
   `tokens` (`given`, `none` or `changed`).
 - **`gives no tokens`** for an exit that sells and whose certificate of the
@@ -765,28 +830,41 @@ weight is the report's.
 - **fips2go** shows the same in the exit's balloon, and nothing in the
   chip: the chip is the phone's own history.
 - They only warn: they never make *avoid*, as *Reports* above assumes.
+- **Fake reports cost nothing** to make, and many of them can push real
+  ones past what a public relay returns: the paging above and the relay on
+  the mesh, which takes only reports that check, are what stands against
+  that. A flood larger than the paging can hide an exit's reports on the
+  public relays, not on the relay on the mesh.
 
 ### Reports on the relay on the mesh
 
 Its write policy takes three more kinds of event, from any key, each of
-the shape above: certificates (at most 8 tags, 4 KiB), reports (at most
-24 tags, an expiration within 91 days, 16 KiB) and names (at most 4 tags).
-Its prune job drops certificates older than 4 periods; reports go at their
-expiration.
+the shape above: certificates (at most 8 tags, 4 KiB, no expiration),
+reports (at most 56 tags, an expiration within 91 days, 32 KiB) and names
+(at most 6 tags). It keeps the token keys of the certificates it takes,
+and takes a report only if at least one of its tokens checks against them,
+which RSA-PSS with SHA-384 checks in some 40 lines of Python, and a name
+only if its proof checks against a report it has (BIP-340, which
+`fips-exit` already has in Python). Its prune job
+drops certificates older than 4 periods, and their keys; reports go at
+their expiration.
 
 **The exits carry reports there.** A phone on the mesh alone asks only the
 relay on the mesh, and no report is sent there. Each run of `fips-exit
-advert` copies the reports of the last 30 days about any exit, with their
-names, from its public relays to the relay on the mesh, at most 500 a run,
+advert` asks its public relays for the reports of the last 30 days
+(`"#t": ["fips-exit-report"]`), with their names and the certificates
+they need, checks their tokens as the relay on the mesh does, and copies
+those that check and that the relay on the mesh lacks, at most 500 a run,
 as it carries its operator's list. A carrier cannot change a report or
-make one: every token is checked by the reader.
+make one. *To be tried:* that this fits in a run's 8 minutes beside the
+advert's other work.
 
 ### What changes where, in order
 
 | | What | Where |
 | --- | --- | --- |
 | 3a | Token keys, `tokens` in the terms, blinded messages in orders and channel payments, signatures in the answers, `token-keys`; the certificate signed, kept and published; the relay on the mesh's policy | fips-exit-payd, `fips-exit advert`, fips-exit-proto, the relay |
-| 3b | Blinding and checking at purchase, kept tokens, *gave no tokens* in the history; `report`, sending; the exits carry reports | fips-exit-pay, fips2go |
+| 3b | Blinding and checking at purchase, kept tokens, *gave no tokens* in the history; `report`, sending; the exits carry reports | fips-exit-pay, fips2go, `fips-exit advert` |
 | 3c | Reports, names, *gives no tokens* and *changed its token keys* in `find` and fips2go's balloon | fips-exit-pay, fips2go, fips-ui |
 
 3a has to be on the exits before a single token exists, so it is released
@@ -801,7 +879,13 @@ first. 3b and 3c may follow in one release.
 - `gives no tokens` also for a selling exit with no certificate, so an exit
   on an older release is shown so.
 - Tokens for an onchain order only once its price has arrived in full;
-  none through the form; at most 50 for a purchase or a channel payment.
+  none through the form; at most 50 for a purchase, for a channel's tokens
+  at a time, and in a report.
+- A channel's tokens given for every 100 sat or more it paid, and at its
+  close, rather than for each payment.
+- Reports sent only from an hourly timer that talks to no exit.
+- The relay on the mesh and the carriers take only reports whose tokens
+  check.
 - A name to a report only through a signer: the user's Nostr key never
   goes into `fips-exit-pay` or fips2go.
 - Certificates without keys signed from phase 3's release on, for phase 4.

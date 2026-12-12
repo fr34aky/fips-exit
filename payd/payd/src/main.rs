@@ -27,6 +27,7 @@ mod qr;
 mod store;
 mod sync;
 mod terms;
+mod tokens;
 mod wallet;
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -223,6 +224,10 @@ async fn run() -> Result<(), String> {
         tokio::spawn(wallets.keep());
     }
     let site = Arc::new(site);
+    // The token keys: made from the seed where the store has none of the
+    // current period (docs/reputation.md, *Token keys*), off the service's
+    // threads, while it answers. The terms name no key set until then.
+    tokio::spawn(tokens::keep(site.clone()));
     // Which tokens are out, and what each mint's wallet holds, before
     // anything is sold: a wallet that is full sells nothing from the start.
     payouts::start(&site).await;

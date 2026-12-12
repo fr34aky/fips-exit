@@ -236,6 +236,7 @@ pub fn route<B>(site: &Site, peer: Ipv6Addr, request: &Request<B>, body: &[u8]) 
     let reading = method == Method::GET || method == Method::HEAD;
     let terms = || {
         let terms = terms::terms(&site.config, &site.exit, peer, site.package_of(peer), site.methods());
+        let terms = terms::Terms { tokens: crate::tokens::terms(site, crate::sync::unix_now()), ..terms };
         #[cfg(feature = "channels")]
         let terms = terms::Terms { channel: crate::channels::terms(site), ..terms };
         terms

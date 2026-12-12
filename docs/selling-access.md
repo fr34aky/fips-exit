@@ -341,6 +341,22 @@ Ecash is the mint's promise and nothing more: a mint that goes away takes
 what the wallet holds there with it, so name mints you would trust with
 that, or your own.
 
+**The seed makes the token keys too.** A purchase is to come with tokens
+that let its buyer back a report about this exit, blind-signed with keys
+of the exit's ([Reputation](reputation.md), phase 3): one for each amount,
+for each period of 30 days. The service makes them from the seed, a week
+before their period begins, and keeps them in `payd.db`; a machine
+restored from the seed makes the same ones, so that buyers see no change
+of keys. Whoever has the seed or `payd.db` can sign tokens, as they could
+take the money. After a leak of either, renew the keys to a new
+generation, and note the generation beside the seed, as a machine restored
+at generation 0 makes the leaked keys again:
+
+```sh
+sudo fips-exit token-keys            # the current period's key set, and the next one's once it is made
+sudo fips-exit token-keys renew      # new keys, after a leak: shows the generation to note
+```
+
 ### Taking what was paid out of the wallet
 
 A wallet on a server is protected by holding little. Nothing a buyer does

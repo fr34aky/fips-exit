@@ -6,9 +6,19 @@ license.workspace = true
 publish.workspace = true
 description = "What a fips exit says about itself on Nostr, and what a byte costs there: shared by the exit and its clients"
 
-# None, on purpose: this is built into the exit's programs and into a phone's
-# app, and is what they have to agree on.
+[features]
+# The tokens a purchase is given and the certificate of their keys
+# (docs/reputation.md, phase 3): blind RSA, which brings what it is built on,
+# so only the programs that sign or check tokens ask for it.
+tokens = ["dep:blind-rsa-signatures", "dep:base64"]
+
+# None by default, on purpose: this is built into the exit's programs and
+# into a phone's app, and is what they have to agree on.
 [dependencies]
+# RFC 9474, on `rsa` 0.10 (patched for Marvin, RUSTSEC-2023-0071).
+blind-rsa-signatures = { version = "0.19", optional = true }
+# A key in a certificate, and a blinded message in a request.
+base64 = { version = "0.22", optional = true }
 
 [dev-dependencies]
 # The vectors are JSON, so that the exit's Python publisher reads the same file.

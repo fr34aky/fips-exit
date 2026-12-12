@@ -1100,6 +1100,9 @@ pub use channels::NotSwapped;
 /// The wallets, one for each accepted mint.
 pub struct Wallets {
     pub mints: Vec<Arc<Mint>>,
+    /// What the token keys are made from: the seed, through HKDF-SHA256
+    /// (`tokens::root`). Whoever has the seed has them too.
+    pub token_root: [u8; 32],
     /// Told when a mint is to be reached again now.
     again: Arc<tokio::sync::Notify>,
 }
@@ -1242,7 +1245,7 @@ impl Wallets {
                 version: std::sync::Mutex::new(String::new()),
             }));
         }
-        Ok(Wallets { mints: opened, again })
+        Ok(Wallets { mints: opened, again, token_root: crate::tokens::root(&seed) })
     }
 
     /// Whether a token is taken at any mint now.

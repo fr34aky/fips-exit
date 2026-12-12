@@ -1010,6 +1010,42 @@ class Command(AdvertCommand):
         self.assertNotIn("\x1b", out)
         self.assertIn("(none)", out)
 
+    def test_the_token_keys_are_shown_and_renewed_as_the_service_says_them(self):
+        keys = " ".join(f"{sat}:AAAA" for sat in (1, 10, 100, 1000, 10000))
+        self.service({
+            "token-keys": f"period 693 0 {'ab' * 32} {keys}\nperiod 694 0 {'cd' * 32} {keys}\nok 2\n",
+            "token-keys renew": f"period 693 1 {'ef' * 32} {keys}\nok 1\n",
+            "token-keys renew 4": f"period 693 4 {'12' * 32} {keys}\nok 1\n"})
+        status, out = self.run_command(x.cmd_token_keys)
+        self.assertEqual(status, 0)
+        self.assertEqual(out.splitlines(), [
+            f"period 693 (2026-12-03 to 2027-01-02): key set {'ab' * 32}, generation 0, 5 keys",
+            f"period 694 (2027-01-02 to 2027-02-01): key set {'cd' * 32}, generation 0, 5 keys"])
+        status, out = self.run_command(lambda: x.cmd_token_keys("renew"))
+        self.assertEqual(status, 0)
+        self.assertIn("generation 1, 5 keys", out)
+        self.assertIn("of generation 1 now. Write that down beside the wallet's seed", out)
+        status, out = self.run_command(lambda: x.cmd_token_keys("renew", "4"))
+        self.assertIn("of generation 4 now", out)
+        for wrong in (("renew", "four"), ("renew", "-1"), ("again",), ("renew", "1", "2")):
+            status, _ = self.run_command(lambda: x.cmd_token_keys(*wrong))
+            self.assertNotEqual(status, 0, wrong)
+
+    def test_a_service_that_sells_nothing_has_no_token_keys(self):
+        self.service({"token-keys": "ok 0\n", "token-keys renew": "err nothing is sold here, and there are no "
+                      "token keys\n"})
+        status, out = self.run_command(x.cmd_token_keys)
+        self.assertEqual(status, 0)
+        self.assertIn("there are no token keys", out)
+        status, _ = self.run_command(lambda: x.cmd_token_keys("renew"))
+        self.assertIn("nothing is sold here", str(status))
+
+    def test_what_is_not_a_key_set_is_said_and_does_nothing_to_the_terminal(self):
+        self.service({"token-keys": "period x\x1b[2J 0 ab\nok 1\n"})
+        status, out = self.run_command(x.cmd_token_keys)
+        self.assertIn("not a key set", str(status))
+        self.assertNotIn("\x1b", str(status) + out)
+
     def test_a_service_that_takes_no_channels_says_so(self):
         self.service({"channels": "err command\n"})
         status, _ = self.run_command(x.cmd_channels)

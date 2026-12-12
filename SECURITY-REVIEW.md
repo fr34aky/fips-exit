@@ -895,6 +895,17 @@ IPv4 address derived from the client's fips address.
   stops leaves the whole seed or none; an empty `seed`, which a start
   before this could leave, is made again only where no wallet's file is.
   The same for the tokens: one is not written to the log.
+- **A token key going anywhere, or a key set the buyers do not all
+  share.** The keys a purchase's tokens are signed with
+  (docs/reputation.md, *Token keys*) follow from the wallet's seed and are
+  kept in `payd.db`. Whoever has one signs tokens, and so backs reports of
+  any weight against this exit: a private key must never be logged,
+  printed, put in an answer or an error, or sent; `token-keys` shows the
+  public keys alone. One key set for each period and generation, the same
+  for every buyer: the terms name the current one, which nothing the
+  caller sends changes; a second one for a period comes only from the
+  operator's `token-keys renew`, and the generation never goes back to
+  keys left behind for a leak.
 - **The service asking anyone but its mints.** It has the internet now, to
   reach the mints in `MINTS`, and the host of the Lightning address in
   `SWEEP_TO` when the wallet is sent on; both come from root's config.

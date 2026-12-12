@@ -17,7 +17,13 @@
 //! orders                                          order <id> <paid|open> <created> <buyer> <offer> <sat> <paid sat> <fee sat> <package|-> <mint>, … ok <n>
 //! wallet                                          mint <url> <reached|away> <holds sat> <under way sat> <sold sat>, … ok <n>
 //! terms                                           terms <JSON: price_msat_per_gb, methods, port, mints, packages>, ok
+//! token-keys                                      period <n> <generation> <key set id> <sat>:<key, base64> ×5, … ok <n>
+//! token-keys renew [<generation>]                 the same, of the new generation
 //! ```
+//!
+//! `token-keys` lists the token keys of the current period, and of the next
+//! once they are made (`tokens`), for `fips-exit advert` to sign; `ok 0`
+//! where nothing is sold here.
 
 use std::net::Ipv6Addr;
 use std::path::Path;
@@ -383,6 +389,23 @@ pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
             });
             Some(format!("terms {terms}\nok\n"))
         }
+        // The token keys, for the advert to sign; and, after a leak, new
+        // ones.
+        ["token-keys"] => Some(match crate::tokens::ensure(site).await {
+            Ok(sets) => crate::tokens::listed(&sets),
+            Err(e) => format!("err {}\n", one_line(&e)),
+        }),
+        ["token-keys", "renew"] | ["token-keys", "renew", _] => {
+            let generation = match line.split_whitespace().nth(2).map(str::parse::<u32>) {
+                None => None,
+                Some(Ok(generation)) => Some(generation),
+                Some(Err(_)) => return Some("err a generation is a number\n".into()),
+            };
+            Some(match crate::tokens::renew(site, generation).await {
+                Ok(sets) => crate::tokens::listed(&sets),
+                Err(e) => format!("err {}\n", one_line(&e)),
+            })
+        }
         // The payment channels: what is found of each mint named for
         // them, what is locked for this exit there and not yet in the
         // wallet, and the channels themselves.
@@ -643,5 +666,60 @@ mod tests {
         assert_eq!(answer(&store, "packages", NOW), "ok 0\n");
         assert!(answer(&store, "grant 1GB 0 fd99::2", NOW).starts_with("ok "));
         bad("grant 1GB 0 fd99::2", "err elsewhere fd99::2");
+    }
+
+    /// The token keys, as the advert is given them to sign; the terms name
+    /// their key set; renewed, they are a new one, and never the old again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_operator_is_given_the_token_keys_and_renews_them() {
+        use fips_exit_proto::tokens::period_of;
+        let w = crate::orders::testing::world(0, Duration::from_secs(600)).await;
+        let period = period_of(unix_now());
+        let first = of_the_site(&w.site, "token-keys").await.unwrap();
+        let lines: Vec<&str> = first.lines().collect();
+        assert!(lines.last().is_some_and(|last| *last == "ok 1" || *last == "ok 2"), "{first}");
+        let words: Vec<&str> = lines[0].split(' ').collect();
+        assert_eq!((words[0], words[1], words[2], words.len()), ("period", period.to_string().as_str(), "0", 9));
+        let terms = crate::tokens::terms(&w.site, unix_now()).unwrap();
+        assert_eq!((terms.period, terms.keys.as_str()), (period, words[3]));
+        // As a client asks for the terms.
+        let terms_of = |site: &Site| {
+            let request = hyper::Request::get("/v1/terms").header("host", site.hosts[0].as_str()).body(()).unwrap();
+            let response = crate::http::respond(site, "fd77::9".parse().unwrap(), &request, b"");
+            async move {
+                use http_body_util::BodyExt;
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        assert_eq!(terms_of(&w.site).await["tokens"], serde_json::json!({"period": period, "keys": words[3]}));
+        // Asked again: the same keys, kept.
+        assert_eq!(of_the_site(&w.site, "token-keys").await.unwrap(), first);
+        let renewed = of_the_site(&w.site, "token-keys renew").await.unwrap();
+        let words_now: Vec<&str> = renewed.lines().next().unwrap().split(' ').collect();
+        assert_eq!((words_now[1], words_now[2]), (words[1], "1"));
+        assert_ne!(words_now[3], words[3]);
+        assert_eq!(crate::tokens::terms(&w.site, unix_now()).unwrap().keys, words_now[3]);
+        for (line, said) in [
+            ("token-keys renew 1", "err the token keys are of generation 1: 1 is not later"),
+            ("token-keys renew one", "err a generation is a number"),
+        ] {
+            assert_eq!(of_the_site(&w.site, line).await.unwrap(), format!("{said}\n"));
+        }
+        let skipped = of_the_site(&w.site, "token-keys renew 3").await.unwrap();
+        assert_eq!(skipped.lines().next().unwrap().split(' ').nth(2), Some("3"));
+        // Where nothing is sold, there are no keys, and the terms name none.
+        let free = Site::new(
+            w.site.config.clone(),
+            w.site.exit.clone(),
+            Arc::new(Store::in_memory()),
+            crate::sync::Seats::default(),
+            Arc::new(Notify::new()),
+        );
+        assert_eq!(of_the_site(&free, "token-keys").await.unwrap(), "ok 0\n");
+        assert_eq!(crate::tokens::terms(&free, unix_now()), None);
+        let said = terms_of(&free).await;
+        assert!(said.get("version").is_some() && said.get("tokens").is_none(), "{said}");
+        assert!(of_the_site(&free, "token-keys renew").await.unwrap().starts_with("err nothing is sold here"));
     }
 }

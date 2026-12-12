@@ -82,6 +82,12 @@ pub struct Terms {
     #[cfg(feature = "channels")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<crate::channels::Terms>,
+    /// The key set the tokens a purchase is given are signed with now
+    /// (`tokens`), where anything is sold: its period and its id. Its keys
+    /// are in the exit's certificate on the relays, which a client checks
+    /// this against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<crate::tokens::Terms>,
     pub you: You,
 }
 
@@ -102,6 +108,7 @@ pub fn terms(
         methods,
         #[cfg(feature = "channels")]
         channel: None,
+        tokens: None,
         you: You { address: caller, package },
     }
 }

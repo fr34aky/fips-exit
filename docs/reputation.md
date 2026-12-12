@@ -376,9 +376,9 @@ unix time divided by 2 592 000), the same for every exit.
   buyer's report then hides only among those whose tokens were signed with
   the same keys. An exit makes its token keys from its wallet's seed, so
   that it does not lose them (*Token keys* below; proposed first as kept
-  with its fips key, which the payment service never reads). A key of an earlier period on a relay beside the
-  current one is no such change, nor a report made later with an earlier
-  period's tokens.
+  with its fips key, which the payment service never reads). A key of an
+  earlier period on a relay beside the current one is no such change, nor a
+  report made later with an earlier period's tokens.
 - **No tokens.** An exit that sells and names no token keys, or sells
   without giving tokens, cannot be reported. The client notes a purchase
   without tokens in its own history, and `find` says *gives no tokens* of
@@ -553,16 +553,16 @@ tried* is what nobody has run yet.
 - **Made by fips-exit-payd, from the wallet's seed.** The key for a period
   and a denomination is made from a ChaCha20 stream keyed by HKDF-SHA256
   over the seed, with the info `"fips-exit token key"` ‖ the period (u64,
-  big-endian) ‖ the denomination in sat (u64) ‖ a generation (u32), and
-  kept in `payd.db`. An operator copies the seed once already (*Selling
-  access*), so a machine restored from it has the same keys and no
-  *changed its token keys*. This differs from *The period certificate* above, which kept the
+  big-endian) ‖ the denomination in sat (u64) ‖ a generation (u32), and kept
+  in `payd.db`. An operator copies the seed once already (*Selling access*),
+  so a machine restored from it has the same keys and no *changed its token
+  keys*. This differs from *The period certificate* above, which kept the
   keys with the fips key: payd has the seed and never reads the fips key.
-  Anyone with the seed could sign tokens; they could take the money too.
-  *To be tried:* that `rsa` makes the same key from the same stream from
-  one release to the next. Where it does not, a restored machine makes
-  other keys: *changed its token keys* for the rest of that period, as
-  when keys are lost.
+  Anyone with the seed could sign tokens; they could take the money too. *To
+  be tried:* that `rsa` makes the same key from the same stream from one
+  release to the next. Where it does not, a restored machine makes other
+  keys: *changed its token keys* for the rest of that period, as when keys
+  are lost.
 - **After a leak,** `fips-exit-payd token-keys renew` moves to the next
   generation: new keys for the current and the next period, a second key
   set, shown as *changed its token keys*, which is what it is. A leaked

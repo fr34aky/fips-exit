@@ -214,7 +214,43 @@ const SCHEMA: &[&str] = &[
         material TEXT
     );
 ",
+    "
+    -- The keys a purchase's tokens are signed with (docs/reputation.md,
+    -- *Token keys*): one for each period, generation and denomination,
+    -- made from the wallet's seed. `public` as a certificate writes it,
+    -- `id` its SHA-256, which a blinded message names its key by; `secret`
+    -- the private key, PKCS#8 DER.
+    CREATE TABLE token_keys (
+        period INTEGER NOT NULL,
+        generation INTEGER NOT NULL,
+        sat INTEGER NOT NULL,
+        id BLOB NOT NULL UNIQUE,
+        public BLOB NOT NULL,
+        secret BLOB NOT NULL,
+        PRIMARY KEY (period, generation, sat)
+    );
+    -- Which generation keys are made of: 0, until they are renewed after a
+    -- leak. One row, once there is a generation other than 0.
+    CREATE TABLE token_generation (
+        one INTEGER PRIMARY KEY CHECK (one = 1),
+        generation INTEGER NOT NULL
+    );
+",
 ];
+
+/// A token key as it is kept: of a period and a generation, for `sat`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenKey {
+    pub period: u64,
+    pub generation: u32,
+    pub sat: u64,
+    /// SHA-256 of `public`.
+    pub id: [u8; 32],
+    /// As a certificate writes it (SubjectPublicKeyInfo, DER).
+    pub public: Vec<u8>,
+    /// PKCS#8, DER.
+    pub secret: Vec<u8>,
+}
 
 /// The most a package may be granted: what the daemon takes.
 pub const MAX_BYTES: u64 = u64::MAX / 4;
@@ -1366,6 +1402,82 @@ impl Store {
             bytes,
             arrived,
         }))
+    }
+
+    // ---- token keys -----------------------------------------------------------
+
+    const TOKEN_KEY: &str = "SELECT period, generation, sat, id, public, secret FROM token_keys";
+
+    fn token_key_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<TokenKey> {
+        Ok(TokenKey {
+            period: as_u64(row.get(0)?),
+            generation: u32::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+            sat: as_u64(row.get(2)?),
+            id: row.get::<_, Vec<u8>>(3)?.try_into().unwrap_or([0; 32]),
+            public: row.get(4)?,
+            secret: row.get(5)?,
+        })
+    }
+
+    /// The generation token keys are made of now.
+    pub fn token_generation(&self) -> Result<u32, Refused> {
+        let kept: Option<i64> =
+            self.db().query_row("SELECT generation FROM token_generation", [], |row| row.get(0)).optional()?;
+        Ok(kept.and_then(|generation| u32::try_from(generation).ok()).unwrap_or(0))
+    }
+
+    /// Make `generation` the one token keys are made of, where it is later
+    /// than the one they are: never back to keys that were left for a leak.
+    /// The generation it is now.
+    pub fn token_generation_set(&self, generation: u32) -> Result<u32, Refused> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO token_generation (one, generation) VALUES (1, ?1)
+             ON CONFLICT (one) DO UPDATE SET generation = MAX(generation, excluded.generation)",
+            params![i64::from(generation)],
+        )?;
+        let now: i64 = tx.query_row("SELECT generation FROM token_generation", [], |row| row.get(0))?;
+        tx.commit()?;
+        Ok(u32::try_from(now).unwrap_or(u32::MAX))
+    }
+
+    /// The keys of `period` and `generation`, from the least denomination
+    /// up.
+    pub fn token_keys(&self, period: u64, generation: u32) -> Result<Vec<TokenKey>, Refused> {
+        let db = self.db();
+        let mut query =
+            db.prepare_cached(&format!("{} WHERE period = ?1 AND generation = ?2 ORDER BY sat", Store::TOKEN_KEY))?;
+        let keys = query.query_map(params![as_i64(period), i64::from(generation)], Store::token_key_of)?;
+        Ok(keys.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keep `keys`, a period's keys of one generation, all of them or
+    /// none: those kept already stay as they are.
+    pub fn token_keys_keep(&self, keys: &[TokenKey]) -> Result<(), Refused> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for key in keys {
+            tx.execute(
+                "INSERT OR IGNORE INTO token_keys (period, generation, sat, id, public, secret)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    as_i64(key.period),
+                    i64::from(key.generation),
+                    as_i64(key.sat),
+                    key.id.as_slice(),
+                    key.public,
+                    key.secret
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forget the keys of the periods before `period`. How many went.
+    pub fn token_keys_forget(&self, period: u64) -> Result<usize, Refused> {
+        Ok(self.db().execute("DELETE FROM token_keys WHERE period < ?1", params![as_i64(period)])?)
     }
 
     /// A new key for the package order `id` made, for its buyer who asks

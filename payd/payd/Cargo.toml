@@ -17,7 +17,13 @@ path = "src/main.rs"
 channels = ["dep:fips-exit-channel", "fips-exit-pay/channels"]
 
 [dependencies]
-fips-exit-proto = { path = "../proto" }
+# With the tokens a purchase is given (docs/reputation.md, phase 3): blind
+# RSA, signed here.
+fips-exit-proto = { path = "../proto", features = ["tokens"] }
+# The stream a token key is made from, keyed from the wallet's seed, so that
+# the seed makes the same keys again (*Token keys*). The version the RSA
+# library's own random numbers are of.
+chacha20 = { version = "0.10", default-features = false, features = ["rng"] }
 # What the two ends of a payment channel compute alike. In no build that
 # does not ask for channels.
 fips-exit-channel = { path = "../channel", optional = true }

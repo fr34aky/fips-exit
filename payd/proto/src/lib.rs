@@ -57,6 +57,11 @@ pub mod history;
 /// points to.
 pub mod operator;
 
+/// The tokens a purchase is given, and the certificate of their keys: in
+/// the programs that ask for them (the `tokens` feature).
+#[cfg(feature = "tokens")]
+pub mod tokens;
+
 /// NIP-78 application data: addressable, one per author and `d` tag.
 pub const KIND: u16 = 30078;
 /// The `d` tag that marks an exit's advert.

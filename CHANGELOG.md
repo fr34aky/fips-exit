@@ -7,6 +7,26 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-12
+
+Served as paid, judged by package. In 0.13.0 a single minute with nothing
+back, while an exit's payment service said the package was live, made
+`fips-exit-pay find` say *avoid* of the exit for 90 days, whatever the rest
+of the package did; a fault of the mesh between a node and its exit could
+do that to a good exit. Now each package is judged once it is over, by
+what share of its time went unserved, and an exit is *avoid* only where
+the packages it did not serve weigh more, in what this node paid, than
+those it did. Phase 1c of the [reputation of
+exits](https://github.com/fr34aky/fips-exit/blob/v0.14.0/docs/reputation.md).
+
+The client's daemon (`fips-exit-client`), `fips-exit-pay` (0.10.0) and
+`fips-exit-proto` (0.7.0) changed; the exit's daemon, the script and the
+payment service did not, and an exit need not be updated. On a client:
+install 0.14.0 (a node installed with payment channels runs `./install.sh
+client channels` from a checkout of `v0.14.0`), or its OpenWrt package,
+and `sudo systemctl restart fips-exit-client` (on OpenWrt
+`/etc/init.d/fips-exit-client restart`).
+
 ### Changed
 
 - Served as paid is said of a package, once it is over, and no longer of a
@@ -21,7 +41,7 @@ its version, and that section becomes the release's notes
   while it said this node's package was live, in 1 of 3 packages*); of one
   that worked, the line says how its packages were served, and what of the
   package in use went unserved so far. Phase 1c of the [reputation of
-  exits](docs/reputation.md). `fips-exit-client`'s daemon asks the exit's
+  exits](https://github.com/fr34aky/fips-exit/blob/v0.14.0/docs/reputation.md). `fips-exit-client`'s daemon asks the exit's
   terms in each minute with nothing back, not only the first of a session,
   counts each such time it finds unserved whole, until the exit says the
   package is not live any more or its date is past, ends the session where
@@ -740,7 +760,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.14.0
 [0.13.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.13.0
 [0.12.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.12.0
 [0.11.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.11.0

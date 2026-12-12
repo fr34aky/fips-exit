@@ -1,6 +1,6 @@
 [package]
 name = "fips-exit-net"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 license = "MIT"
 description = "What the exit's daemon and the client's share: the tunnel's sockets and TUN, the inner address, the addresses no reply comes from"

@@ -308,7 +308,8 @@ pub async fn order(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Ins
         }
         match desk.enter(&id, caller) {
             Some(at_work) => break at_work,
-            None if Instant::now() < patience.min(until) => tokio::time::sleep(Duration::from_millis(200)).await,
+            None if Instant::now() >= until => return Err(Fault::Again),
+            None if Instant::now() < patience => tokio::time::sleep(Duration::from_millis(200)).await,
             None => return Err(Fault::UnderWay),
         }
     };
@@ -317,6 +318,13 @@ pub async fn order(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Ins
     }
     // A new order: its tokens checked before the mint is asked anything.
     let tokens = crate::tokens::asked(site, asked.tokens.as_ref(), offer.sat, unix_now())?;
+    // A deadline already passed: nothing is asked of the mint, and nothing
+    // counted, for an answer nobody would be given. Said here and not left
+    // to the timeout below, which sees a passed deadline as passed only once
+    // the timer turns: a mint that answers at once could come first.
+    if Instant::now() >= until {
+        return Err(Fault::Again);
+    }
     // Invoices and addresses are counted apart: neither takes the other's
     // place.
     let (its, all) = site.store.invoices_waiting(caller, method, unix_now())?;
@@ -1457,6 +1465,12 @@ mod tests {
         // Nor is anyone while the mint cannot be reached, or once the time
         // to answer in is over.
         assert_eq!(order(&w.site, a("fd55::5"), &by_invoice("big", None), Instant::now()).await, Err(Fault::Again));
+        // So too behind another request of the same address that outlasts
+        // the time to answer in: not UnderWay, which is for the patience.
+        let held = w.site.desk.as_ref().unwrap().enter("o-held", a("fd55::6")).unwrap();
+        let shortly = Instant::now() + Duration::from_millis(300);
+        assert_eq!(order(&w.site, a("fd55::6"), &by_invoice("big", None), shortly).await, Err(Fault::Again));
+        drop(held);
         w.proxy.go_away();
         assert!(w.the_mint().reach().await.is_err());
         assert_eq!(ask(&w.site, BUYER, "small", None).await, Err(Fault::MintAway(w.mint.clone())));

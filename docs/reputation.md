@@ -503,8 +503,8 @@ reports, which can contradict them (*advert wrong*).
 
 **Status: decided with the user on 2026-12-12; being built, in the order of
 *What changes where* below: on the exits first (3a), the token keys and
-the tokens signed at purchase and in payment channels by
-fips-exit-payd.**
+the tokens signed at purchase and in payment channels by fips-exit-payd,
+and the certificate signed, kept and sent by `fips-exit advert`.**
 *Reports* and *Tokens at purchase* above say what phase 3 is for. This is
 how it is to be built: the token scheme, what the payment service and the
 advert do, the events and their tags, what a client keeps and sends, what

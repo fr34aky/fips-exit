@@ -7,6 +7,35 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-12
+
+Safer for exits and their clients, and served as paid. A review of what
+strangers can make fips-exit do found ways in, and closes them: a client
+reached the hosts on the exit's own networks whose addresses are public
+(at home the LAN's IPv6, on a server the provider's other customers); a
+neighbour on the exit's or the client's LAN could send as a client, or as
+the exit, to its fips address; any user of a client machine could take it
+off the internet by naming a program `fips`; any user of an exit could take
+its payment service's port; a relay or a peer that sends slowly held `find` or the payment
+service up; and anyone could fill `find`'s kept lists with made-up
+operators. And phase 1b of the [reputation of
+exits](https://github.com/fr34aky/fips-exit/blob/v0.13.0/docs/reputation.md):
+`find` says *avoid* of a paid exit that stopped carrying while it said this
+node's package was live, and *served as paid* of one that did not.
+
+Every part changed: the exit's daemon (`fips-exitd`), the `fips-exit`
+script, the client's daemon (`fips-exit-client`), the payment service
+(`fips-exit-payd`), `fips-exit-pay` (0.9.0) and `fips-exit-proto` (0.6.0).
+Update exits and clients. On an exit: install 0.13.0, or update it from
+fips-ui (an exit whose payment service takes channels runs `./install.sh
+channels` from a checkout of `v0.13.0` instead, as an archive's is built
+without them), then `sudo systemctl restart fips-exit`, and on one that
+sells access `sudo systemctl restart fips-exit-payd` too. On a client:
+install 0.13.0 (a node installed with payment channels runs `./install.sh
+client channels` from a checkout of `v0.13.0`), or its OpenWrt package,
+and `sudo systemctl restart fips-exit-client` (on OpenWrt
+`/etc/init.d/fips-exit-client restart`).
+
 ### Added
 
 - Served as paid: `fips-exit-pay find` says *avoid* of a paid exit that
@@ -15,7 +44,7 @@ its version, and that section becomes the release's notes
   it): *it stopped carrying on <day> while it said this node's package was
   live*; and of one that worked, and served every paid session, *served as
   paid*. Phase 1b of the [reputation of
-  exits](https://github.com/fr34aky/fips-exit/blob/main/docs/reputation.md).
+  exits](https://github.com/fr34aky/fips-exit/blob/v0.13.0/docs/reputation.md).
   `fips-exit-client`'s daemon asks the exit's terms over the mesh, from the
   node's fips address, once each session is reached and once in each
   minute with nothing back while it sends, and where they say the package
@@ -82,8 +111,9 @@ its version, and that section becomes the release's notes
   network is out of reach through it now. The public address of a NAT
   router in front of the exit, and a router's own IPv6 address on the
   ISP's side, are still not blocked, nor a site's beyond its /56
-  (`BLOCK_CIDRS`, docs/running-an-exit.md). After installing, `sudo
-  systemctl restart fips-exit`.
+  (`BLOCK_CIDRS`, [Running an
+  exit](https://github.com/fr34aky/fips-exit/blob/v0.13.0/docs/running-an-exit.md)).
+  After installing, `sudo systemctl restart fips-exit`.
 - Azure's WireServer, `168.63.129.16`, is refused as a destination: Azure
   keeps it from a host's own users by rules on what the host sends itself,
   which what the exit forwards never passes. `fips-exit-client` refuses
@@ -678,7 +708,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.13.0
 [0.12.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.12.0
 [0.11.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.11.0
 [0.10.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.10.0

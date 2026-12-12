@@ -24,17 +24,23 @@ its version, and that section becomes the release's notes
   writes what it found in the history (`paid=1`, `unserved=<unix>`); it
   needs no key, as the terms say of the address that asks its own package,
   and asks only an exit `EXIT` names by its npub (as `fips-exit-client
-  use` writes it). A node the exit carries over IPv6 alone is not judged
-  by IPv4. `--json`'s `history`
+  use` writes it). One that got no answer is asked again a minute later,
+  then two, four, up to an hour while none is answered, so that an exit
+  with no payment service, as an open one is, is not asked every minute. A
+  node the exit carries over IPv6 alone is not judged by IPv4. `--json`'s `history`
   has `served_as_paid` and `unserved`. `fips-exit-proto` 0.6.0: the two
   words, `Summary::served_as_paid` and `unserved`, held to
   `vectors/history.json`. Restart `fips-exit-client` after installing.
 
 ### Changed
 
-- A drop, in the history, ends with anything from the exit, as *reached*
-  counts it: a packet the client refused (an ICMP error the lists hold,
-  one not to this node) was taken for nothing back.
+- A drop, in the history, ends with anything back through the tunnel: a
+  packet the client refused (an ICMP error the lists hold, one not to this
+  node) was taken for nothing back. An answer of the exit's resolver no
+  longer ends one in which packets went unanswered, and a question counts
+  towards one only where the exit left it unanswered: not one answered
+  late, nor one the client dropped itself. The status's DNS answers are
+  the exit's, the asker still there to take them or not.
 - The payment service gives a request 15 seconds in all, its header and
   body together, where the body alone had 15 after the header's 5. When its
   64 connections are all taken, the one that has waited longest, and sent

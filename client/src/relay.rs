@@ -226,12 +226,16 @@ pub fn spawn(state: Arc<State>, listen: Listen, mesh_if: String) -> io::Result<(
                 let asked = std::thread::Builder::new().spawn(move || {
                     let (_place, state) = (place, by);
                     match ask(&state, &mesh_if, &random, query) {
+                        // Counted as the exit's answer whether or not the
+                        // asker is still there to take it.
                         Ok(Some(answer)) => {
-                            if socket.send_to(&answer, asker).is_ok() {
-                                state.counters.relay_answers.fetch_add(1, Ordering::Relaxed);
-                            }
+                            state.counters.relay_answers.fetch_add(1, Ordering::Relaxed);
+                            let _ = socket.send_to(&answer, asker);
                         }
-                        Ok(None) => {}
+                        // Sent, and the exit did not answer.
+                        Ok(None) => {
+                            state.counters.relay_unanswered.fetch_add(1, Ordering::Relaxed);
+                        }
                         // Not sent: no socket on the mesh, or no ID.
                         Err(_) => {
                             state.counters.relay_dropped.fetch_add(1, Ordering::Relaxed);

@@ -122,7 +122,7 @@ either way is not kept.
 | Connect time | From the first packet or question to the exit to the first back. |
 | Latency | The lowest tenth of the times the exit's resolver took to answer through the relay, in ms: mostly its cache, so mostly the way there and back. Only with `DNS=exit`, the relay's; none when nothing was asked. |
 | Speed | The most bytes that came from the exit in about 10 s (the daemon looks every 3 s, over 9 to 12 s), in Mbit/s: what it gave when much was asked of it. None when none of those held more than 1 MB. |
-| Drops | Times when packets went to the exit for 20 s and none came back, after some had, and in that time a question to its resolver went unanswered or 20 packets did: one connection to a host that is down sends a few, and is not the exit's. Not across a sleep of the machine's (its wall clock jumped), after which the mesh comes back. What this node's own network lost counts too: the daemon cannot tell it apart. |
+| Drops | Times when packets went to the exit for 20 s and none came back through the tunnel, after some had (an answer of its resolver does not say the tunnel carries), and in that time a question to its resolver went unanswered (the exit sent none within 5 s) or 20 packets did: one connection to a host that is down sends a few, and is not the exit's. Not across a sleep of the machine's (its wall clock jumped), after which the mesh comes back. What this node's own network lost counts too: the daemon cannot tell it apart. |
 | Length | How long the session carried traffic, and the bytes each way. |
 
 - The fips address follows from the npub, so `find` matches an exit it
@@ -167,21 +167,24 @@ either way is not kept.
   not look. It asks once a session is reached, and the session is `paid`
   where the exit says the package is live; and once in each time the
   tunnel has carried nothing back for a minute (60 s, this node sending as
-  a drop counts it, 20 packets or a question to the exit's resolver, and
-  still sending in the last 20 s), an exit that never answered included.
-  Anything from the exit ends such a time, a packet the daemon refuses
-  too. Where the exit then says the package is live, the daemon pings
-  `CHECK_TO` (1.1.1.1 unless the config says) through the tunnel itself,
-  and only where nothing at all comes back from the exit within five
-  seconds is the session `unserved`, at that moment: a program sending to
-  a host that is down, or that the exit's lists refuse, is not the
-  exit's. Where the exit carries this node over IPv6 alone (another of
+  a drop counts it, 20 packets or a question to the exit's resolver
+  unanswered, and still sending in the last 20 s), an exit that never
+  answered included. Anything back through the tunnel ends such a time, a
+  packet the daemon refuses too; an answer of the exit's resolver does not
+  once packets went unanswered in it. Where the exit then says the package
+  is live, the daemon pings `CHECK_TO` (1.1.1.1 unless the config says)
+  through the tunnel itself, and only where nothing at all comes back from
+  the exit within five seconds is the session `unserved`, at that moment:
+  a program sending to a host that is down, or that the exit's lists
+  refuse, is not the exit's. Where the exit carries this node over IPv6 alone (another of
   its clients derives the same inner IPv4 address, `ipv4` false in its
   terms), IPv4 unanswered is no sign, and an IPv4 `CHECK_TO` is not
   pinged: such a session is never `unserved`. One question at a time, in
   a thread of its own; one that got no answer is asked again a minute
-  later; the answer is read as a stranger's, 64 KiB at most within ten
-  seconds in all, and anything not as it should be is no answer. What the
+  later, then two, four, up to an hour while none is answered (an exit
+  with no payment service, as an open one is, is not asked every minute);
+  the answer is read as a stranger's, 64 KiB at most within ten seconds in
+  all, and anything not as it should be is no answer. What the
   exit said goes into the session it was asked in, and not into the next.
   It asks only an exit the config names by its npub: the payment service
   answers only to its name (`<npub>.fips:5170`), and an address does not

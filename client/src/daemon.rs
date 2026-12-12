@@ -204,10 +204,12 @@ pub(crate) struct Counters {
     /// Whether the last send failed: a failure is said once each time sends
     /// start failing, not once ever.
     send_failing: AtomicBool,
-    /// DNS queries the relay took from the carried programs, the answers it
-    /// gave back, and what it dropped (too many at once, or not a query).
+    /// DNS queries the relay took from the carried programs, the exit's
+    /// answers, the queries it sent the exit that got none (history.rs), and
+    /// what it dropped (too many at once, or not a query).
     pub(crate) relay_queries: AtomicU64,
     pub(crate) relay_answers: AtomicU64,
+    pub(crate) relay_unanswered: AtomicU64,
     pub(crate) relay_dropped: AtomicU64,
     /// When the exit last sent anything that was carried (unix seconds).
     last_from_exit: AtomicU64,
@@ -267,6 +269,7 @@ impl Counters {
             &self.send_failed,
             &self.relay_queries,
             &self.relay_answers,
+            &self.relay_unanswered,
             &self.relay_dropped,
             &self.last_from_exit,
             &self.last_to_exit,

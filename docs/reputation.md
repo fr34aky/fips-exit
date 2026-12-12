@@ -578,11 +578,18 @@ Public relays keep lists, or drop them, by their own rules, as any event.
   client has already seen, and a client that reaches no relay, on a local
   network without the internet, still knows the link, as of the kept
   list's date. 100 operators are kept; when there are more, those shown
-  longest ago go first, but never one that runs an exit in the client's
-  own history. Operator keys cost nothing, so made-up exits and operators
-  that name each other could push out the list of an exit this client
-  never used; an older list counts again then where no relay reached
-  gives a newer one.
+  longest ago go first, but never one that the newest advert of an exit in
+  the client's own history names: the exit's word, signed with its key,
+  decides, not the list's, which anyone can make name any exit, and one
+  exit keeps one operator's list at most. The kept file says which exits
+  name it (`runs`), and what each named, by an advert of which date
+  (`named`): an older advert served again does not count, and the operator
+  taking the exit off its list does not make the list one to drop while
+  the exit still names it, which a relay with the older list would then
+  undo. A history that cannot be read takes nothing away. Operator keys cost nothing, so made-up exits and
+  operators that name each other could push out the list of an exit this
+  client never used; an older list counts again then where no relay
+  reached gives a newer one.
   A copy of the list in the advert was the first idea: it does not fit an
   mDNS packet once a company has more than a few exits, and a copy kept by
   an exit whose key someone else now holds would outlast the taking off.

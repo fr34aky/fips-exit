@@ -150,8 +150,10 @@ last, and when `find` first listed it is noted (`seen`).
 *Run by* is tested with a stand-in
 relay asked the second question, for the lists of the operators its adverts
 name, on the same connection, and with a kept list: shown only where the
-advert and the list both say it, and kept newest first, never dropped for
-an exit in the history. `fips-exit-pay operator` is tested against
+advert and the list both say it, and kept newest first, never dropped
+while the newest advert of an exit in the history (`--history`) names its
+operator, nor for a history that cannot be read, and not kept for good
+for a stranger's list that names such an exit. `fips-exit-pay operator` is tested against
 stand-in relays that keep what they are sent: a new list dated after the
 newest, and a signed one sent only where it holds, is in its form and is
 the newest.

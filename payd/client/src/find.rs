@@ -352,6 +352,22 @@ pub fn select(
     only: &dyn Fn(&Found) -> bool,
     standing: &dyn Fn(&str) -> Standing,
 ) -> (Vec<Found>, usize) {
+    let mut found: Vec<Found> = newest_adverts(events, now)
+        .into_iter()
+        .filter(|found| country.is_none_or(|country| found.advert.country.as_deref() == Some(country)))
+        .filter(|found| access.is_none_or(|access| found.advert.access == access))
+        .filter(|found| only(found))
+        .collect();
+    found.sort_by_cached_key(|found| (standing(&found.npub), found.advert.name.to_lowercase(), found.npub.clone()));
+    let all = found.len();
+    found.truncate(MAX_LISTED);
+    (found, all)
+}
+
+/// The newest advert of each exit, as it reads at `now`: of one exit's, the
+/// newer replaces; of two of the same moment, the lower id (NIP-01). One
+/// that does not read (out of its form, or over) is no exit's.
+fn newest_adverts(events: &[Event], now: u64) -> Vec<Found> {
     let mut newest: std::collections::HashMap<[u8; 32], &Event> = std::collections::HashMap::new();
     let marked = |event: &&Event| {
         event.kind == u64::from(KIND)
@@ -367,20 +383,13 @@ pub fn select(
             newest.insert(event.pubkey, event);
         }
     }
-    let mut found: Vec<Found> = newest
+    newest
         .values()
         .filter_map(|event| {
             let advert = Advert::read(&event.tags, event.created_at, now)?;
             Some(Found { npub: npub_of(&event.pubkey), advert, created_at: event.created_at })
         })
-        .filter(|found| country.is_none_or(|country| found.advert.country.as_deref() == Some(country)))
-        .filter(|found| access.is_none_or(|access| found.advert.access == access))
-        .filter(|found| only(found))
-        .collect();
-    found.sort_by_cached_key(|found| (standing(&found.npub), found.advert.name.to_lowercase(), found.npub.clone()));
-    let all = found.len();
-    found.truncate(MAX_LISTED);
-    (found, all)
+        .collect()
 }
 
 /// The connection to a relay: plain on the mesh, TLS anywhere else.
@@ -927,15 +936,17 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     }
     // What this node's own history says of each (docs/reputation.md): no
     // file, nothing said.
-    let sessions: Vec<Session> =
+    // Whether it said: none there is a history of nothing; none named, or
+    // one that cannot be read, says nothing.
+    let (sessions, history_said): (Vec<Session>, bool) =
         match asked.value("--history").map(str::to_string).or_else(|| history_path(around.client_config)) {
-            None => Vec::new(),
+            None => (Vec::new(), false),
             Some(path) => match std::fs::read_to_string(&path) {
-                Ok(text) => history::parse(&text),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Ok(text) => (history::parse(&text), true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (Vec::new(), true),
                 Err(e) => {
                     note!(around, "fips-exit-pay: {}: {e}", plain(&path, 120));
-                    Vec::new()
+                    (Vec::new(), false)
                 }
             },
         };
@@ -970,18 +981,24 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     );
     let run: Vec<Option<&(operators::Known, bool)>> = found.iter().map(runs).collect();
     // Kept: the newer list of each operator kept already, and of each shown
-    // now; never one that runs an exit this node used.
+    // now; never one that the newest advert of an exit this node used names.
+    // That is the exit's word, signed with its key: a list naming the exit
+    // is anyone's (docs/reputation.md, phase 5, Kept). Of every advert read,
+    // not only those listed. An exit leaves it only where the history said
+    // it is not in it: a history that could not be read takes nothing away.
     let used: std::collections::HashSet<std::net::Ipv6Addr> = sessions.iter().map(|session| session.exit).collect();
+    let own = |exit: &str| operators::key_of(exit).is_some_and(|key| used.contains(&identity::key_address(&key)));
+    let named_by_own: std::collections::HashMap<String, (Option<String>, u64)> = newest_adverts(&events, at)
+        .into_iter()
+        .filter_map(|found| {
+            let exit = identity::npub_key(&found.npub).map(|key| hex(&key))?;
+            own(&exit).then_some((exit, (found.advert.operator, found.created_at)))
+        })
+        .collect();
+    let still_own = |exit: &str| !history_said || own(exit);
     let shown: Vec<&str> = run.iter().flatten().map(|(known, _)| known.operator.as_str()).collect();
     let newest: Vec<&operators::Known> = lists.values().map(|(known, _)| known).collect();
-    let runs_used = |known: &operators::Known| {
-        known
-            .list
-            .exits
-            .iter()
-            .any(|exit| operators::key_of(exit).is_some_and(|key| used.contains(&identity::key_address(&key))))
-    };
-    if let Err(why) = kept.keep_lists(&newest, &shown, &runs_used, at) {
+    if let Err(why) = kept.keep_lists(&newest, &shown, &named_by_own, &still_own, at) {
         note!(around, "fips-exit-pay: the operators' lists are not kept: {}", plain(&why, 200));
     }
     let summaries: Vec<Option<Summary>> = found.iter().map(|exit| summary_of(&exit.npub)).collect();
@@ -1765,6 +1782,33 @@ pub(crate) mod tests {
         let names: Vec<Value> =
             only.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()["name"].clone()).collect();
         assert_eq!(names, vec![json!("Listed")]);
+        // Kept for good: the list of the operator an exit of this node's
+        // history names in its advert, not a list that names the exit. A
+        // stranger's list that names Listed too, kept from before:
+        let stranger = "0d".repeat(32);
+        let mut file: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("operators")).unwrap()).unwrap();
+        file["lists"].as_array_mut().unwrap().push(json!({
+            "operator": stranger, "created_at": list_at, "id": "11".repeat(32),
+            "name": "Stranger", "about": "", "exits": [key(&heard[0])], "shown": 1,
+        }));
+        std::fs::write(dir.join("operators"), file.to_string()).unwrap();
+        let runs_of = |operator: &str| {
+            let kept: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("operators")).unwrap()).unwrap();
+            kept["lists"].as_array().unwrap().iter().find(|list| list["operator"] == operator).unwrap()["runs"].clone()
+        };
+        let history = dir.join("history");
+        let address = identity::key_address(&unhex::<32>(&heard[0]["pubkey"]).unwrap());
+        std::fs::write(&history, session_line(address, now - 7200, true, "")).unwrap();
+        find(&["--history", history.to_str().unwrap()]);
+        assert_eq!(runs_of(&operator_hex), json!([key(&heard[0])]));
+        assert_eq!(runs_of(&stranger), Value::Null, "a list naming the exit is anyone's");
+        // A history that cannot be read (a directory) takes nothing away; one
+        // that says the exit is not in it does.
+        find(&["--history", dir.to_str().unwrap()]);
+        assert_eq!(runs_of(&operator_hex), json!([key(&heard[0])]));
+        std::fs::write(&history, "").unwrap();
+        find(&["--history", history.to_str().unwrap()]);
+        assert_eq!(runs_of(&operator_hex), Value::Null);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

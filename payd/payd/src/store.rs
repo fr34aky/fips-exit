@@ -252,6 +252,19 @@ const SCHEMA: &[&str] = &[
     );
     CREATE INDEX tokens_unsigned ON tokens(owner) WHERE signature IS NULL;
 ",
+    "
+    -- What a payment channel was given tokens for (docs/reputation.md,
+    -- *Payment channels*): each time, what it paid from `paid_from` sat to
+    -- `paid_to`. Their messages and signatures are in `tokens`, under the
+    -- owner `<channel>/<paid_to>`.
+    CREATE TABLE channel_tokens (
+        channel TEXT NOT NULL,
+        paid_from INTEGER NOT NULL,
+        paid_to INTEGER NOT NULL,
+        created INTEGER NOT NULL,
+        PRIMARY KEY (channel, paid_to)
+    );
+",
 ];
 
 /// A token key as it is made and kept: of a period and a generation, for
@@ -530,6 +543,10 @@ pub enum Refused {
     NoChannel,
     #[cfg(feature = "channels")]
     ChannelClosed,
+    /// The tokens a channel's payment asked for start where its tokens so
+    /// far no longer end: another request was given some meanwhile.
+    #[cfg(feature = "channels")]
+    TokensMoved,
     /// The database said no.
     Store(String),
 }
@@ -547,6 +564,8 @@ impl std::fmt::Display for Refused {
             Refused::NoChannel => f.write_str("no-channel"),
             #[cfg(feature = "channels")]
             Refused::ChannelClosed => f.write_str("channel-closed"),
+            #[cfg(feature = "channels")]
+            Refused::TokensMoved => f.write_str("tokens-moved"),
             Refused::Store(e) => write!(f, "store {e}"),
         }
     }
@@ -1610,12 +1629,22 @@ impl Store {
     }
 
     /// Forget the messages and signatures kept since before `before`, and
-    /// those of orders that are gone. How many went.
+    /// those of orders and channels that are gone. How many went.
     pub fn tokens_forget(&self, before: u64) -> Result<usize, Refused> {
-        Ok(self.db().execute(
-            "DELETE FROM tokens WHERE created < ?1 OR owner NOT IN (SELECT id FROM orders)",
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute(
+            "DELETE FROM channel_tokens WHERE created < ?1 OR channel NOT IN (SELECT id FROM channels)",
             params![as_i64(before)],
-        )?)
+        )?;
+        let gone = tx.execute(
+            "DELETE FROM tokens WHERE created < ?1
+               OR (owner NOT IN (SELECT id FROM orders)
+                   AND owner NOT IN (SELECT channel || '/' || paid_to FROM channel_tokens))",
+            params![as_i64(before)],
+        )?;
+        tx.commit()?;
+        Ok(gone)
     }
 
     /// Forget the keys of the periods before `period`. How many went.

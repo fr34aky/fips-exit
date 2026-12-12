@@ -11,7 +11,7 @@ use std::net::Ipv6Addr;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{MAX_BYTES, Package, Refused, Store, as_i64, as_u64, hex, key_hash, random};
+use super::{BlindedToken, MAX_BYTES, Package, Refused, Store, as_i64, as_u64, hex, key_hash, random};
 
 /// A payment channel as it is kept.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +53,21 @@ pub const CLOSED: &str = "closed";
 pub const COLLECTED: &str = "collected";
 pub const EMPTY: &str = "empty";
 pub const LOST: &str = "lost";
+
+/// Tokens for what a channel paid from `from` sat to `to`: the blinded
+/// messages of `tokens`.
+#[derive(Debug, Clone, Copy)]
+pub struct ChannelBatch<'a> {
+    pub from: u64,
+    pub to: u64,
+    pub tokens: &'a [BlindedToken],
+}
+
+/// Whom the tokens channel `id` was given up to `to` sat belong to, in the
+/// table `tokens`.
+pub fn channel_owner(id: &str, to: u64) -> String {
+    format!("{id}/{to}")
+}
 
 /// A channel that was checked and is to be kept: opened by `buyer` at
 /// `mint`, to pay into package `target` or one of its own.
@@ -229,13 +244,16 @@ impl Store {
     /// its payer in it, whose key is given here once. The package lasts
     /// until the channel's expiry at the least. None for a balance that is
     /// no more than the channel has: nothing is granted twice, and nothing
-    /// is taken back.
+    /// is taken back. With the tokens `tokens` it asked for, kept with it:
+    /// refused, and nothing taken, where they no longer begin where its
+    /// tokens so far end.
     pub fn channel_pay(
         &self,
         id: &str,
         balance: u64,
         signature: &str,
         price_msat_per_gb: u64,
+        tokens: Option<&ChannelBatch<'_>>,
         now: u64,
     ) -> Result<Option<ChannelPaid>, Refused> {
         let mut db = self.db();
@@ -286,6 +304,13 @@ impl Store {
             "UPDATE channels SET balance = ?2, signature = ?3, bytes = bytes + ?4, package = ?5 WHERE id = ?1",
             params![id, as_i64(balance), signature, as_i64(bytes), package],
         )?;
+        // The tokens it asked for, kept with it, or neither is.
+        if let Some(batch) = tokens {
+            if Store::channel_through_in(&tx, id)? != batch.from || batch.to > balance {
+                return Err(Refused::TokensMoved);
+            }
+            Store::channel_batch_in(&tx, id, batch, now)?;
+        }
         let after = Store::channels_where(&tx, "WHERE id = ?1", &[&id])?.pop().ok_or(Refused::NoChannel)?;
         let package = Store::package_in(&tx, &package)?.ok_or(Refused::NoPackage)?;
         tx.commit()?;
@@ -373,6 +398,77 @@ impl Store {
         Ok(self
             .db()
             .execute("DELETE FROM channels WHERE ended <> 0 AND ended < ?1 AND expiry < ?1", [as_i64(before)])?)
+    }
+
+    fn channel_through_in(db: &Connection, id: &str) -> rusqlite::Result<u64> {
+        let through: i64 =
+            db.query_row("SELECT COALESCE(MAX(paid_to), 0) FROM channel_tokens WHERE channel = ?1", [id], |row| {
+                row.get(0)
+            })?;
+        Ok(as_u64(through))
+    }
+
+    fn channel_batch_in(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        batch: &ChannelBatch<'_>,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        tx.execute(
+            "INSERT INTO channel_tokens (channel, paid_from, paid_to, created) VALUES (?1, ?2, ?3, ?4)",
+            params![id, as_i64(batch.from), as_i64(batch.to), as_i64(now)],
+        )?;
+        Store::tokens_in(tx, &channel_owner(id, batch.to), batch.tokens, now)
+    }
+
+    /// Where the tokens channel `id` was given so far end, in sat of its
+    /// balance: 0 before any.
+    pub fn channel_tokens_through(&self, id: &str) -> Result<u64, Refused> {
+        Ok(Store::channel_through_in(&self.db(), id)?)
+    }
+
+    /// Where the tokens channel `id` was given from `from` sat end, if it
+    /// was given any from there.
+    pub fn channel_tokens_from(&self, id: &str, from: u64) -> Result<Option<u64>, Refused> {
+        let to: Option<i64> = self
+            .db()
+            .query_row(
+                "SELECT paid_to FROM channel_tokens WHERE channel = ?1 AND paid_from = ?2",
+                params![id, as_i64(from)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(to.map(as_u64))
+    }
+
+    /// Whether channel `id` was given tokens for less than `step` sat at
+    /// once: at its close, which is given that once.
+    pub fn channel_tokens_small(&self, id: &str, step: u64) -> Result<bool, Refused> {
+        Ok(self.db().query_row(
+            "SELECT EXISTS (SELECT 1 FROM channel_tokens WHERE channel = ?1 AND paid_to - paid_from < ?2)",
+            params![id, as_i64(step)],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The tokens `batch` kept, for what channel `id` paid before the
+    /// request that asks for them: where its tokens so far end where the
+    /// batch begins, it is paid as far as the batch ends, and it did not
+    /// end with nothing that came to this exit. Whether they were.
+    pub fn channel_tokens_in(&self, id: &str, batch: &ChannelBatch<'_>, now: u64) -> Result<bool, Refused> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let channel = Store::channels_where(&tx, "WHERE id = ?1", &[&id])?.pop().ok_or(Refused::NoChannel)?;
+        if Store::channel_through_in(&tx, id)? != batch.from
+            || batch.to <= batch.from
+            || batch.to > channel.balance
+            || [LOST, EMPTY].contains(&channel.state.as_str())
+        {
+            return Ok(false);
+        }
+        Store::channel_batch_in(&tx, id, batch, now)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// A new key for the package channel `id` made, for its payer who asks

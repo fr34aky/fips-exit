@@ -2,10 +2,15 @@
 //!
 //! ```text
 //! POST /v1/channel        {"params", "funding", "balance", "signature", "key"?}   open one
-//!                         {"channel", "balance", "signature"}                     pay more
-//!                         {"channel", "close": true}                              ask for it to be closed
+//!                         {"channel", "balance", "signature", "tokens"?}          pay more
+//!                         {"channel", "close": true, "balance"?, "tokens"?}       ask for it to be closed
 //! GET  /v1/channel/<id>   what it is now, and what it paid out once it is closed
 //! ```
+//!
+//! A payment, or the request that closes a channel, may ask for tokens for
+//! what it paid since its last ones (`crate::tokens`, *Payment channels*):
+//! `"tokens": {"keys", "from", "blinded"}`, from `tokens_from` in what it
+//! is now to the request's `balance`. The answer carries their signatures.
 //!
 //! A client locks ecash at a mint, for this exit and itself together, and
 //! sends what it locked. From then on a payment is a number and a
@@ -55,6 +60,7 @@ use crate::http::{Answer, Site, answer};
 use crate::orders::{self, Desk};
 use crate::store::{self, NewChannel, Refused};
 use crate::sync::unix_now;
+use crate::tokens::ChannelTokens;
 use crate::wallet::Mint;
 
 #[path = "channel_test.rs"]
@@ -376,6 +382,13 @@ fn view(site: &Site, kept: &store::Channel, key: Option<String>) -> Value {
     if let Some(key) = key {
         view["key"] = json!(key);
     }
+    // Where the tokens it was given so far end: where the next ones are
+    // asked from.
+    if crate::tokens::sells(site)
+        && let Ok(through) = site.store.channel_tokens_through(&kept.id)
+    {
+        view["tokens_from"] = json!(through);
+    }
     view
 }
 
@@ -390,6 +403,9 @@ async fn open(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
         Value::String(key) => Some(crate::manage::key_of(key).ok_or(Fault::NoKey)?),
         _ => return Err(Fault::Bad("key: text".into())),
     };
+    if !asked["tokens"].is_null() {
+        return Err(Fault::Bad("tokens: asked with a payment or the close, not when a channel is opened".into()));
+    }
 
     // What this exit takes, before anything is computed or asked.
     let offered = mints(site);
@@ -438,7 +454,7 @@ async fn open(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
         if kept.buyer != caller {
             return Err(Fault::NoChannel);
         }
-        let mut paid = pay(site, caller, &id, balance, signature).await?;
+        let mut paid = pay(site, caller, &id, balance, signature, None).await?;
         if let Some(key) = site.store.channel_new_key(&id)? {
             paid["key"] = json!(key);
         }
@@ -507,26 +523,52 @@ async fn open(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
     );
     let known = Arc::new(Known { channel, funding, last: Mutex::new(Instant::now() - APART) });
     desk.channels.known().insert(id.clone(), known);
-    pay(site, caller, &id, balance, signature).await
+    pay(site, caller, &id, balance, signature, None).await
 }
 
 /// `balance` sat of channel `id` are the exit's, by `signature`: checked,
-/// and what it adds to the balance before becomes bytes.
-async fn pay(site: &Arc<Site>, caller: Ipv6Addr, id: &str, balance: u64, signature: &str) -> Result<Value, Fault> {
-    let desk = site.desk.as_ref().ok_or(Fault::NotOffered)?;
+/// and what it adds to the balance before becomes bytes. With the tokens
+/// `tokens` asks for, up to that balance: checked before the payment is
+/// taken, and their signatures in the answer.
+async fn pay(
+    site: &Arc<Site>,
+    caller: Ipv6Addr,
+    id: &str,
+    balance: u64,
+    signature: &str,
+    tokens: Option<&ChannelTokens>,
+) -> Result<Value, Fault> {
     let kept = site.store.channel(id)?.filter(|kept| kept.buyer == caller).ok_or(Fault::NoChannel)?;
     if kept.state != store::OPEN {
         return Err(Fault::Closed);
     }
+    let wanted = match tokens {
+        Some(tokens) => {
+            Some(crate::tokens::channel_wanted(site, id, tokens, balance, false, unix_now()).map_err(Fault::Order)?)
+        }
+        None => None,
+    };
+    let mut view = paid(site, &kept, balance, signature).await?;
+    if let Some(wanted) = wanted {
+        view["tokens"] = crate::tokens::channel_given(site, id, wanted).await.map_err(Fault::Order)?;
+        view["tokens_from"] = json!(site.store.channel_tokens_through(id)?);
+    }
+    Ok(view)
+}
+
+/// The payment of [`pay`], to channel `kept`.
+async fn paid(site: &Arc<Site>, kept: &store::Channel, balance: u64, signature: &str) -> Result<Value, Fault> {
+    let desk = site.desk.as_ref().ok_or(Fault::NotOffered)?;
+    let id = kept.id.as_str();
     if balance <= kept.balance {
         // Paid already, or less than is paid: what it is now is the answer.
-        return Ok(view(site, &kept, None));
+        return Ok(view(site, kept, None));
     }
     if balance > kept.capacity {
         return Err(Fault::Wrong("The balance is more than the channel's capacity".into()));
     }
     let mint = desk.wallets.named(&kept.mint).ok_or(Fault::NotOffered)?;
-    let known = known(desk, mint, &kept).await.map_err(|e| Fault::Store(e.to_string()))?;
+    let known = known(desk, mint, kept).await.map_err(|e| Fault::Store(e.to_string()))?;
     {
         let mut last = known.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if last.elapsed() < APART {
@@ -561,18 +603,46 @@ async fn post(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
         return open(site, caller, asked).await;
     }
     let id = asked["channel"].as_str().filter(|id| is_id(id)).ok_or(Fault::NoChannel)?;
+    let tokens: Option<ChannelTokens> = match &asked["tokens"] {
+        Value::Null => None,
+        tokens => Some(
+            serde_json::from_value(tokens.clone())
+                .map_err(|e| Fault::Bad(format!("tokens: {{\"keys\", \"from\", \"blinded\"}} ({e})")))?,
+        ),
+    };
+    let balance = || asked["balance"].as_u64().ok_or_else(|| Fault::Bad("balance: a number of sat".into()));
     if asked["close"] == json!(true) {
         let desk = site.desk.as_ref().ok_or(Fault::NotOffered)?;
         let kept = site.store.channel(id)?.filter(|kept| kept.buyer == caller).ok_or(Fault::NoChannel)?;
+        // The tokens for what is left, up to the balance it names, kept
+        // before the close is asked for: refused, nothing is asked.
+        let given = match &tokens {
+            Some(tokens) => {
+                let to = balance()?;
+                if to > kept.balance {
+                    return Err(Fault::Order(orders::Fault::Tokens(format!(
+                        "this channel is paid {} sat, not {to}",
+                        kept.balance
+                    ))));
+                }
+                let wanted =
+                    crate::tokens::channel_wanted(site, id, tokens, to, true, unix_now()).map_err(Fault::Order)?;
+                Some(crate::tokens::channel_given(site, id, wanted).await.map_err(Fault::Order)?)
+            }
+            None => None,
+        };
         // Asked once: asking again changes nothing, and wakes nothing.
         if site.store.channel_ask(id)? {
             desk.channels.wake.notify_one();
         }
-        return Ok(view(site, &site.store.channel(id)?.unwrap_or(kept), None));
+        let mut view = view(site, &site.store.channel(id)?.unwrap_or(kept), None);
+        if let Some(given) = given {
+            view["tokens"] = given;
+        }
+        return Ok(view);
     }
-    let balance = asked["balance"].as_u64().ok_or_else(|| Fault::Bad("balance: a number of sat".into()))?;
     let signature = asked["signature"].as_str().ok_or_else(|| Fault::Bad("signature: text".into()))?;
-    pay(site, caller, id, balance, signature).await
+    pay(site, caller, id, balance()?, signature, tokens.as_ref()).await
 }
 
 fn refuse(fault: &Fault) -> Response<Full<Bytes>> {

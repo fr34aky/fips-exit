@@ -110,6 +110,21 @@ impl Payer {
         post(&w.site, caller(), &asked).await
     }
 
+    /// Pay up to `balance`, asking for the tokens `tokens`.
+    async fn pays_for(&self, w: &World, balance: u64, tokens: &Value) -> Result<Value, Fault> {
+        tokio::time::sleep(APART).await;
+        let asked =
+            json!({ "channel": self.id(), "balance": balance, "signature": self.signs(balance), "tokens": tokens });
+        post(&w.site, caller(), &asked).await
+    }
+
+    /// Ask for the channel to be closed, with the tokens `tokens` up to
+    /// `balance`.
+    async fn closes_for(&self, w: &World, balance: u64, tokens: &Value) -> Result<Value, Fault> {
+        post(&w.site, caller(), &json!({ "channel": self.id(), "close": true, "balance": balance, "tokens": tokens }))
+            .await
+    }
+
     /// The payer's share of the closed channel, from what the exit says the
     /// mint signed, swapped at the mint for ecash like any other. In sat.
     async fn takes_its_share(&self, view: &Value) -> u64 {
@@ -143,6 +158,100 @@ async fn through(w: &World) {
         }
     }
     panic!("a channel did not get through the mint");
+}
+
+/// What a payer asks for as the tokens of `sat` paid from `from`, with
+/// what checks the answer.
+async fn tokens_for(w: &World, from: u64, sat: u64) -> (Value, crate::tokens::testing::Asking) {
+    let asking = crate::tokens::testing::asking(&w.site, sat).await;
+    (json!({ "keys": asking.keys, "from": from, "blinded": asking.tokens().blinded }), asking)
+}
+
+fn refused_for_tokens(said: &Result<Value, Fault>) -> bool {
+    matches!(said, Err(Fault::Order(orders::Fault::Tokens(_))))
+}
+
+/// A channel is given tokens with a payment, for 100 sat or more paid since
+/// its last ones, and at its close for what is left; the same request
+/// again is given the same. What is refused for its tokens takes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_given_tokens_as_it_pays_and_at_its_close() {
+    let w = world(0).await;
+    tested(&w);
+    let payer = Payer::locks(&w, 1000).await;
+    let (some, _) = tokens_for(&w, 0, 10).await;
+    let mut opening = payer.opening(0);
+    opening["tokens"] = some;
+    assert!(matches!(post(&w.site, caller(), &opening).await, Err(Fault::Bad(_))));
+    assert_eq!(payer.opens(&w, 0).await.unwrap()["tokens_from"], 0);
+
+    // Less than 100 sat since: not with a payment, and the payment is not
+    // taken.
+    let (fifty, _) = tokens_for(&w, 0, 50).await;
+    assert!(refused_for_tokens(&payer.pays_for(&w, 50, &fifty).await));
+    assert_eq!(kept(&w, &payer).balance, 0);
+    payer.pays(&w, 50).await.unwrap();
+    // 150 sat: a token of 100 and five of 10.
+    let (first, asking) = tokens_for(&w, 0, 150).await;
+    let paid = payer.pays_for(&w, 150, &first).await.unwrap();
+    assert_eq!((asking.check(&paid["tokens"]), &paid["balance"], &paid["tokens_from"]), (6, &150.into(), &150.into()));
+    let again = payer.pays_for(&w, 150, &first).await.unwrap();
+    assert_eq!(again["tokens"], paid["tokens"]);
+    // From anywhere but where the last ones end, or for less than 100 sat:
+    // refused, and nothing taken.
+    let (from_nought, _) = tokens_for(&w, 0, 250).await;
+    assert!(refused_for_tokens(&payer.pays_for(&w, 250, &from_nought).await));
+    let (too_few, _) = tokens_for(&w, 150, 50).await;
+    assert!(refused_for_tokens(&payer.pays_for(&w, 200, &too_few).await));
+    let (other_keys, _) = tokens_for(&w, 150, 100).await;
+    let other_keys = json!({ "keys": "none", "from": 150, "blinded": other_keys["blinded"] });
+    assert!(matches!(payer.pays_for(&w, 250, &other_keys).await, Err(Fault::Order(orders::Fault::OtherKeys))));
+    let (unknown, _) = tokens_for(&w, 150, 100).await;
+    let mut unknown = unknown;
+    unknown["more"] = json!(1);
+    assert!(matches!(payer.pays_for(&w, 250, &unknown).await, Err(Fault::Bad(_))));
+    assert_eq!(kept(&w, &payer).balance, 150);
+    payer.pays(&w, 207).await.unwrap();
+
+    // At its close, what is left: up to the balance it names, which is
+    // paid; nothing is asked where that is refused.
+    let (rest, asking) = tokens_for(&w, 150, 57).await;
+    let no_balance = json!({ "channel": payer.id(), "close": true, "tokens": rest });
+    assert!(matches!(post(&w.site, caller(), &no_balance).await, Err(Fault::Bad(_))));
+    assert!(refused_for_tokens(&payer.closes_for(&w, 300, &rest).await));
+    assert!(!kept(&w, &payer).asked);
+    let closing = payer.closes_for(&w, 207, &rest).await.unwrap();
+    // 57 sat: five tokens of 10 and seven of 1.
+    assert_eq!(asking.check(&closing["tokens"]), 12);
+    assert_eq!(closing["tokens_from"], 207);
+    assert!(kept(&w, &payer).asked);
+    through(&w).await;
+    assert_eq!(kept(&w, &payer).state, store::COLLECTED);
+    let again = payer.closes_for(&w, 207, &rest).await.unwrap();
+    assert_eq!(again["tokens"], closing["tokens"]);
+    // Nothing is left to be given tokens for.
+    let (more, _) = tokens_for(&w, 207, 1).await;
+    assert!(refused_for_tokens(&payer.closes_for(&w, 207, &more).await));
+
+    // Kept while the channel is; forgotten with it.
+    assert_eq!(w.site.store.tokens_forget(0).unwrap(), 0);
+    w.site.store.change("DELETE FROM channels");
+    assert_eq!(w.site.store.tokens_forget(0).unwrap(), 18);
+}
+
+/// A channel whose locked ecash was spent by another swap than the exit's
+/// came to nothing here: it is given no tokens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_that_came_to_nothing_is_given_no_tokens() {
+    let w = world(0).await;
+    tested(&w);
+    let payer = Payer::locks(&w, 1000).await;
+    payer.opens(&w, 0).await.unwrap();
+    payer.pays(&w, 120).await.unwrap();
+    w.site.store.change("UPDATE channels SET state = 'lost'");
+    let (all, _) = tokens_for(&w, 0, 120).await;
+    assert!(refused_for_tokens(&payer.closes_for(&w, 120, &all).await));
+    assert!(w.site.store.tokens_of(&store::channel_owner(&payer.id(), 120)).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

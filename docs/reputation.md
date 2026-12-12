@@ -503,7 +503,8 @@ reports, which can contradict them (*advert wrong*).
 
 **Status: decided with the user on 2026-12-12; being built, in the order of
 *What changes where* below: on the exits first (3a), the token keys and
-the tokens signed at purchase by fips-exit-payd.**
+the tokens signed at purchase and in payment channels by
+fips-exit-payd.**
 *Reports* and *Tokens at purchase* above say what phase 3 is for. This is
 how it is to be built: the token scheme, what the payment service and the
 advert do, the events and their tags, what a client keeps and sends, what
@@ -701,6 +702,20 @@ content     ""
 - **The same balance sent again** (an answer lost) gets the signatures of
   that payment again: payd keeps them with the channel, and today's
   `pay()` answers such a request with the channel's view alone.
+- **As built:** `"tokens": {"keys", "from", "blinded"}`, for the balance
+  from `from` to the request's `balance`. `from` is where the channel's
+  last tokens end (`tokens_from` in the channel's view): without it, payd
+  could not tell which denominations a client blinded for, where it and
+  the client disagree on the amount and the count happens to match. The
+  request that closes a channel names its `balance` too, which must be
+  paid. The tokens are kept with the channel (`channel_tokens`, and the
+  messages in `tokens` under `<channel>/<balance>`) once it is paid as
+  far, and signed for the answer. A channel that ended with nothing that
+  came to the exit (`lost`, `empty`) gets none, and so does the request
+  that opens one: a channel's first tokens come with a payment after it.
+  Signed on the payer's signature for the balance, as the bytes are:
+  should the exit fail to close the channel in time, it signed tokens for
+  sat it never had, as it carried bytes for them.
 
 ### What the client keeps
 

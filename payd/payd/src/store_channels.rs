@@ -11,7 +11,7 @@ use std::net::Ipv6Addr;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{MAX_BYTES, Package, Refused, Store, as_i64, as_u64, hex, key_hash, random};
+use super::{BlindedToken, MAX_BYTES, Package, Refused, Store, as_i64, as_u64, hex, key_hash, random};
 
 /// A payment channel as it is kept.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +53,12 @@ pub const CLOSED: &str = "closed";
 pub const COLLECTED: &str = "collected";
 pub const EMPTY: &str = "empty";
 pub const LOST: &str = "lost";
+
+/// Whom the tokens channel `id` was given up to `to` sat belong to, in the
+/// table `tokens`.
+pub fn channel_owner(id: &str, to: u64) -> String {
+    format!("{id}/{to}")
+}
 
 /// A channel that was checked and is to be kept: opened by `buyer` at
 /// `mint`, to pay into package `target` or one of its own.
@@ -373,6 +379,66 @@ impl Store {
         Ok(self
             .db()
             .execute("DELETE FROM channels WHERE ended <> 0 AND ended < ?1 AND expiry < ?1", [as_i64(before)])?)
+    }
+
+    /// Where the tokens channel `id` was given so far end, in sat of its
+    /// balance: 0 before any.
+    pub fn channel_tokens_through(&self, id: &str) -> Result<u64, Refused> {
+        let through: i64 = self.db().query_row(
+            "SELECT COALESCE(MAX(paid_to), 0) FROM channel_tokens WHERE channel = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(as_u64(through))
+    }
+
+    /// Where the tokens channel `id` was given up to `to` sat begin, if it
+    /// was given any that end there.
+    pub fn channel_tokens(&self, id: &str, to: u64) -> Result<Option<u64>, Refused> {
+        let from: Option<i64> = self
+            .db()
+            .query_row(
+                "SELECT paid_from FROM channel_tokens WHERE channel = ?1 AND paid_to = ?2",
+                params![id, as_i64(to)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(from.map(as_u64))
+    }
+
+    /// The blinded messages `tokens` kept, to be signed for what channel
+    /// `id` paid from `from` sat to `to`: where its tokens so far end at
+    /// `from`, it is paid as far as `to`, and it did not end with nothing
+    /// that came to this exit. Whether they were.
+    pub fn channel_tokens_in(
+        &self,
+        id: &str,
+        from: u64,
+        to: u64,
+        tokens: &[BlindedToken],
+        now: u64,
+    ) -> Result<bool, Refused> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let channel = Store::channels_where(&tx, "WHERE id = ?1", &[&id])?.pop().ok_or(Refused::NoChannel)?;
+        let through: i64 =
+            tx.query_row("SELECT COALESCE(MAX(paid_to), 0) FROM channel_tokens WHERE channel = ?1", [id], |row| {
+                row.get(0)
+            })?;
+        if as_u64(through) != from
+            || to <= from
+            || to > channel.balance
+            || [LOST, EMPTY].contains(&channel.state.as_str())
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO channel_tokens (channel, paid_from, paid_to, created) VALUES (?1, ?2, ?3, ?4)",
+            params![id, as_i64(from), as_i64(to), as_i64(now)],
+        )?;
+        Store::tokens_in(&tx, &channel_owner(id, to), tokens, now)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// A new key for the package channel `id` made, for its payer who asks

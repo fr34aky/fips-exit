@@ -96,11 +96,26 @@ A client talks to it with JSON, from the address it is carried at:
 GET  /v1/terms          "methods" names "channel", and "channel" says the revision of the draft, the
                         key a channel is opened to, the mints, and how long and how large one may be
 POST /v1/channel        {"params", "funding", "balance", "signature", "key"?}    open one
-                        {"channel", "balance", "signature"}                      pay more
-                        {"channel", "close": true}                               ask for it to be closed
+                        {"channel", "balance", "signature", "tokens"?}           pay more
+                        {"channel", "close": true, "balance"?, "tokens"?}        ask for it to be closed
 GET  /v1/channel/<id>   what it is now; once it is closed, what the mint signed, of which the payer
                         makes its own share
 ```
+
+A payment, or the request that closes the channel, may ask for tokens
+([Reputation](reputation.md), *Payment channels*) for what the channel
+paid since its last ones: `"tokens": {"keys": "<key set id>", "from":
+<sat>, "blinded": ["<base64>", …]}`. They are for its balance from `from`,
+which must be where its last tokens end (`tokens_from` in what the channel
+is now, 0 at first), to the request's `balance`: with a payment, 100 sat
+or more; with the close, which then names the balance too, whatever is
+left. One blinded message for each token that amount is given, for the
+key set the terms name. They are checked before the payment is taken
+(`400`, code `tokens`, or `409`, `token-keys`, and nothing is taken or
+asked), and the answer carries their signatures, `"tokens": [...]`, in the
+order sent: the same request again gets the same. A channel that ended
+with nothing that came to the exit (`lost`, `empty`) gets none, and the
+request that opens a channel asks for none.
 
 `fips-exit-pay` pays by channel in a build that asks for it: see *Paying
 by channel* in [Buying from a Linux node](buying-from-linux.md#paying-by-channel).

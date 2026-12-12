@@ -35,6 +35,15 @@
 //! when an order is paid ([`signing`]), or at once for the answer to a
 //! purchase by token ([`signed`]). An answer about the order carries the
 //! signatures from then on, the same each time ([`shown`]).
+//!
+//! A payment channel is given tokens as it pays (*Payment channels*): a
+//! payment, or the request that closes it, may send blinded messages
+//! (`"tokens": {"keys", "from", "blinded"}`) for what it paid from where
+//! its tokens so far end to the balance the request names: 100 sat or more
+//! ([`CHANNEL_STEP`]), or any at its close. They are checked before the
+//! payment is taken ([`channel_wanted`]), kept with the channel once it is
+//! paid as far, and signed for the answer ([`channel_given`]); the same
+//! request again is answered with the same signatures.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -368,6 +377,20 @@ pub async fn signing(site: Arc<Site>) {
     }
 }
 
+/// The blind signatures of `asked`, in their order, once all are signed:
+/// each null that cannot be.
+fn signatures(asked: &[TokenAsked]) -> Option<Vec<serde_json::Value>> {
+    asked
+        .iter()
+        .map(|token| {
+            token.signature.as_deref().map(|signature| match signature {
+                [] => serde_json::Value::Null,
+                signature => base64(signature).into(),
+            })
+        })
+        .collect()
+}
+
 /// The tokens of `order`, for an answer to its buyer: None where it asked
 /// for none; the blind signatures, in the order asked, once all are signed,
 /// each null that cannot be; null until then (the job that signs is told,
@@ -378,15 +401,7 @@ pub fn shown(site: &Site, order: &Order) -> Option<serde_json::Value> {
         Ok(asked) => asked,
         Err(_) => return Some(serde_json::Value::Null),
     };
-    let signatures: Option<Vec<serde_json::Value>> = asked
-        .iter()
-        .map(|token| {
-            token.signature.as_deref().map(|signature| match signature {
-                [] => serde_json::Value::Null,
-                signature => base64(signature).into(),
-            })
-        })
-        .collect();
+    let signatures = signatures(&asked);
     if signatures.is_none()
         && paid_for_tokens(order)
         && let Some(desk) = &site.desk
@@ -406,6 +421,101 @@ pub async fn signed(site: &Site, id: &str) -> Option<serde_json::Value> {
         eprintln!("fips-exit-payd: the tokens of {id} could not be signed: {e}");
     }
     shown(site, &order)
+}
+
+/// A channel's tokens are given for this much paid since its last ones, in
+/// sat, at the least: so that a channel paid in many small steps is given
+/// tokens like a purchase, and its reports do not stand out by their small
+/// tokens. At its close, for whatever is left.
+#[cfg(feature = "channels")]
+pub const CHANNEL_STEP: u64 = 100;
+
+/// The tokens a payment channel asks for with a payment or its close: for
+/// what it paid from `from` sat of its balance, where its tokens so far
+/// end, to the balance the request names.
+#[cfg(feature = "channels")]
+#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelTokens {
+    pub keys: String,
+    pub from: u64,
+    pub blinded: Vec<String>,
+}
+
+/// What a channel's request for tokens comes to, once it is checked.
+#[cfg(feature = "channels")]
+#[derive(Debug, PartialEq)]
+pub enum ChannelWanted {
+    /// They were given already, up to this balance: the same request
+    /// again.
+    Given(u64),
+    /// New ones, to be kept once the channel is paid as far as `to`.
+    New { from: u64, to: u64, tokens: Vec<BlindedToken> },
+}
+
+/// Check what channel `id` asks for with a request that names the balance
+/// `to`, which closes it or pays: before the payment is taken.
+#[cfg(feature = "channels")]
+pub fn channel_wanted(
+    site: &Site,
+    id: &str,
+    wanted: &ChannelTokens,
+    to: u64,
+    closing: bool,
+    now: u64,
+) -> Result<ChannelWanted, Fault> {
+    if let Some(from) = site.store.channel_tokens(id, to)? {
+        if from != wanted.from {
+            return Err(Fault::Tokens(format!(
+                "this channel's tokens up to {to} sat were given from {from} sat, not {}",
+                wanted.from
+            )));
+        }
+        return Ok(ChannelWanted::Given(to));
+    }
+    let through = site.store.channel_tokens_through(id)?;
+    if wanted.from != through || to <= through {
+        return Err(Fault::Tokens(format!(
+            "this channel's tokens so far end at {through} sat: they are asked from there, to a balance past it"
+        )));
+    }
+    if !closing && to - through < CHANNEL_STEP {
+        return Err(Fault::Tokens(format!(
+            "a channel is given tokens for {CHANNEL_STEP} sat or more paid since its last ones, or at its close"
+        )));
+    }
+    let asked = AskedTokens { keys: wanted.keys.clone(), blinded: wanted.blinded.clone() };
+    let tokens = self::asked(site, Some(&asked), to - through, now)?;
+    Ok(ChannelWanted::New { from: through, to, tokens })
+}
+
+/// The blind signatures of what channel `id` was given tokens for, as
+/// `wanted` says: kept first where they are new, and signed where they are
+/// not yet. In their order, each null that cannot be signed; null where
+/// signing must wait for the next time they are asked.
+#[cfg(feature = "channels")]
+pub async fn channel_given(site: &Site, id: &str, wanted: ChannelWanted) -> Result<serde_json::Value, Fault> {
+    let to = match wanted {
+        ChannelWanted::Given(to) => to,
+        ChannelWanted::New { from, to, tokens } => {
+            let kept = site.store.channel_tokens_in(id, from, to, &tokens, unix_now())?;
+            // Not kept: the same request at once kept them first, or the
+            // channel is not paid as far, or ended with nothing that came
+            // to this exit.
+            if !kept && site.store.channel_tokens(id, to)? != Some(from) {
+                return Err(Fault::Tokens(format!(
+                    "no tokens can be given for what this channel paid from {from} to {to} sat"
+                )));
+            }
+            to
+        }
+    };
+    let owner = crate::store::channel_owner(id, to);
+    if let Err(e) = sign(site, &owner).await {
+        eprintln!("fips-exit-payd: the tokens of channel {}… could not be signed: {e}", &id[..12.min(id.len())]);
+    }
+    let asked = site.store.tokens_of(&owner)?;
+    Ok(signatures(&asked).map_or(serde_json::Value::Null, serde_json::Value::Array))
 }
 
 /// `token-keys`, for the operator's socket: the key sets there are, and the

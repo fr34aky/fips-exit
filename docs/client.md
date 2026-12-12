@@ -288,13 +288,15 @@ The same on every system, except where said.
   package was live (`paid`), and when it said so while the tunnel had
   carried nothing back for a minute (`unserved`): the daemon asks the
   exit's terms over the mesh, from the node's fips address, once a session
-  is reached and once in each such time, where `EXIT` is an npub, and
-  then pings `CHECK_TO` through the tunnel, `unserved` only where nothing
-  comes back (`client/src/served.rs`). With it the package the exit named
-  (`package`, and its date, `until`), `over` where the exit said later
-  that the package was not live any more, and the seconds that went
-  unserved (`unserved_seconds`), each such time whole: what each package
-  is judged by once it is over.
+  is reached and once in each such time, again each minute it goes on,
+  where `EXIT` is an npub, and then pings `CHECK_TO` through the tunnel,
+  `unserved` only where nothing comes back (`client/src/served.rs`). With
+  it the package the exit named (`package`, and its date, `until`; one
+  named after another ends the session there), `over` where the exit said
+  later that the package was not live any more, and the seconds that went
+  unserved (`unserved_seconds`), each such time whole, none after the
+  package was not live any more or past its date: what each package is
+  judged by once it is over.
   `/var/lib/fips-exit-client/history` (`StateDirectory=` in the unit), or
   `HISTORY` in the config, empty to keep none.
 - **Signals**: SIGHUP reads the exit from the config again, so another exit

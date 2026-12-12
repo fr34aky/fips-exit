@@ -504,10 +504,16 @@ impl Kept {
         if !is_package_id(package) || by.is_empty() || by.len() > 128 || sat == 0 {
             return Ok(None);
         }
+        // Told again as it is kept, as a channel's view is at each look:
+        // nothing to write.
+        let entry = json!({ "package": package, "by": by, "sat": sat });
+        if self.read(npub)["bought"].as_array().is_some_and(|bought| bought.contains(&entry)) {
+            return Ok(None);
+        }
         self.change(npub, |kept| {
             let mut bought: Vec<Value> = kept["bought"].as_array().cloned().unwrap_or_default();
             bought.retain(|kept| kept["by"] != by);
-            bought.push(json!({ "package": package, "by": by, "sat": sat }));
+            bought.push(entry);
             let from = bought.len().saturating_sub(BOUGHT);
             kept["bought"] = Value::Array(bought.split_off(from));
         })
@@ -1100,6 +1106,7 @@ mod tests {
         kept.keep_bought("npub1x", one, "o0000000000000002", 50).unwrap();
         kept.keep_bought("npub1x", two, "channel-a", 10).unwrap();
         kept.keep_bought("npub1x", two, "channel-a", 30).unwrap();
+        assert_eq!(kept.keep_bought("npub1x", two, "channel-a", 30), Ok(None), "as kept: not written");
         assert_eq!(kept.keep_bought("npub1x", "P0123", "o0000000000000003", 5), Ok(None));
         assert_eq!(kept.keep_bought("npub1x", one, "o0000000000000004", 0), Ok(None));
         let bought = kept.bought("npub1x");

@@ -65,9 +65,9 @@ pub(crate) fn is_package_id(id: &str) -> bool {
 
 /// When the daemon asks, the status thread looking: once a session is
 /// reached, whether it is paid; and once in each time the tunnel carried
-/// nothing back for a minute, whether it is served as paid, and so whether
-/// that time counts as unserved (`unserved_seconds`), or the package is
-/// over. One question at
+/// nothing back for a minute, and each minute more it goes on, whether it
+/// is served as paid, and so whether that time counts as unserved
+/// (`unserved_seconds`), or the package is over. One question at
 /// a time, in a thread of its own, so that the status goes on meanwhile; a
 /// question that got no answer is asked again, [`AGAIN`] later, and longer
 /// after each more in a row (`Unanswered`).
@@ -78,8 +78,9 @@ pub(crate) struct Asking {
     /// The session whose `paid` was answered: its epoch, one more (0 for
     /// none).
     paid_answered: Arc<AtomicU64>,
-    /// The stall whose question was answered: when it began.
-    stall_answered: Arc<Mutex<Option<Instant>>>,
+    /// The stall whose question was answered last: when it began, and when
+    /// the answer came.
+    stall_answered: Arc<Mutex<Option<(Instant, Instant)>>>,
     unanswered: Arc<Mutex<Unanswered>>,
 }
 
@@ -134,7 +135,7 @@ impl Asking {
         let c = &state.counters;
         let epoch = c.epoch.load(Ordering::Relaxed);
         let answered = *self.stall_answered.lock().unwrap_or_else(|e| e.into_inner());
-        let stall = stalled.filter(|since| answered != Some(*since));
+        let stall = to_ask(stalled, answered, Instant::now());
         let reached = c.first_from_ms.load(Ordering::Relaxed) != 0;
         let paid = reached && self.paid_answered.load(Ordering::Relaxed) != epoch + 1;
         if stall.is_none() && !paid {
@@ -146,7 +147,8 @@ impl Asking {
         }
         let Some(npub) = state.exit_npub() else {
             self.paid_answered.store(epoch + 1, Ordering::Relaxed);
-            *self.stall_answered.lock().unwrap_or_else(|e| e.into_inner()) = stalled;
+            *self.stall_answered.lock().unwrap_or_else(|e| e.into_inner()) =
+                stalled.map(|since| (since, Instant::now()));
             return;
         };
         // One at a time: what is not asked now is asked at a later look.
@@ -168,8 +170,8 @@ impl Asking {
                     if reached || live {
                         paid_answered.store(epoch + 1, Ordering::Relaxed);
                     }
-                    if stall.is_some() {
-                        *stall_answered.lock().unwrap_or_else(|e| e.into_inner()) = stall;
+                    if let Some(since) = stall {
+                        *stall_answered.lock().unwrap_or_else(|e| e.into_inner()) = Some((since, Instant::now()));
                     }
                     // Not served: live, and the tunnel, tried, gave nothing
                     // back. Not tried over IPv4 where the exit carries this
@@ -189,6 +191,19 @@ impl Asking {
             self.busy.store(false, Ordering::SeqCst);
         }
     }
+}
+
+/// Of the stall under way, `stalled` (when it began), whether to ask about
+/// it at `now`: where no answer came of it yet, or the last, `answered`
+/// (of which stall, and when), came [`UNSERVED_AFTER`] ago or more.
+///
+/// [`UNSERVED_AFTER`]: crate::history::UNSERVED_AFTER
+fn to_ask(stalled: Option<Instant>, answered: Option<(Instant, Instant)>, now: Instant) -> Option<Instant> {
+    stalled.filter(|since| {
+        answered.is_none_or(|(asked, at)| {
+            asked != *since || now.saturating_duration_since(at) >= crate::history::UNSERVED_AFTER
+        })
+    })
 }
 
 /// What the exit at `exit`, named `npub`, says of this node's package;
@@ -643,6 +658,19 @@ mod tests {
     /// Live, with neither a name nor a date.
     fn live_unnamed(ipv4: bool) -> Package {
         Package::Live { ipv4, id: None, until: None }
+    }
+
+    /// A stall is asked about once it is one, and again each minute it
+    /// goes on; another stall at once.
+    #[test]
+    fn a_stall_is_asked_about_each_minute() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        assert_eq!(to_ask(None, None, at(60)), None, "no stall");
+        assert_eq!(to_ask(Some(base), None, at(60)), Some(base));
+        assert_eq!(to_ask(Some(base), Some((base, at(60))), at(119)), None, "asked");
+        assert_eq!(to_ask(Some(base), Some((base, at(60))), at(120)), Some(base), "a minute after");
+        assert_eq!(to_ask(Some(at(130)), Some((base, at(120))), at(190)), Some(at(130)), "another");
     }
 
     #[test]

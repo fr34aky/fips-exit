@@ -401,8 +401,11 @@ impl State {
     /// of which time with nothing back (the sampler's start of it) it was
     /// not served as paid. Noted only where that session is the one under
     /// way, held as a change of exit or a new session is, so that it cannot
-    /// go into the next. A package named is the session's, the last where
-    /// it names another; not live, after one was, it is over.
+    /// go into the next. A package named is the session's; one named after
+    /// another ends the session there, into the history, so that each
+    /// package has its own time, and the next session is the new one's.
+    /// Live, it is not over; not live, after one was named, it is, and what
+    /// goes unserved from then on is not counted.
     pub(crate) fn answered(
         &self,
         epoch: u64,
@@ -410,31 +413,67 @@ impl State {
         package: &crate::served::Package,
         unserved: Option<(u64, std::time::Instant)>,
     ) {
-        self.history.held(|| {
-            let c = &self.counters;
-            if c.epoch.load(Ordering::Relaxed) != epoch || self.exit() != exit {
-                return;
+        use crate::served::Package;
+        let c = &self.counters;
+        let ours = || c.epoch.load(Ordering::Relaxed) == epoch && self.exit() == exit;
+        let another = || match package {
+            Package::Live { id: Some(id), .. } => {
+                c.package.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(named, _)| named != id)
             }
+            _ => false,
+        };
+        let note = || {
             let mut named = c.package.lock().unwrap_or_else(|e| e.into_inner());
             match package {
-                crate::served::Package::Live { id, until, .. } => {
+                Package::Live { id, until, .. } => {
                     c.paid.store(1, Ordering::Relaxed);
+                    c.over.store(0, Ordering::Relaxed);
                     if let Some(id) = id {
                         *named = Some((id.clone(), *until));
-                        c.over.store(0, Ordering::Relaxed);
                     }
                 }
-                crate::served::Package::NotLive => {
+                Package::NotLive => {
                     if named.is_some() {
                         c.over.store(1, Ordering::Relaxed);
                     }
+                    *c.unserved_stall.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
             }
             if let Some((at, since)) = unserved {
                 let _ = c.unserved.compare_exchange(0, at.max(1), Ordering::Relaxed, Ordering::Relaxed);
                 *c.unserved_stall.lock().unwrap_or_else(|e| e.into_inner()) = Some(since);
             }
+        };
+        let split = self.history.held(|| {
+            if !ours() {
+                return false;
+            }
+            if another() {
+                return true;
+            }
+            note();
+            false
         });
+        if split {
+            let now = unix_now();
+            let ended = self.history.end_with(now, || {
+                if !ours() {
+                    return None;
+                }
+                let ended = another()
+                    .then(|| {
+                        let ended = self.session(now);
+                        c.split(now);
+                        ended
+                    })
+                    .flatten();
+                note();
+                ended
+            });
+            if let Err(e) = ended {
+                eprintln!("fips-exit-client: the history: {e}");
+            }
+        }
     }
 
     pub(crate) fn exit_npub(&self) -> Option<String> {
@@ -1274,11 +1313,33 @@ mod tests {
         state.answered(epoch, exit, &Package::Live { ipv4: true, id: None, until: None }, None);
         assert_eq!(named().map(|(id, _)| id).as_deref(), Some("p0123456789abcdef"));
         assert_eq!(c.over.load(Ordering::Relaxed), 0);
-        // Not live, after it was: over; named again live: not over.
+        // Not live, after it was: over, and what goes unserved from then on
+        // is not counted; live again, named or not: not over.
         state.answered(epoch, exit, &Package::NotLive, None);
-        assert_eq!(c.over.load(Ordering::Relaxed), 1);
+        assert_eq!((c.over.load(Ordering::Relaxed), said()), (1, None));
+        state.answered(epoch, exit, &Package::Live { ipv4: true, id: None, until: None }, None);
+        assert_eq!(c.over.load(Ordering::Relaxed), 0, "live, though it names none");
+        state.answered(epoch, exit, &Package::NotLive, None);
         state.answered(epoch, exit, &live, None);
         assert_eq!(c.over.load(Ordering::Relaxed), 0);
+        // Another package named: the session ends there, the one before's,
+        // into the history, and the next is the new one's.
+        c.session_start.store(1_799_999_000, Ordering::Relaxed);
+        c.first_to_ms.store(1_799_999_001_000, Ordering::Relaxed);
+        c.active_secs.store(900, Ordering::Relaxed);
+        let other = Package::Live { ipv4: true, id: Some("pfedcba9876543210".into()), until: None };
+        state.answered(epoch, exit, &other, Some((1_800_000_090, two)));
+        let epoch = c.epoch.load(Ordering::Relaxed);
+        let written = std::fs::read_to_string(dir.join("history")).unwrap();
+        let ended = written.lines().last().unwrap();
+        for word in [" seconds=900 ", " unserved=1800000000 ", " package=p0123456789abcdef "] {
+            assert!(ended.contains(word), "{word}: {ended}");
+        }
+        assert_eq!(named(), Some(("pfedcba9876543210".to_string(), None)));
+        assert_eq!(
+            (c.paid.load(Ordering::Relaxed), c.unserved.load(Ordering::Relaxed), c.active_secs.load(Ordering::Relaxed)),
+            (1, 1_800_000_090, 0)
+        );
         // A new session: what was asked in the last does not count in it.
         c.split(1_800_000_100);
         let later = c.epoch.load(Ordering::Relaxed);

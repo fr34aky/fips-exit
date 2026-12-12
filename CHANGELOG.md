@@ -23,16 +23,21 @@ its version, and that section becomes the release's notes
   package in use went unserved so far. Phase 1c of the [reputation of
   exits](docs/reputation.md). `fips-exit-client`'s daemon asks the exit's
   terms in each minute with nothing back, not only the first of a session,
-  counts each such time it finds unserved whole, and writes the package the
-  exit named with it (`package=`, `until=`, `over=1`, `unserved_seconds=`;
-  an older `fips-exit-pay` passes over the words it does not know).
+  counts each such time it finds unserved whole, until the exit says the
+  package is not live any more or its date is past, ends the session where
+  the exit names another package, and writes the package the exit named
+  with it (`package=`, `until=`, `over=1`, `unserved_seconds=`; an older
+  `fips-exit-pay` passes over the words it does not know).
   `fips-exit-pay` keeps the sat paid into each package beside its keys
   (`bought`), from token, invoice, chain and channel purchases; `--json`'s
   `history` has `packages_served`, `packages_unserved` and `running`.
   `fips-exit-proto`: `history::summary_weighed`, `InUse`, `UNSERVED_PART`
   and `is_package_id`, and the new words, held to `vectors/history.json`.
-  Lines written before (`unserved` without `package`) say nothing of being
-  served. Restart `fips-exit-client` after installing.
+  A paid session that names no package, as of an exit that names none or a
+  line 0.13.0 wrote, is a package of its own, and a session said unserved
+  counts a minute of it unserved at least: a stall of a minute in an hour
+  is served as paid, in five minutes not. Restart `fips-exit-client` after
+  installing.
 
 ## [0.13.0] - 2026-12-12
 

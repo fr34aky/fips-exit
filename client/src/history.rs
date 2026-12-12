@@ -65,8 +65,10 @@ const LONG_DROP: Duration = Duration::from_secs(600);
 /// The tunnel carried nothing back this long, this node sending as a drop
 /// counts it: the exit's payment service is asked whether this node's
 /// package is live (served.rs), and a session in which it said so was not
-/// served as paid. As fips-exit-proto's `history::UNSERVED_AFTER`.
-const UNSERVED_AFTER: Duration = Duration::from_secs(60);
+/// served as paid. As fips-exit-proto's `history::UNSERVED_AFTER`. While
+/// such a time goes on, the exit is asked again each time this long has
+/// passed since it last answered.
+pub(crate) const UNSERVED_AFTER: Duration = Duration::from_secs(60);
 /// A session that did not reach its exit ends with the day it first sent
 /// to it, once this many seconds have passed since: an answer to what was
 /// sent just before midnight is not taken for none.
@@ -420,13 +422,17 @@ impl Sampler {
             }
         }
         // The time under way said to be unserved (served.rs): its seconds
-        // so far, and from now on as they come.
+        // so far, and from now on as they come; none past the package's
+        // date, when nothing is owed any more.
         let said = *c.unserved_stall.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((since, ..)) = self.stalled
             && said == Some(since)
             && ours()
         {
-            c.unserved_secs.fetch_add(self.stall_secs - self.stall_unserved, Ordering::Relaxed);
+            let until = c.package.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(_, until)| *until);
+            if until.is_none_or(|until| wall < until) {
+                c.unserved_secs.fetch_add(self.stall_secs - self.stall_unserved, Ordering::Relaxed);
+            }
             self.stall_unserved = self.stall_secs;
         }
         self.last = Some((now, wall, counts));
@@ -740,6 +746,11 @@ mod tests {
         }
         assert_eq!(c.unserved_secs.load(Ordering::Relaxed), 66, "the time said was another");
         assert_eq!(c.active_secs.load(Ordering::Relaxed), 150);
+        // Said, and the package's date past: nothing is owed then.
+        *c.package.lock().unwrap() = Some(("p0123456789abcdef".into(), Some(WALL + 100)));
+        *c.unserved_stall.lock().unwrap() = sampler.stalled_long(at(150));
+        send(&mut sampler, 153);
+        assert_eq!(c.unserved_secs.load(Ordering::Relaxed), 66, "past its date");
     }
 
     #[test]

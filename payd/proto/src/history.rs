@@ -63,7 +63,10 @@ pub const AVOID_AFTER: usize = 3;
 pub const AVOID_DAYS: usize = 2;
 /// How long the tunnel carried nothing back, this node sending, before the
 /// exit's payment service is asked whether this node's package is live: a
-/// session in which it said so was not served as paid (`unserved`).
+/// time in which it said so, and the tunnel tried gave nothing back, was
+/// not served as paid (`unserved`). A session said `unserved` counts this
+/// much of it unserved at least, its `unserved_seconds` or not: the least
+/// the time was when it was asked, as a line of 0.13.0 has no more.
 pub const UNSERVED_AFTER: u64 = 60;
 /// A package is not served as paid where more than one part in this many
 /// of the time it was in use went unserved (`unserved_seconds` of
@@ -308,8 +311,9 @@ pub struct Summary {
     /// seconds): the first time in that package's newest session that was
     /// `unserved`.
     pub unserved: Option<u64>,
-    /// Its packages that are over: how many it served as paid, and how
-    /// many not.
+    /// Its packages that are over, and were in use: how many it served as
+    /// paid, and how many not. A paid session that names no package is
+    /// one of its own.
     pub packages_served: usize,
     pub packages_unserved: usize,
     /// The package in use, not over yet: it is judged once it is.
@@ -324,7 +328,8 @@ fn middle(mut values: Vec<u64>) -> Option<u64> {
 
 /// One package's sessions, summed up.
 struct Package<'a> {
-    id: &'a str,
+    /// None for a paid session that names no package: a package of its own.
+    id: Option<&'a str>,
     in_use: InUse,
     until: Option<u64>,
     over: bool,
@@ -334,21 +339,37 @@ struct Package<'a> {
     unserved: Option<u64>,
 }
 
+/// What of `session` went unserved: its `unserved_seconds`, a minute at
+/// least where it was said `unserved` ([`UNSERVED_AFTER`]), its `seconds` at
+/// most.
+fn unserved_of(session: &Session) -> u64 {
+    let least = if session.unserved.is_some() { UNSERVED_AFTER } else { 0 };
+    session.unserved_seconds.max(least).min(session.seconds)
+}
+
 /// The packages `of`'s sessions name, the newest first (`of` is), each
-/// with whether it is over at `now`: the exit said so, its date is past,
-/// or a later session names another.
+/// with whether it is over at `now`: its newest session says so (one after
+/// says it was live again, as after a top-up), its date is past, or a later
+/// session names another. A paid session that names none is a package of
+/// its own, over once a later session of the exit comes: the exit is judged
+/// by what it says, whether it names its packages or not, as a line of
+/// 0.13.0, which names none, is.
 fn packages<'a>(of: &[&'a Session], now: u64) -> Vec<(Package<'a>, bool)> {
     let mut packages: Vec<Package> = Vec::new();
     for session in of {
-        let Some(id) = session.package.as_deref() else { continue };
-        let package = match packages.iter_mut().find(|p| p.id == id) {
+        let id = session.package.as_deref();
+        if id.is_none() && !session.paid {
+            continue;
+        }
+        let package = match packages.iter_mut().find(|p| id.is_some() && p.id == id) {
             Some(package) => package,
             None => {
+                // Its newest session, `of` being the newest first.
                 packages.push(Package {
                     id,
                     in_use: InUse::default(),
                     until: None,
-                    over: false,
+                    over: session.over,
                     newest: session.start,
                     unserved: None,
                 });
@@ -356,17 +377,20 @@ fn packages<'a>(of: &[&'a Session], now: u64) -> Vec<(Package<'a>, bool)> {
             }
         };
         package.in_use.seconds = package.in_use.seconds.saturating_add(session.seconds);
-        package.in_use.unserved_seconds =
-            package.in_use.unserved_seconds.saturating_add(session.unserved_seconds.min(session.seconds));
+        package.in_use.unserved_seconds = package.in_use.unserved_seconds.saturating_add(unserved_of(session));
         package.until = package.until.max(session.until);
-        package.over |= session.over;
-        package.newest = package.newest.max(session.start);
         package.unserved = package.unserved.max(session.unserved);
     }
     packages
         .into_iter()
         .map(|p| {
-            let later = of.iter().any(|s| s.start > p.newest && s.package.as_deref().is_some_and(|id| id != p.id));
+            let later = of.iter().any(|s| {
+                s.start > p.newest
+                    && match p.id {
+                        Some(id) => s.package.as_deref().is_some_and(|other| other != id),
+                        None => true,
+                    }
+            });
             let over = p.over || p.until.is_some_and(|until| until <= now) || later;
             (p, over)
         })
@@ -402,8 +426,10 @@ pub fn summary_weighed(
     days.dedup();
     let reached = of.iter().filter(|s| s.reached).count();
     let packages = packages(&of, now);
-    let ended: Vec<&Package> = packages.iter().filter(|(_, over)| *over).map(|(p, _)| p).collect();
-    let paid = |p: &Package| sat_of(p.id).filter(|&sat| sat > 0);
+    // Over, and in use: one never used is not judged.
+    let ended: Vec<&Package> =
+        packages.iter().filter(|(p, over)| *over && p.in_use.seconds > 0).map(|(p, _)| p).collect();
+    let paid = |p: &Package| p.id.and_then(sat_of).filter(|&sat| sat > 0);
     let otherwise = middle(ended.iter().filter_map(|p| paid(p)).collect()).unwrap_or(1);
     let (mut served, mut unserved) = (0u64, 0u64);
     for p in &ended {

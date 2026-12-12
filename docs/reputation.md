@@ -205,15 +205,20 @@ either way is not kept.
   (`id`, `p` and 16 hex digits) and its date (`until`); the session notes
   them (`package`, `until`), and `over` where the exit said later in it
   that the package was not live any more (spent, past its date, this node
-  taken out). The daemon asks in each time the tunnel carried nothing back
-  for a minute, not only the first of a session, and each that it finds
-  unserved counts whole, from its start until something comes back, as
-  `seconds` counts time (`unserved_seconds`). A package is over where a
-  session says so, its date is past, or a later session names another;
-  then it is judged: *not served as paid* where more than a tenth of its
-  time in use (its sessions' `seconds`) went unserved, served otherwise.
-  A package still in use is not judged: what of it went unserved so far is
-  shown, and nothing more. Of an exit's packages in the 90 days that are
+  taken out); a package named after another ends the session there, so
+  that each has its own time. The daemon asks in each time the tunnel
+  carried nothing back for a minute, not only the first of a session, and
+  again each minute it goes on; each time it finds unserved counts whole,
+  from its start until something comes back, as `seconds` counts time
+  (`unserved_seconds`), and stops counting where the exit says the package
+  is not live any more, or its date is past: nothing is owed then. A
+  package is over where its newest session says so (a later one that
+  finds it live again, as after a top-up, says it is not), its date is
+  past, or a later session names another; then it is judged: *not served
+  as paid* where more than a tenth of its time in use (its sessions'
+  `seconds`) went unserved, served otherwise. One that was never in use is
+  not judged. A package still in use is not judged: what of it went
+  unserved so far is shown, and nothing more. Of an exit's packages in the 90 days that are
   over, each weighs what this node paid for it: `fips-exit-pay` keeps the
   sat paid into each package beside its keys (`bought`, each purchase once
   by its order or channel, a channel's as its balance grows), and fips2go
@@ -224,8 +229,14 @@ either way is not kept.
   times in ways that asking the exit and pinging through it do not all
   sift out (on 2026-12-12 a route that lost large packets went on for an
   hour); a package that went unserved for much of its time says that what
-  was paid for was not given. Lines written before (`unserved` without
-  `package`) are judged by none of this, and say nothing of being served.
+  was paid for was not given. A paid session that names no package, as of
+  an exit that names none or a line of 0.13.0, is a package of its own,
+  over once a later session of the exit comes: an exit is judged by what
+  it says, whether it names its packages or not, and leaving the name out
+  of its terms does not take it out of the judgement. A session said
+  `unserved` counts a minute of it unserved at least (`UNSERVED_AFTER`),
+  the least that time was when it was asked, as a line of 0.13.0 says no
+  more: a stall of a minute in an hour is served, in five minutes not.
 
 ## The states
 

@@ -887,7 +887,8 @@ first. 3b and 3c may follow in one release.
 - The relay on the mesh and the carriers take only reports whose tokens
   check.
 - A name to a report only through a signer: the user's Nostr key never
-  goes into `fips-exit-pay` or fips2go.
+  goes into `fips-exit-pay` or fips2go. *Confirmed by the user on
+  2026-12-12.*
 - Certificates without keys signed from phase 3's release on, for phase 4.
 
 ## Operators that want to be known (phase 5)

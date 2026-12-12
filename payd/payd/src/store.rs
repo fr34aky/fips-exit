@@ -236,6 +236,22 @@ const SCHEMA: &[&str] = &[
         generation INTEGER NOT NULL
     );
 ",
+    "
+    -- The blinded messages a purchase sent to be signed as its tokens
+    -- (docs/reputation.md, *At purchase*), in the order sent, and their
+    -- blind signatures once it is paid. `owner` is the order's id; `key`
+    -- the id of the token key each is for.
+    CREATE TABLE tokens (
+        owner TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        key BLOB NOT NULL,
+        blinded BLOB NOT NULL,
+        signature BLOB,
+        created INTEGER NOT NULL,
+        PRIMARY KEY (owner, position)
+    );
+    CREATE INDEX tokens_unsigned ON tokens(owner) WHERE signature IS NULL;
+",
 ];
 
 /// A token key as it is made and kept: of a period and a generation, for
@@ -262,6 +278,24 @@ impl std::fmt::Debug for TokenKey {
             .field("id", &hex(&self.id))
             .finish_non_exhaustive()
     }
+}
+
+/// A blinded message sent to be signed as a token: for the token key whose
+/// id is `key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlindedToken {
+    pub key: [u8; 32],
+    pub blinded: Vec<u8>,
+}
+
+/// A blinded message as it is kept, and its blind signature once there is
+/// one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenAsked {
+    pub position: u32,
+    pub key: [u8; 32],
+    pub blinded: Vec<u8>,
+    pub signature: Option<Vec<u8>>,
 }
 
 /// The most a package may be granted: what the daemon takes.
@@ -926,12 +960,27 @@ impl Store {
     /// mint, so that whatever happens then, it is known what was under way.
     /// A token there is an order for already begins none: that order is
     /// given.
+    #[cfg(test)]
     pub fn order_begin(&self, id: &str, new: &NewOrder<'_>, now: u64) -> Result<Begun, Refused> {
+        self.order_begin_with(id, new, &[], now)
+    }
+
+    /// The same, with the blinded messages to be signed as its `tokens`,
+    /// kept with it in one transaction. A token there is an order for
+    /// already keeps the tokens of that order.
+    pub fn order_begin_with(
+        &self,
+        id: &str,
+        new: &NewOrder<'_>,
+        tokens: &[BlindedToken],
+        now: u64,
+    ) -> Result<Begun, Refused> {
         let mut db = self.db();
         let tx = db.transaction()?;
         if let Some(known) = Store::orders_where(&tx, "WHERE receipt = ?1", &[&new.receipt.as_slice()])?.pop() {
             return Ok(Begun::Known(Box::new(known)));
         }
+        Store::tokens_in(&tx, id, tokens, now)?;
         tx.execute(
             "INSERT INTO orders (id, created, buyer, mint, offer, bytes, sat, days, target, receipt, value, inputs)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
@@ -970,13 +1019,29 @@ impl Store {
     /// Begin order `id`, which is paid by an invoice: written down before
     /// the invoice is shown to anyone, so that no invoice can be paid that
     /// this exit does not know of. An order is a quote of a mint's, once.
+    #[cfg(test)]
     pub fn invoice_begin(&self, id: &str, new: &NewInvoice<'_>, now: u64) -> Result<(), Refused> {
+        self.invoice_begin_with(id, new, &[], now)
+    }
+
+    /// The same, with the blinded messages to be signed as its `tokens`,
+    /// kept with it in one transaction.
+    pub fn invoice_begin_with(
+        &self,
+        id: &str,
+        new: &NewInvoice<'_>,
+        tokens: &[BlindedToken],
+        now: u64,
+    ) -> Result<(), Refused> {
         let mut receipt = Sha256::new();
         for part in [new.method, new.mint, new.quote] {
             receipt.update(part.as_bytes());
             receipt.update([0]);
         }
-        self.db().execute(
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        Store::tokens_in(&tx, id, tokens, now)?;
+        tx.execute(
             "INSERT INTO orders (id, created, buyer, mint, offer, bytes, sat, days, target, receipt, value, inputs,
                                  method, quote, quote_key, request, expires)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?7, '', ?15, ?11, ?12, ?13, ?14)",
@@ -998,6 +1063,7 @@ impl Store {
                 new.method
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1031,13 +1097,14 @@ impl Store {
     /// waits for just what `asked` asks, at the price and for the bytes
     /// and days it is offered at now, was asked for at `since` or after,
     /// and does not end before `lasts`: what the same request, sent again,
-    /// is answered with.
-    pub fn invoice_recent(&self, asked: &NewInvoice<'_>, since: u64, lasts: u64) -> Result<Option<Order>, Refused> {
+    /// is answered with, of these the newest that was asked with the same
+    /// tokens. Newest first.
+    pub fn invoices_recent(&self, asked: &NewInvoice<'_>, since: u64, lasts: u64) -> Result<Vec<Order>, Refused> {
         Ok(Store::orders_where(
             &self.db(),
             "WHERE paid = 0 AND ended = 0 AND method = ?7 AND buyer = ?1 AND mint = ?2 AND offer = ?3
                AND target IS ?4 AND created >= ?5 AND expires >= ?6 AND sat = ?8 AND bytes = ?9 AND days = ?10
-             ORDER BY created DESC, id LIMIT 1",
+             ORDER BY created DESC, id",
             &[
                 &asked.buyer.to_string(),
                 &asked.mint,
@@ -1050,8 +1117,7 @@ impl Store {
                 &as_i64(asked.bytes),
                 &i64::from(asked.days),
             ],
-        )?
-        .pop())
+        )?)
     }
 
     /// Order `id` has ended: an invoice unpaid, and given up; an address,
@@ -1474,6 +1540,82 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// The secret of the token key whose id is `id`, if it is kept: read
+    /// only where something is signed with it.
+    pub fn token_secret(&self, id: &[u8; 32]) -> Result<Option<Vec<u8>>, Refused> {
+        Ok(self
+            .db()
+            .query_row("SELECT secret FROM token_keys WHERE id = ?1", params![id.as_slice()], |row| row.get(0))
+            .optional()?)
+    }
+
+    fn tokens_in(
+        tx: &rusqlite::Transaction<'_>,
+        owner: &str,
+        tokens: &[BlindedToken],
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        for (position, token) in tokens.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO tokens (owner, position, key, blinded, created) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![owner, as_i64(position as u64), token.key.as_slice(), token.blinded, as_i64(now)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The blinded messages `owner` sent, in their order, with what is
+    /// signed of them.
+    pub fn tokens_of(&self, owner: &str) -> Result<Vec<TokenAsked>, Refused> {
+        let db = self.db();
+        let mut query = db.prepare_cached(
+            "SELECT position, key, blinded, signature FROM tokens WHERE owner = ?1 ORDER BY position",
+        )?;
+        let rows = query.query_map(params![owner], |row| {
+            Ok(TokenAsked {
+                position: u32::try_from(row.get::<_, i64>(0)?).unwrap_or(u32::MAX),
+                key: row.get::<_, Vec<u8>>(1)?.try_into().unwrap_or([0; 32]),
+                blinded: row.get(2)?,
+                signature: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The blind signature of `owner`'s message at `position`, kept where
+    /// there is none yet: signing again gives the same.
+    pub fn token_signed(&self, owner: &str, position: u32, signature: &[u8]) -> Result<(), Refused> {
+        self.db().execute(
+            "UPDATE tokens SET signature = ?3 WHERE owner = ?1 AND position = ?2 AND signature IS NULL",
+            params![owner, i64::from(position), signature],
+        )?;
+        Ok(())
+    }
+
+    /// The orders that are paid, and have messages that are not signed
+    /// yet: paid in full, for one paid on the chain, where what arrives may
+    /// be a part of the price.
+    pub fn tokens_due(&self) -> Result<Vec<String>, Refused> {
+        let db = self.db();
+        let mut query = db.prepare_cached(
+            "SELECT DISTINCT tokens.owner FROM tokens JOIN orders ON orders.id = tokens.owner
+             WHERE tokens.signature IS NULL AND orders.paid = 1
+               AND (orders.method <> 'onchain' OR orders.paid_sat >= orders.sat)
+             ORDER BY tokens.owner",
+        )?;
+        let owners = query.query_map([], |row| row.get(0))?;
+        Ok(owners.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forget the messages and signatures kept since before `before`, and
+    /// those of orders that are gone. How many went.
+    pub fn tokens_forget(&self, before: u64) -> Result<usize, Refused> {
+        Ok(self.db().execute(
+            "DELETE FROM tokens WHERE created < ?1 OR owner NOT IN (SELECT id FROM orders)",
+            params![as_i64(before)],
+        )?)
     }
 
     /// Forget the keys of the periods before `period`. How many went.

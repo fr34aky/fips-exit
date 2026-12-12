@@ -108,14 +108,20 @@ paid since its last ones: `"tokens": {"keys": "<key set id>", "from":
 <sat>, "blinded": ["<base64>", …]}`. They are for its balance from `from`,
 which must be where its last tokens end (`tokens_from` in what the channel
 is now, 0 at first), to the request's `balance`: with a payment, 100 sat
-or more; with the close, which then names the balance too, whatever is
-left. One blinded message for each token that amount is given, for the
-key set the terms name. They are checked before the payment is taken
-(`400`, code `tokens`, or `409`, `token-keys`, and nothing is taken or
-asked), and the answer carries their signatures, `"tokens": [...]`, in the
-order sent: the same request again gets the same. A channel that ended
-with nothing that came to the exit (`lost`, `empty`) gets none, and the
-request that opens a channel asks for none.
+or more; with the close, which then names the channel's whole balance,
+whatever is left, and less than 100 sat only once. One blinded message for
+each token that amount is given, for the key set the terms name; where
+that would be more than 50, the 50 that carry the most, and the rest is
+for the next ones (`tokens_from` says where they begin). They are checked
+before the payment is taken (`400`, code `tokens`, or `409`,
+`token-keys`, and nothing is taken or asked), kept with the payment, and
+the answer carries their signatures, `"tokens": [...]`, in the order sent.
+Sent again from the same `from` with the same messages, a request gets
+the same, whatever the channel is by then; with other messages, it is
+refused. Tokens for a balance paid before are given on its signature,
+checked again. A channel that ended with nothing that came to the exit
+(`lost`, `empty`) gets none, and the request that opens a channel asks
+for none.
 
 `fips-exit-pay` pays by channel in a build that asks for it: see *Paying
 by channel* in [Buying from a Linux node](buying-from-linux.md#paying-by-channel).

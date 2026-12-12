@@ -449,63 +449,81 @@ pub enum ChannelWanted {
     /// They were given already, up to this balance: the same request
     /// again.
     Given(u64),
-    /// New ones, to be kept once the channel is paid as far as `to`.
+    /// New ones, for what it paid from `from` to `to`: as far as the
+    /// tokens carry, which is less than asked only where 50 cannot carry
+    /// it all, and the rest is for the next ones.
     New { from: u64, to: u64, tokens: Vec<BlindedToken> },
 }
 
 /// Check what channel `id` asks for with a request that names the balance
-/// `to`, which closes it or pays: before the payment is taken.
+/// `balance`, which pays or closes it: before the payment is taken. Asked
+/// again from where tokens were given from, with the same messages, it is
+/// those.
 #[cfg(feature = "channels")]
 pub fn channel_wanted(
     site: &Site,
     id: &str,
     wanted: &ChannelTokens,
-    to: u64,
+    balance: u64,
     closing: bool,
     now: u64,
 ) -> Result<ChannelWanted, Fault> {
-    if let Some(from) = site.store.channel_tokens(id, to)? {
-        if from != wanted.from {
+    let asked = AskedTokens { keys: wanted.keys.clone(), blinded: wanted.blinded.clone() };
+    if let Some(to) = site.store.channel_tokens_from(id, wanted.from)? {
+        if !same(site, &crate::store::channel_owner(id, to), Some(&asked)) {
             return Err(Fault::Tokens(format!(
-                "this channel's tokens up to {to} sat were given from {from} sat, not {}",
+                "this channel's tokens from {} sat were asked with other messages",
                 wanted.from
             )));
         }
         return Ok(ChannelWanted::Given(to));
     }
     let through = site.store.channel_tokens_through(id)?;
-    if wanted.from != through || to <= through {
+    if wanted.from != through || balance <= through {
         return Err(Fault::Tokens(format!(
             "this channel's tokens so far end at {through} sat: they are asked from there, to a balance past it"
         )));
     }
-    if !closing && to - through < CHANNEL_STEP {
+    let sat = balance - through;
+    if sat < CHANNEL_STEP && !closing {
         return Err(Fault::Tokens(format!(
             "a channel is given tokens for {CHANNEL_STEP} sat or more paid since its last ones, or at its close"
         )));
     }
-    let asked = AskedTokens { keys: wanted.keys.clone(), blinded: wanted.blinded.clone() };
-    let tokens = self::asked(site, Some(&asked), to - through, now)?;
-    Ok(ChannelWanted::New { from: through, to, tokens })
+    if sat < CHANNEL_STEP && site.store.channel_tokens_small(id, CHANNEL_STEP)? {
+        return Err(Fault::Tokens(format!(
+            "this channel was given tokens for less than {CHANNEL_STEP} sat once already, at its close"
+        )));
+    }
+    let tokens = self::asked(site, Some(&asked), sat, now)?;
+    let carried: u64 = split(sat).iter().sum();
+    Ok(ChannelWanted::New { from: through, to: through + carried, tokens })
 }
 
 /// The blind signatures of what channel `id` was given tokens for, as
-/// `wanted` says: kept first where they are new, and signed where they are
-/// not yet. In their order, each null that cannot be signed; null where
-/// signing must wait for the next time they are asked.
+/// `wanted` says: kept first where they are new (for a payment taken
+/// before the request; one it takes keeps them with it), and signed where
+/// they are not yet. In their order, each null that cannot be signed; null
+/// where signing must wait for the next time they are asked.
 #[cfg(feature = "channels")]
 pub async fn channel_given(site: &Site, id: &str, wanted: ChannelWanted) -> Result<serde_json::Value, Fault> {
     let to = match wanted {
         ChannelWanted::Given(to) => to,
         ChannelWanted::New { from, to, tokens } => {
-            let kept = site.store.channel_tokens_in(id, from, to, &tokens, unix_now())?;
-            // Not kept: the same request at once kept them first, or the
+            let batch = crate::store::ChannelBatch { from, to, tokens: &tokens };
+            // Not kept: the same request at once kept them first; or the
             // channel is not paid as far, or ended with nothing that came
-            // to this exit.
-            if !kept && site.store.channel_tokens(id, to)? != Some(from) {
-                return Err(Fault::Tokens(format!(
-                    "no tokens can be given for what this channel paid from {from} to {to} sat"
-                )));
+            // to this exit; or another request was given tokens from there.
+            if !site.store.channel_tokens_in(id, &batch, unix_now())? {
+                let first = site.store.tokens_of(&crate::store::channel_owner(id, to))?;
+                let same = site.store.channel_tokens_from(id, from)? == Some(to)
+                    && first.len() == tokens.len()
+                    && first.iter().zip(&tokens).all(|(first, token)| first.blinded == token.blinded);
+                if !same {
+                    return Err(Fault::Tokens(format!(
+                        "no tokens can be given for what this channel paid from {from} sat now"
+                    )));
+                }
             }
             to
         }

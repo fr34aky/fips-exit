@@ -706,11 +706,16 @@ content     ""
   from `from` to the request's `balance`. `from` is where the channel's
   last tokens end (`tokens_from` in the channel's view): without it, payd
   could not tell which denominations a client blinded for, where it and
-  the client disagree on the amount and the count happens to match. The
-  request that closes a channel names its `balance` too, which must be
-  paid. The tokens are kept with the channel (`channel_tokens`, and the
-  messages in `tokens` under `<channel>/<balance>`) once it is paid as
-  far, and signed for the answer. A channel that ended with nothing that
+  the client disagree on the amount and the count happens to match. It
+  also names a request sent again: the same `from` with the same messages
+  is answered with what was signed for them, whatever the channel is by
+  then. The request that closes a channel names its whole `balance` too;
+  less than 100 sat is given once, at the close, so that paying a sat and
+  closing again does not make small tokens. Where 50 tokens cannot carry
+  the amount, they carry what they can and the next ones begin there. The
+  tokens are kept in the transaction that takes the payment, or refused
+  with it (`channel_tokens`, and the messages in `tokens` under
+  `<channel>/<where they end>`), and signed for the answer. A channel that ended with nothing that
   came to the exit (`lost`, `empty`) gets none, and so does the request
   that opens one: a channel's first tokens come with a payment after it.
   Signed on the payer's signature for the balance, as the bytes are:

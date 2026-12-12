@@ -58,9 +58,9 @@ use tokio::time::Instant;
 
 use crate::http::{Answer, Site, answer};
 use crate::orders::{self, Desk};
-use crate::store::{self, NewChannel, Refused};
+use crate::store::{self, ChannelBatch, NewChannel, Refused};
 use crate::sync::unix_now;
-use crate::tokens::ChannelTokens;
+use crate::tokens::{ChannelTokens, ChannelWanted};
 use crate::wallet::Mint;
 
 #[path = "channel_test.rs"]
@@ -320,6 +320,11 @@ impl From<Refused> for Fault {
         match refused {
             Refused::NoChannel => Fault::NoChannel,
             Refused::ChannelClosed => Fault::Closed,
+            Refused::TokensMoved => Fault::Order(orders::Fault::Tokens(
+                "another request was given this channel's tokens from there meanwhile: nothing was taken, and the \
+                 next ones are asked from its tokens_from"
+                    .into(),
+            )),
             other => Fault::Store(other.to_string()),
         }
     }
@@ -384,10 +389,11 @@ fn view(site: &Site, kept: &store::Channel, key: Option<String>) -> Value {
     }
     // Where the tokens it was given so far end: where the next ones are
     // asked from.
-    if crate::tokens::sells(site)
-        && let Ok(through) = site.store.channel_tokens_through(&kept.id)
-    {
-        view["tokens_from"] = json!(through);
+    if crate::tokens::sells(site) {
+        match site.store.channel_tokens_through(&kept.id) {
+            Ok(through) => view["tokens_from"] = json!(through),
+            Err(e) => eprintln!("fips-exit-payd: channel {}…: where its tokens end: {e}", &kept.id[..12]),
+        }
     }
     view
 }
@@ -539,30 +545,64 @@ async fn pay(
     tokens: Option<&ChannelTokens>,
 ) -> Result<Value, Fault> {
     let kept = site.store.channel(id)?.filter(|kept| kept.buyer == caller).ok_or(Fault::NoChannel)?;
-    if kept.state != store::OPEN {
-        return Err(Fault::Closed);
-    }
     let wanted = match tokens {
         Some(tokens) => {
             Some(crate::tokens::channel_wanted(site, id, tokens, balance, false, unix_now()).map_err(Fault::Order)?)
         }
         None => None,
     };
-    let mut view = paid(site, &kept, balance, signature).await?;
+    // The same request again, its tokens given already: answered with them
+    // whatever the channel is now (its answer lost as it was used up and
+    // taken to the mint, say).
+    if let Some(given @ ChannelWanted::Given(_)) = wanted {
+        let mut view = view(site, &kept, None);
+        view["tokens"] = crate::tokens::channel_given(site, id, given).await.map_err(Fault::Order)?;
+        return Ok(view);
+    }
+    if kept.state != store::OPEN {
+        return Err(Fault::Closed);
+    }
+    let batch = match &wanted {
+        Some(ChannelWanted::New { from, to, tokens }) => Some(ChannelBatch { from: *from, to: *to, tokens }),
+        _ => None,
+    };
+    let (mut view, with_it) = paid(site, &kept, balance, signature, batch.as_ref()).await?;
     if let Some(wanted) = wanted {
+        // Kept with the payment it took, or to be kept now for one taken
+        // before.
+        let wanted = match wanted {
+            ChannelWanted::New { to, .. } if with_it => ChannelWanted::Given(to),
+            other => other,
+        };
         view["tokens"] = crate::tokens::channel_given(site, id, wanted).await.map_err(Fault::Order)?;
         view["tokens_from"] = json!(site.store.channel_tokens_through(id)?);
     }
     Ok(view)
 }
 
-/// The payment of [`pay`], to channel `kept`.
-async fn paid(site: &Arc<Site>, kept: &store::Channel, balance: u64, signature: &str) -> Result<Value, Fault> {
+/// The payment of [`pay`], to channel `kept`, with the tokens `batch` kept
+/// with it where it is taken; and whether it was.
+async fn paid(
+    site: &Arc<Site>,
+    kept: &store::Channel,
+    balance: u64,
+    signature: &str,
+    batch: Option<&ChannelBatch<'_>>,
+) -> Result<(Value, bool), Fault> {
     let desk = site.desk.as_ref().ok_or(Fault::NotOffered)?;
     let id = kept.id.as_str();
     if balance <= kept.balance {
         // Paid already, or less than is paid: what it is now is the answer.
-        return Ok(view(site, kept, None));
+        // Tokens for it are given on its payer's signature, checked.
+        if batch.is_some() {
+            let mint = desk.wallets.named(&kept.mint).ok_or(Fault::NotOffered)?;
+            let known = known(desk, mint, kept).await.map_err(|e| Fault::Store(e.to_string()))?;
+            known
+                .channel
+                .verify(&known.funding, balance, signature)
+                .map_err(|e| Fault::Wrong(format!("The balance is not signed: {e}")))?;
+        }
+        return Ok((view(site, kept, None), false));
     }
     if balance > kept.capacity {
         return Err(Fault::Wrong("The balance is more than the channel's capacity".into()));
@@ -581,9 +621,9 @@ async fn paid(site: &Arc<Site>, kept: &store::Channel, balance: u64, signature: 
         .verify(&known.funding, balance, signature)
         .map_err(|e| Fault::Wrong(format!("The balance is not signed: {e}")))?;
     let price = site.config.price_msat_per_gb;
-    let Some(paid) = site.store.channel_pay(id, balance, signature, price, unix_now())? else {
+    let Some(paid) = site.store.channel_pay(id, balance, signature, price, batch, unix_now())? else {
         let kept = site.store.channel(id)?.ok_or(Fault::NoChannel)?;
-        return Ok(view(site, &kept, None));
+        return Ok((view(site, &kept, None), false));
     };
     // The daemon is told of the bytes at once; and a channel that is used
     // up is taken to the mint.
@@ -591,7 +631,7 @@ async fn paid(site: &Arc<Site>, kept: &store::Channel, balance: u64, signature: 
     if paid.channel.balance >= paid.channel.capacity {
         desk.channels.wake.notify_one();
     }
-    Ok(view(site, &paid.channel, paid.key))
+    Ok((view(site, &paid.channel, paid.key), batch.is_some()))
 }
 
 /// What is asked with a POST.
@@ -619,14 +659,15 @@ async fn post(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
         let given = match &tokens {
             Some(tokens) => {
                 let to = balance()?;
-                if to > kept.balance {
+                let wanted =
+                    crate::tokens::channel_wanted(site, id, tokens, to, true, unix_now()).map_err(Fault::Order)?;
+                // What is left: up to the whole balance, and no less.
+                if matches!(wanted, ChannelWanted::New { .. }) && to != kept.balance {
                     return Err(Fault::Order(orders::Fault::Tokens(format!(
-                        "this channel is paid {} sat, not {to}",
+                        "this channel is paid {} sat: its close names that balance",
                         kept.balance
                     ))));
                 }
-                let wanted =
-                    crate::tokens::channel_wanted(site, id, tokens, to, true, unix_now()).map_err(Fault::Order)?;
                 Some(crate::tokens::channel_given(site, id, wanted).await.map_err(Fault::Order)?)
             }
             None => None,

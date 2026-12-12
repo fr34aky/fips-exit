@@ -543,6 +543,10 @@ pub enum Refused {
     NoChannel,
     #[cfg(feature = "channels")]
     ChannelClosed,
+    /// The tokens a channel's payment asked for start where its tokens so
+    /// far no longer end: another request was given some meanwhile.
+    #[cfg(feature = "channels")]
+    TokensMoved,
     /// The database said no.
     Store(String),
 }
@@ -560,6 +564,8 @@ impl std::fmt::Display for Refused {
             Refused::NoChannel => f.write_str("no-channel"),
             #[cfg(feature = "channels")]
             Refused::ChannelClosed => f.write_str("channel-closed"),
+            #[cfg(feature = "channels")]
+            Refused::TokensMoved => f.write_str("tokens-moved"),
             Refused::Store(e) => write!(f, "store {e}"),
         }
     }

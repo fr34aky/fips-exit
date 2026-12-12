@@ -236,8 +236,9 @@ IPv4 address derived from the client's fips address.
     **Blinded messages**, sent with a purchase of any kind (`"tokens"`,
     docs/reputation.md, *At purchase*), or with a channel's payment or its
     close, for what it paid since its last tokens (*Payment channels*:
-    from where those end, 100 sat or more but at the close, and the
-    channel paid as far). A key set's id, matched whole against the key set
+    from where those end, 100 sat or more but once at the close, kept in
+    the payment's transaction, and the channel paid as far on a signature
+    that checks). A key set's id, matched whole against the key set
     the terms name, or within a day of a period's end the other period's;
     as many messages as the amount is given tokens (50 at most); each
     base64 written one way, 256 bytes, and less than its key's modulus.

@@ -4,7 +4,7 @@
 exit, `find` and `fips-exit-pay operator`) and in place on the relay on the
 mesh; phase 1b released in 0.13.0, phase 1c in 0.14.0; phase 2 released in
 fips2go 0.20.0; phases 3 and 4 designed, proposed (2026-12-11); how phase 3
-is to be built, proposed (2026-12-12).**
+is to be built, decided with the user (2026-12-12), not built yet.**
 Decided with the user that day: what a client measures, states rather than a
 score, and no probing; for what is published, reports weighted by what was
 paid, anonymous unless the reporter puts their name to one, never the
@@ -501,7 +501,7 @@ reports, which can contradict them (*advert wrong*).
 
 ## Phase 3, as it is to be built
 
-**Status: proposed (2026-12-12), docs only; nothing of it is built.**
+**Status: decided with the user on 2026-12-12; nothing of it is built.**
 *Reports* and *Tokens at purchase* above say what phase 3 is for. This is
 how it is to be built: the token scheme, what the payment service and the
 advert do, the events and their tags, what a client keeps and sends, what
@@ -870,7 +870,9 @@ advert's other work.
 3a has to be on the exits before a single token exists, so it is released
 first. 3b and 3c may follow in one release.
 
-### Decided here, for the user to confirm
+### Decided with the user
+
+Proposed here, and confirmed by the user on 2026-12-12:
 
 - Token keys made from the wallet's seed, not kept with the fips key.
 - A report only by the user's choice; `find` suggests it after a package
@@ -887,8 +889,8 @@ first. 3b and 3c may follow in one release.
 - The relay on the mesh and the carriers take only reports whose tokens
   check.
 - A name to a report only through a signer: the user's Nostr key never
-  goes into `fips-exit-pay` or fips2go. *Confirmed by the user on
-  2026-12-12.*
+  goes into `fips-exit-pay` or fips2go. The user rejected the other way,
+  pasting a key into the app.
 - Certificates without keys signed from phase 3's release on, for phase 4.
 
 ## Operators that want to be known (phase 5)

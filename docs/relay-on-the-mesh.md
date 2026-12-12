@@ -115,13 +115,17 @@ event as a client reads it, and refuses the rest with its reason:
   `fips-exit-tokens:<period>:<key set>`, exactly as `fips-exit advert`
   signs them ([Reputation](reputation.md), *The certificate*): five token
   keys or none, dated by their period, no expiration, at most 8 tags and
-  4 KiB, of one of the last four periods or the next. The prune job
-  deletes older ones once a day. Buyers' reports, and the names put to
-  them, are taken from the release that makes them (phase 3b).
+  4 KiB, of one of the last four periods or the next, and at most three
+  of a period from one key (counted since the relay started). The prune
+  job deletes older ones once a day. Buyers' reports, and the names put
+  to them, are taken from the release that makes them (phase 3b).
 
 To have it take everything from keys of your own as well, put them in
 `/opt/fips-relay/authors`, in hex, one a line. It is read again when it
-changes, and updating leaves it alone.
+changes, and updating leaves it alone. What strfry brings in itself
+(`strfry import`, `sync`, `stream`) is taken as your own too: a sync from
+a relay that keeps old certificates brings them back until the next
+prune.
 
 ## Keeping it up to date
 

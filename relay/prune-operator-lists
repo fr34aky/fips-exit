@@ -63,17 +63,22 @@ def delete(events):
 def certificates(now):
     """Delete the certificates of the periods older than the last
     PERIODS_KEPT."""
-    old = [event for event in scan(t="fips-exit-tokens")
-           if re.fullmatch(r"[0-9]{1,20}", value(event, "period") or "")
-           and int(value(event, "period")) <= now // PERIOD - PERIODS_KEPT]
+    old = []
+    for event in scan(t="fips-exit-tokens"):
+        period = value(event, "period") or ""
+        # Only what is a certificate, by its `d`: whatever else the host's
+        # own keys keep under that `t` stays.
+        if (re.fullmatch(r"0|[1-9][0-9]{0,19}", period) and int(period) <= now // PERIOD - PERIODS_KEPT
+                and (value(event, "d") or "").startswith(f"fips-exit-tokens:{period}:")):
+            old.append(event)
     if old:
         delete(old)
         print(f"pruned {len(old)} certificate(s) of token keys", file=sys.stderr)
 
 
-def main():
-    now = int(time.time())
-    certificates(now)
+def operator_lists(now):
+    """Delete the operators' lists that no current advert names, and note
+    them in PRUNED."""
     named = set()
     for advert in scan("fips-exit"):
         try:
@@ -94,6 +99,20 @@ def main():
             record.write(f"{event['pubkey']} {event['created_at']} {event['id']}\n")
     delete(gone)
     print(f"pruned {len(gone)} operator list(s)", file=sys.stderr)
+
+
+def main():
+    """Each of the two, whatever the other does; a failure of either is the
+    run's."""
+    now = int(time.time())
+    failed = False
+    for step in (operator_lists, certificates):
+        try:
+            step(now)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as e:
+            print(f"{step.__name__}: {e}", file=sys.stderr)
+            failed = True
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

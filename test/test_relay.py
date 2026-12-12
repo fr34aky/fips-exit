@@ -25,6 +25,7 @@ EXIT, OPERATOR, OTHER = "0a" * 32, "0b" * 32, "0c" * 32
 with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "tokens.json")) as _file:
     TOKEN_VECTORS = json.load(_file)
 KEYS = [base64.b64decode(key["der"]) for key in TOKEN_VECTORS["keys"]]
+SPARE = base64.b64decode(TOKEN_VECTORS["spare_key"])
 PERIOD, AHEAD = 2_592_000, 7 * 86400
 
 _loader = importlib.machinery.SourceFileLoader("write_policy", POLICY)
@@ -173,6 +174,30 @@ class Policy(unittest.TestCase):
         self.assertTrue(all(a["msg"].startswith("blocked: ") for a in answers))
         self.assertIn("keeps no more", answers[0]["msg"])
 
+    def test_one_key_gives_three_key_sets_of_a_period_at_most(self):
+        sets = [KEYS, [], KEYS[:4] + [SPARE], [SPARE] + KEYS[1:]]
+        current = int(time.time()) // PERIOD
+        answers = self.answers(*[certificate(keys=keys) for keys in sets],
+                               certificate(keys=sets[0]),                     # one it has, again
+                               certificate(keys=sets[3], pubkey=OTHER),       # another key's
+                               certificate(current - 1, keys=sets[3]))        # another period's
+        self.assertEqual([a["action"] for a in answers], ["accept"] * 3 + ["reject"] + ["accept"] * 3)
+        self.assertIn("3 certificates of a period at most", answers[3]["msg"])
+
+    def test_the_next_periods_certificate_is_taken_from_a_week_before_it(self):
+        policy._sets.clear()
+        period = 700
+        starts = (period + 1) * PERIOD - AHEAD      # the next one's certificate is dated so
+        for now, want in [(starts - policy.AHEAD - 1, "reject"), (starts - policy.AHEAD, "accept"),
+                          ((period + 1) * PERIOD - 1, "accept")]:
+            request = {"type": "new", "event": certificate(period + 1), "sourceType": "IP4"}
+            self.assertEqual(policy.decide(request, now)[0], want, now - starts)
+        # The current one and the three before it, and none older.
+        now = period * PERIOD
+        for back, want in [(0, "accept"), (3, "accept"), (4, "reject")]:
+            request = {"type": "new", "event": certificate(period - back), "sourceType": "IP4"}
+            self.assertEqual(policy.decide(request, now)[0], want, back)
+
     def test_anything_else_only_from_the_hosts_authors_or_strfry_itself(self):
         note = event(OTHER, [], kind=1, content="hello")
         self.assertEqual(self.verdicts(note, event(OTHER, [["d", "something else"]])), ["reject", "reject"])
@@ -217,11 +242,13 @@ class Prune(unittest.TestCase):
     in a JSON file, scans them by kind and `d`, and deletes by id."""
 
     STAND_IN = r'''
-import json, sys
+import json, os, sys
 db = sys.argv[1]
 events = json.load(open(db))
 if sys.argv[2] == "scan":
     want = json.loads(sys.argv[3])
+    if "#t" in want and os.environ.get("SCAN_FAILS"):
+        sys.exit("strfry: not now")
     for e in events:
         name, values = ("d", want["#d"]) if "#d" in want else ("t", want["#t"])
         if e["kind"] in want["kinds"] and any(t[0] == name and t[1] in values for t in e["tags"]):
@@ -262,25 +289,43 @@ elif sys.argv[2] == "delete":
             subprocess.run([sys.executable, "-I", PRUNE], env=env, check=True, capture_output=True, timeout=20)
             self.assertEqual(len(read(pruned).splitlines()), 3)
 
-    def test_certificates_older_than_the_last_four_periods_go(self):
-        current = int(time.time()) // PERIOD
-        events = [certificate(current - n, pubkey=key) for n in (0, 3, 4, 9) for key in (EXIT, OTHER)]
-        events.append(advert())
+    def prune(self, events, **env):
+        """The job run against a stand-in holding `events`: (what it said,
+        how it ended, the events left, the lines it noted)."""
         with tempfile.TemporaryDirectory() as dir:
             db, stand_in, pruned = (os.path.join(dir, name) for name in ("db.json", "strfry.py", "pruned"))
             with open(db, "w") as file:
                 json.dump(events, file)
             with open(stand_in, "w") as file:
                 file.write(self.STAND_IN)
-            env = {**os.environ, "STRFRY": f"{sys.executable} -I {stand_in} {db}", "PRUNED": pruned}
-            done = subprocess.run([sys.executable, "-I", PRUNE], env=env, check=True, capture_output=True,
-                                  text=True, timeout=20)
-            self.assertIn("pruned 4 certificate(s)", done.stderr)
-            left = json.loads(read(db))
-            periods = sorted(int(e["tags"][2][1]) for e in left if e["tags"][0][1].startswith("fips-exit-tokens:"))
-            self.assertEqual(periods, [current - 3, current - 3, current, current])
-            self.assertEqual(len(left), 5, "the advert stays")
-            self.assertFalse(os.path.exists(pruned), "nothing is noted of certificates")
+            env = {**os.environ, "STRFRY": f"{sys.executable} -I {stand_in} {db}", "PRUNED": pruned, **env}
+            done = subprocess.run([sys.executable, "-I", PRUNE], env=env, capture_output=True, text=True,
+                                  timeout=20)
+            noted = read(pruned).splitlines() if os.path.exists(pruned) else []
+            return done.stderr, done.returncode, json.loads(read(db)), noted
+
+    def test_certificates_older_than_the_last_four_periods_go(self):
+        current = int(time.time()) // PERIOD
+        events = [certificate(current - n, pubkey=key) for n in (0, 3, 4, 9) for key in (EXIT, OTHER)]
+        # The host's own, under the same `t`, is no certificate: it stays.
+        events.append(event(OPERATOR, [["d", "something else"], ["t", "fips-exit-tokens"], ["period", "1"]]))
+        events.append(advert())
+        said, ended, left, noted = self.prune(events)
+        self.assertEqual(ended, 0, said)
+        self.assertEqual(noted, [], "nothing is noted of certificates")
+        self.assertIn("pruned 4 certificate(s)", said)
+        periods = sorted(int(e["tags"][2][1]) for e in left if e["tags"][0][1].startswith("fips-exit-tokens:"))
+        self.assertEqual(periods, [current - 3, current - 3, current, current])
+        self.assertEqual(len(left), 6, "the advert and the host's own stay")
+
+    def test_one_step_failing_leaves_the_other_to_be_done(self):
+        events = [certificate(int(time.time()) // PERIOD - 9), operator_list()]
+        said, ended, left, noted = self.prune(events, SCAN_FAILS="1")
+        self.assertEqual(ended, 1)
+        self.assertEqual(len(noted), 1)
+        self.assertIn("certificates:", said)
+        self.assertIn("pruned 1 operator list(s)", said)
+        self.assertEqual([e["tags"][0][1][:16] for e in left], ["fips-exit-tokens"])
 
 
 if __name__ == "__main__":

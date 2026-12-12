@@ -22,7 +22,10 @@ exits and clients need, and nothing else from strangers:
   at most 8 tags and 4 KiB of them, exactly as payd/proto's
   `Certificate::read` reads one (five token keys or none, dated by its
   period, no expiration: it is never meant to go away), and of one of the
-  last four periods, or the next: older ones are pruned.
+  last four periods, or the next: older ones are pruned. At most three key
+  sets of a period from one key, since the policy started: an exit has one,
+  or none and then one, and the `d` of each is its own, so that one key
+  could otherwise fill the relay with certificates kept for months.
 
 Besides those, what the host chooses: every event of the keys in the file
 `authors` beside this one (hex, one a line), and what strfry itself brings
@@ -78,6 +81,11 @@ KEY_HEAD = bytes.fromhex(
     "09608648016503040202a2030201300382010f003082010a0282010100")
 KEY_TAIL = bytes.fromhex("0203010001")
 KEY_LEN = len(KEY_HEAD) + 256 + len(KEY_TAIL)
+# At most this many key sets of one period from one key. Counted in memory,
+# since the policy started, by each policy strfry runs: bounded, not exact.
+SETS_A_PERIOD = 3
+_sets = {}                  # (author, period): the `d` of each certificate taken
+_sets_now = None            # the period in which the old periods' were last let go
 
 
 def newer(a, b):
@@ -177,7 +185,10 @@ def operator_list(event, now):
 
 def token_key(der):
     """Is `der` a token key, written as payd/proto writes one?"""
-    return len(der) == KEY_LEN and der.startswith(KEY_HEAD) and der.endswith(KEY_TAIL) and der[len(KEY_HEAD)] & 0x80
+    # A modulus of 2048 bits, and odd, as every RSA modulus is: the rsa
+    # crate proto reads keys with refuses an even one.
+    return (len(der) == KEY_LEN and der.startswith(KEY_HEAD) and der.endswith(KEY_TAIL)
+            and der[len(KEY_HEAD)] & 0x80 and der[-len(KEY_TAIL) - 1] & 1)
 
 
 def from_base64(text):
@@ -198,7 +209,8 @@ def key_set_id(ders):
 
 
 def dated(period):
-    return max(period * PERIOD - TOKEN_AHEAD, 0)
+    """A certificate's date, as proto's `made`: in u64, which saturates."""
+    return max(min(period * PERIOD, 2**64 - 1) - TOKEN_AHEAD, 0)
 
 
 def certificate_read(tags, created_at):
@@ -247,8 +259,19 @@ def certificate(event, now):
     read = certificate_read(tags, event["created_at"])
     if read is None:
         return "a certificate as payd/proto writes one: five token keys or none, dated by its period, nothing else"
-    if read[0] <= now // PERIOD - PERIODS_KEPT:
+    period = read[0]
+    if period <= now // PERIOD - PERIODS_KEPT:
         return "a certificate of a period this relay keeps no more"
+    global _sets_now
+    if _sets_now != now // PERIOD:
+        for old in [key for key in _sets if key[1] <= now // PERIOD - PERIODS_KEPT]:
+            del _sets[old]
+        _sets_now = now // PERIOD
+    taken = _sets.setdefault((event["pubkey"], period), set())
+    d = marked(event)
+    if d not in taken and len(taken) >= SETS_A_PERIOD:
+        return f"from one key, {SETS_A_PERIOD} certificates of a period at most"
+    taken.add(d)
     return None
 
 

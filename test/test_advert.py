@@ -39,11 +39,16 @@ _loader.exec_module(x)
 # wants Avahi makes the directory, or gives a path of its own.
 _NO_AVAHI = tempfile.TemporaryDirectory()
 x.AVAHI_SERVICE = os.path.join(_NO_AVAHI.name, "services", "fips-exit.service")
+# Never the machine's certificates either: a test's own, where a test wants
+# them.
+x.CERTIFICATES = os.path.join(_NO_AVAHI.name, "certificates")
 
 with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "advert.json")) as _file:
     VECTORS = json.load(_file)
 with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "operator.json")) as _file:
     OPERATOR_VECTORS = json.load(_file)
+with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "tokens.json")) as _file:
+    TOKEN_VECTORS = json.load(_file)
 KEY = bytes(31) + b"\x03"
 # An organization's key, which signs its list of exits.
 OPERATOR_KEY = bytes(31) + b"\x07"
@@ -241,12 +246,12 @@ class OperatorList(unittest.TestCase):
     def test_what_a_relay_sent_before_it_stopped_answering_is_kept(self):
         event = x.build_event(OPERATOR_KEY, [["d", x.OPERATOR_LIST_D]], 1_800_000_000)
         asked = []
-        relay = Relay(lambda sub: asked.append(sub) or [["EVENT", sub, event]])  # and no EOSE
+        relay = Relay(lambda sub: asked.append(sub) or [["EVENT", sub, event]], queries=True)  # and no EOSE
         self.addCleanup(relay.close)
         self.assertEqual(x.fetch({"kinds": [x.KIND]}, relay.url, timeout=1), [event])
         (req, sub, question), = relay.seen
         self.assertEqual((req, question), ("REQ", {"kinds": [x.KIND], "limit": 20}))
-        silent = Relay(lambda sub: [])
+        silent = Relay(lambda sub: [], queries=True)
         self.addCleanup(silent.close)
         with self.assertRaises(x.AdvertError):
             x.fetch({"kinds": [x.KIND]}, silent.url, timeout=1)
@@ -479,10 +484,11 @@ def frame(opcode, payload, last=True):
 class Relay:
     """A Nostr relay as far as an EVENT goes: on loopback, for one test.
     `answer` makes its reply to an event out of the event; `seen` is what
-    it was sent."""
+    it was sent. Asked for anything, it holds nothing; with `queries`,
+    `answer` answers a REQ too, out of its subscription."""
 
-    def __init__(self, answer):
-        self.answer, self.seen = answer, []
+    def __init__(self, answer, queries=False):
+        self.answer, self.seen, self.queries = answer, [], queries
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.url = "ws://127.0.0.1:%d/" % self.listener.getsockname()[1]
         threading.Thread(target=self.serve, daemon=True).start()
@@ -511,6 +517,11 @@ class Relay:
                      b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n")
         # A client's frames are masked, which the script's own reader takes too.
         message = json.loads(x._receive_message(peer, time.monotonic() + 5))
+        if message[0] == "REQ" and not self.queries:
+            # It holds nothing: asked for the certificates, it says so.
+            peer.sendall(frame(0x1, json.dumps(["EOSE", message[1]]).encode()))
+            peer.recv(64)
+            return
         self.seen.append(message)
         for reply in self.answer(message[1]):
             if callable(reply):
@@ -640,7 +651,8 @@ class AdvertCommand(unittest.TestCase):
             f.write(bech32("nsec", KEY) + "\n")
         self.config = os.path.join(self.dir.name, "config")
         self.saved = (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT, x.ADVERT_STATE,
-                      x.AVAHI_SERVICE)
+                      x.AVAHI_SERVICE, x.CERTIFICATES)
+        x.CERTIFICATES = os.path.join(self.dir.name, "certificates")
         x.CONFIG = self.config
         x.ADVERT_STATE = os.path.join(self.dir.name, "state", "advert.json")
         # Avahi's, of this test alone, and not there until a test makes it.
@@ -654,7 +666,7 @@ class AdvertCommand(unittest.TestCase):
 
     def restore(self):
         (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT, x.ADVERT_STATE,
-         x.AVAHI_SERVICE) = self.saved
+         x.AVAHI_SERVICE, x.CERTIFICATES) = self.saved
 
     def advert_state(self):
         with open(x.ADVERT_STATE) as file:
@@ -729,7 +741,10 @@ class Command(AdvertCommand):
         # No relay named: the advert goes to the local network only.
         self.configure(ADVERT_MDNS="on", ADVERT_NAME="Here", COUNTRY="DE")
         status, out = self.run_advert()
-        self.assertEqual((status, out), (0, "local network: announced (_fips-exit._udp, through Avahi)\n"))
+        # Its certificates are signed, and kept, before it is announced.
+        signed = [f"certificate of period {period} signed: no token keys\n"
+                  for period in x.token_periods(int(time.time()))]
+        self.assertEqual((status, out), (0, "".join(signed) + "local network: announced (_fips-exit._udp, through Avahi)\n"))
         self.assertEqual((self.advert_state()["lan"], self.advert_state()["advertised"]), ("announced", True))
         with open(service) as file:
             text = file.read()
@@ -1358,8 +1373,10 @@ class StoreRelay:
                 question = message[2]
                 for event in self.held:
                     d = next((tag[1] for tag in event.get("tags", []) if tag[:1] == ["d"]), None)
+                    t = [tag[1] for tag in event.get("tags", []) if tag[:1] == ["t"]][:1] or [None]
                     if (event.get("pubkey") in question.get("authors", [event.get("pubkey")])
-                            and event.get("kind") in question["kinds"] and d in question.get("#d", [d])):
+                            and event.get("kind") in question["kinds"] and d in question.get("#d", [d])
+                            and t[0] in question.get("#t", t)):
                         peer.sendall(frame(0x1, json.dumps(["EVENT", message[1], event]).encode()))
                 peer.sendall(frame(0x1, json.dumps(["EOSE", message[1]]).encode()))
             elif message[0] == "EVENT":
@@ -1571,3 +1588,199 @@ class Operator(AdvertCommand):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CertificateForm(unittest.TestCase):
+    """The certificate of the token keys, held to payd/proto/vectors/tokens.json."""
+
+    def test_written_as_the_vectors_say(self):
+        for case in TOKEN_VECTORS["certificates"]["write"]:
+            ders = [base64.b64decode(key) for key in case["keys"]]
+            self.assertEqual(x.certificate_tags(case["period"], ders), case.get("tags"), case["case"])
+            if "tags" in case:
+                self.assertEqual(x.certificate_dated(case["period"]), case["created_at"], case["case"])
+
+    def test_read_as_the_vectors_say(self):
+        for case in TOKEN_VECTORS["certificates"]["read"]:
+            read = x.certificate_read(case["tags"], case["created_at"])
+            got = None if read is None else (read[0], x.key_set_id(read[1]))
+            want = None if case["key_set"] is None else (case["period"], case["key_set"])
+            self.assertEqual(got, want, case["case"])
+
+    def test_keys_and_their_ids_are_the_vectors(self):
+        ders = [base64.b64decode(key["der"]) for key in TOKEN_VECTORS["keys"]]
+        self.assertTrue(all(x.token_key(der) for der in ders))
+        self.assertEqual([hashlib.sha256(der).hexdigest() for der in ders], [k["id"] for k in TOKEN_VECTORS["keys"]])
+        self.assertEqual(x.key_set_id(ders), TOKEN_VECTORS["key_set"])
+        self.assertEqual(x.key_set_id([]), "none")
+        for case in TOKEN_VECTORS["not_keys"]:
+            self.assertFalse(x.token_key(base64.b64decode(case["der"])), case["case"])
+        self.assertIsNone(x.from_base64(TOKEN_VECTORS["keys"][0]["der"] + "\n"))
+        self.assertIsNone(x.from_base64(TOKEN_VECTORS["keys"][0]["der"][:-1]))
+        # Bits after the last byte that are not zero: another way to write it.
+        self.assertIsNone(x.from_base64("AB=="))
+        self.assertEqual(x.from_base64("AA=="), b"\x00")
+
+    def test_the_periods_are_the_current_one_and_the_next_once_its_keys_are_due(self):
+        begins = 700 * x.TOKEN_PERIOD
+        self.assertEqual(x.token_periods(begins), [700])
+        self.assertEqual(x.token_periods(begins + x.TOKEN_PERIOD - 7 * 86400 - 1), [700])
+        self.assertEqual(x.token_periods(begins + x.TOKEN_PERIOD - 7 * 86400), [700, 701])
+
+
+class Certificates(AdvertCommand):
+    """`fips-exit advert` signs the certificates of the token keys, keeps
+    them, and sends those of the last four periods to its relays that lack
+    them."""
+
+    EXIT = x.schnorr_pubkey(KEY).hex()
+    KEYS = [base64.b64decode(key["der"]) for key in TOKEN_VECTORS["keys"]]
+    SPARE = base64.b64decode(TOKEN_VECTORS["spare_key"])
+    # Ten days into period 700, and five days before period 701 begins.
+    MID = 700 * x.TOKEN_PERIOD + 10 * 86400
+    LATE = 701 * x.TOKEN_PERIOD - 5 * 86400
+
+    def setUp(self):
+        super().setUp()
+        self.relay = StoreRelay()
+        self.addCleanup(self.relay.close)
+
+    def at(self, now):
+        patch = unittest.mock.patch.object(x.time, "time", return_value=float(now))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def listed(self, *sets):
+        """The payment service's answer to `token-keys`: (period, keys) each."""
+        lines = [f"period {period} 0 {x.key_set_id(keys)} " + " ".join(
+            f"{sat}:{base64.b64encode(der).decode()}" for sat, der in zip(x.TOKEN_DENOMINATIONS, keys))
+            for period, keys in sets]
+        return "".join(line + "\n" for line in lines) + f"ok {len(sets)}\n"
+
+    def selling(self, answer):
+        if os.path.exists(x.PAYD_ADMIN):
+            os.unlink(x.PAYD_ADMIN)
+        self.service({"terms": f"terms {json.dumps(Command.TERMS)}\nok\n", "token-keys": answer})
+
+    def kept(self):
+        return {(period, keys): event for (period, keys), event in x.kept_certificates(self.EXIT).items()}
+
+    def certificates(self, relay):
+        return sorted((e for e in relay.held if e["tags"][0][1].startswith("fips-exit-tokens:")),
+                      key=lambda e: e["created_at"])
+
+    def run_quietly(self):
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            status, out = self.run_advert()
+        return status, out, said.getvalue()
+
+    def test_an_exit_that_sells_nothing_signs_one_without_keys_once(self):
+        self.at(self.MID)
+        self.configure(ADVERT_RELAYS=self.relay.url)
+        status, out, _ = self.run_quietly()
+        self.assertEqual(status, 0)
+        self.assertIn("certificate of period 700 signed: no token keys\n", out)
+        (event,) = self.certificates(self.relay)
+        self.assertEqual(event["tags"], [["d", "fips-exit-tokens:700:none"], ["t", "fips-exit-tokens"],
+                                         ["period", "700"]])
+        self.assertEqual((event["created_at"], event["pubkey"]), (700 * x.TOKEN_PERIOD - 7 * 86400, self.EXIT))
+        self.assertTrue(x.event_holds(event))
+        self.assertEqual(list(self.kept()), [(700, "none")])
+        with open(os.path.join(x.CERTIFICATES, "700-none.json")) as file:
+            self.assertEqual(json.load(file)["id"], event["id"])
+        self.assertEqual(os.stat(x.CERTIFICATES).st_mode & 0o777, 0o755)
+        self.assertEqual(self.advert_state()["certificates"],
+                         {"signed": [{"period": 700, "keys": "none"}], "why": None, "relays": {self.relay.url: "given 1 of 1"}})
+        # Signed once, and sent where it is not: not again.
+        sent = len(self.relay.sent)
+        status, out, _ = self.run_quietly()
+        self.assertNotIn("signed", out)
+        self.assertEqual(len(self.relay.sent), sent + 1)  # the advert alone
+        self.assertEqual(self.advert_state()["certificates"]["relays"], {self.relay.url: "has them"})
+        # Lost from the relay: given again, the same event.
+        self.relay.held = [e for e in self.relay.held if e["id"] != event["id"]]
+        self.run_quietly()
+        self.assertEqual([e["id"] for e in self.certificates(self.relay)], [event["id"]])
+
+    def test_the_next_period_once_its_keys_are_due(self):
+        self.at(self.LATE)
+        self.configure(ADVERT_RELAYS=self.relay.url)
+        self.run_quietly()
+        self.assertEqual([e["tags"][2] for e in self.certificates(self.relay)], [["period", "700"], ["period", "701"]])
+
+    def test_a_selling_exit_signs_the_key_sets_its_payment_service_names(self):
+        self.at(self.LATE)
+        self.configure(ADVERT_RELAYS=self.relay.url, ACCESS="paid")
+        next_keys = self.KEYS[1:] + [self.SPARE]
+        self.selling(self.listed((700, self.KEYS), (701, next_keys), (699, self.KEYS)))
+        status, out, said = self.run_quietly()
+        self.assertEqual(status, 0, said)
+        signed = self.certificates(self.relay)
+        self.assertEqual([e["tags"] for e in signed], [x.certificate_tags(700, self.KEYS), x.certificate_tags(701, next_keys)])
+        self.assertEqual(signed[0]["tags"][0], ["d", f"fips-exit-tokens:700:{TOKEN_VECTORS['key_set']}"])
+        self.assertEqual(sorted(self.kept()), [(700, x.key_set_id(self.KEYS)), (701, x.key_set_id(next_keys))])
+        # It says it sells nothing: no certificate without keys where there
+        # are keys.
+        self.selling("ok 0\n")
+        status, out, said = self.run_quietly()
+        self.assertNotIn("signed", out)
+        self.assertEqual(len(self.kept()), 2)
+        # Not reached, or not a key set: nothing signed.
+        os.unlink(x.PAYD_ADMIN)
+        status, out, said = self.run_quietly()
+        self.assertIn("no certificate signed: the payment service did not name its token keys", said)
+        self.assertEqual(self.advert_state()["certificates"]["why"], "the payment service did not name its token keys")
+        for bad in (self.listed((700, self.KEYS[:4] + [self.KEYS[0]])), self.listed((700, self.KEYS)).replace("1:", "2:"),
+                    "period 700 0 none\nok 1\n", self.listed((700, self.KEYS)).replace(" 0 ", " 0 ab"),
+                    "err the store\n"):
+            self.selling(bad)
+            status, out, said = self.run_quietly()
+            self.assertNotIn("signed", out, bad[:80])
+        self.assertEqual(len(self.kept()), 2)
+        # Renewed: another key set for the period, signed, and said.
+        renewed = [self.SPARE] + self.KEYS[1:]
+        self.selling(self.listed((700, renewed)))
+        status, out, said = self.run_quietly()
+        self.assertIn(f"certificate of period 700 signed: key set {x.key_set_id(renewed)}", out)
+        self.assertIn("period 700 has another key set already", said)
+        self.assertEqual(len(self.certificates(self.relay)), 3)
+
+    def test_an_exit_that_starts_selling_signs_its_keys_once_and_is_not_said_to_change_them(self):
+        self.at(self.MID)
+        self.configure(ADVERT_RELAYS=self.relay.url)
+        self.run_quietly()
+        self.configure(ADVERT_RELAYS=self.relay.url, ACCESS="paid")
+        self.selling(self.listed((700, self.KEYS)))
+        status, out, said = self.run_quietly()
+        self.assertIn(f"certificate of period 700 signed: key set {TOKEN_VECTORS['key_set']}", out)
+        self.assertNotIn("another key set", said)
+        self.assertEqual(sorted(self.kept()), [(700, TOKEN_VECTORS["key_set"]), (700, "none")])
+
+    def test_kept_for_good_and_those_of_the_last_four_periods_sent(self):
+        self.at(self.MID)
+        os.makedirs(x.CERTIFICATES)
+        for period in (695, 697):
+            event = x.build_event(KEY, x.certificate_tags(period, []), x.certificate_dated(period))
+            x.keep_certificate(event, f"{period}-none.json")
+        # What does not hold, or is another key's, is not one of its own.
+        other = x.build_event(OPERATOR_KEY, x.certificate_tags(698, []), x.certificate_dated(698))
+        x.keep_certificate(other, "698-none.json")
+        forged = dict(x.build_event(KEY, x.certificate_tags(696, []), x.certificate_dated(696)), created_at=1)
+        x.keep_certificate(forged, "696-none.json")
+        with open(os.path.join(x.CERTIFICATES, "694-none.json"), "w") as file:
+            file.write("{")
+        self.configure(ADVERT_RELAYS=self.relay.url)
+        self.run_quietly()
+        self.assertEqual(sorted(self.kept()), [(695, "none"), (697, "none"), (700, "none")])
+        self.assertEqual([e["tags"][2][1] for e in self.certificates(self.relay)], ["697", "700"])
+
+    def test_a_directory_that_cannot_be_read_signs_nothing(self):
+        self.at(self.MID)
+        with open(x.CERTIFICATES, "w") as file:
+            file.write("not a directory\n")
+        self.configure(ADVERT_RELAYS=self.relay.url)
+        status, out, said = self.run_quietly()
+        self.assertEqual(status, 0)
+        self.assertIn("no certificate signed", said)
+        self.assertEqual(self.certificates(self.relay), [])

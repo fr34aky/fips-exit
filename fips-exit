@@ -15,7 +15,8 @@ NAT to the uplink, and the firewall.
   fips-exit down                           remove everything this script made
   fips-exit status                         what is in place right now
   fips-exit accounts                       who else is carried, and for how much (ACCESS=paid)
-  fips-exit advert [show]                  say on Nostr that this exit exists; or show what would be said
+  fips-exit advert [show]                  say on Nostr that this exit exists, and sign the certificate of
+                                           its token keys; or show what would be said
 
 With ACCESS=paid and the payment service running (fips-exit-payd), packages
 are sold for Cashu tokens of the mints in MINTS, and for Lightning invoices
@@ -1642,6 +1643,289 @@ def operators_list(operator, urls, exit_key, carry, say, started, budget=RUN_BUD
     return found
 
 
+# --- the certificate of the token keys ------------------------------------------
+#
+# For each period of TOKEN_PERIOD seconds, one event by the exit's key that
+# names the token keys its payment service signs buyers' tokens with then,
+# or none, for an exit that sells nothing (docs/reputation.md, *The
+# certificate*). payd/proto/src/tokens.rs specifies it, and
+# payd/proto/vectors/tokens.json holds this script to it. Each publishing
+# run signs those of the current period, and of the next once its keys are
+# made, that it has not signed yet, keeps every one in CERTIFICATES, and
+# sends those of the last CERTIFICATES_SENT periods to the advert's relays
+# that lack them, as it carries the operator's list. Dated by its period,
+# not by when it is signed: signed again, after CERTIFICATES is lost, it is
+# the same event, with the same id.
+#
+#     kind 30078, by the exit's key, created_at 7 days before the period
+#     ["d", "fips-exit-tokens:<period>:<key set id>"]  ["t", "fips-exit-tokens"]
+#     ["period", "<n>"]  ["key", "<sat>", <SubjectPublicKeyInfo, base64>]  five, or none
+#
+# One without keys is signed only for a period that has no certificate yet:
+# where a selling exit's payment service says it sells nothing for a
+# while, clients would otherwise see a second key set, and *changed its
+# token keys*. A run that cannot reach the payment service signs nothing,
+# for the same reason.
+
+CERTIFICATES = os.environ.get("FIPS_EXIT_CERTIFICATES", "/var/lib/fips-exit/certificates")
+# A period of the token keys, in seconds; and how long before its period a
+# certificate is dated, and its keys made (payd/proto/src/tokens.rs: PERIOD,
+# AHEAD).
+TOKEN_PERIOD = 2_592_000
+TOKEN_AHEAD = 7 * 86_400
+TOKENS_T = "fips-exit-tokens"
+TOKEN_DENOMINATIONS = (1, 10, 100, 1000, 10000)
+CERTIFICATES_SENT = 4
+# How long the payment service may take to name its keys: it makes them
+# first where they are due (it makes them itself when it starts, too). Not
+# counted in RUN_BUDGET, so short: a run that waits longer signs at the
+# next hour.
+KEYS_WAIT = 60
+# A token key as payd/proto reads one: a SubjectPublicKeyInfo as RFC 9578
+# writes it (RSASSA-PSS, SHA-384, MGF1 with SHA-384, a salt of 48 bytes),
+# of a modulus of exactly 2048 bits and the exponent 65537, and so always
+# these bytes around the modulus.
+TOKEN_KEY_HEAD = bytes.fromhex(
+    "30820152303d06092a864886f70d01010a3030a00d300b0609608648016503040202a11a301806092a864886f70d010108300b06"
+    "09608648016503040202a2030201300382010f003082010a0282010100")
+TOKEN_KEY_TAIL = bytes.fromhex("0203010001")
+TOKEN_KEY_LEN = len(TOKEN_KEY_HEAD) + 256 + len(TOKEN_KEY_TAIL)
+
+
+def token_key(der):
+    """Is `der` a token key, written as payd/proto writes one?"""
+    return (len(der) == TOKEN_KEY_LEN and der.startswith(TOKEN_KEY_HEAD) and der.endswith(TOKEN_KEY_TAIL)
+            and der[len(TOKEN_KEY_HEAD)] & 0x80 != 0)
+
+
+def from_base64(text):
+    """The bytes `text` is, in base64 written one way (with padding, no
+    line breaks), as payd/proto reads it; None for anything else."""
+    try:
+        data = base64.b64decode(text, validate=True)
+    except (ValueError, TypeError):
+        return None
+    return data if base64.b64encode(data).decode() == text else None
+
+
+def key_set_id(ders):
+    """A key set's id: the SHA-256 of its keys' ids (each the SHA-256 of
+    the key), in hex; "none" for no keys."""
+    if not ders:
+        return "none"
+    return hashlib.sha256(b"".join(hashlib.sha256(der).digest() for der in ders)).hexdigest()
+
+
+def certificate_dated(period):
+    """The date of `period`'s certificate, whenever it is signed."""
+    return max(period * TOKEN_PERIOD - TOKEN_AHEAD, 0)
+
+
+def token_periods(now):
+    """The periods there are certificates of at `now`: the current one, and
+    the next once its keys are due."""
+    current = now // TOKEN_PERIOD
+    return [current, current + 1] if now >= certificate_dated(current + 1) else [current]
+
+
+def certificate_tags(period, ders):
+    """The tags of `period`'s certificate with the keys `ders` (DER, for 1
+    to 10000 sat), as payd/proto writes them; None where it would not be
+    one: neither five keys nor none, one twice, or one not a token key."""
+    if (len(ders) not in (0, len(TOKEN_DENOMINATIONS)) or len(set(ders)) != len(ders)
+            or not all(isinstance(der, bytes) and token_key(der) for der in ders)):
+        return None
+    tags = [["d", f"{TOKENS_T}:{period}:{key_set_id(ders)}"], ["t", TOKENS_T], ["period", str(period)]]
+    return tags + [["key", str(sat), base64.b64encode(der).decode()] for sat, der in zip(TOKEN_DENOMINATIONS, ders)]
+
+
+def certificate_read(tags, created_at):
+    """The certificate in an event's tags, dated `created_at`, as
+    payd/proto's Certificate::read reads it: (period, keys), or None for
+    one not as certificate_tags writes one, or not dated as its period's.
+    The caller has checked the event's kind and signature."""
+    d = period = None
+    t = False
+    ders = []
+    for tag in tags:
+        if not (isinstance(tag, list) and all(isinstance(word, str) for word in tag)):
+            return None
+        if len(tag) == 2 and tag[0] == "d" and d is None:
+            d = tag[1]
+        elif tag == ["t", TOKENS_T] and not t:
+            t = True
+        elif len(tag) == 2 and tag[0] == "period" and period is None:
+            if not (re.fullmatch(r"0|[1-9][0-9]{0,19}", tag[1]) and int(tag[1]) < 2**64):
+                return None
+            period = int(tag[1])
+        elif len(tag) == 3 and tag[0] == "key" and len(ders) < len(TOKEN_DENOMINATIONS):
+            der = from_base64(tag[2])
+            if tag[1] != str(TOKEN_DENOMINATIONS[len(ders)]) or der is None:
+                return None
+            ders.append(der)
+        else:
+            return None
+    if period is None or not t or created_at != certificate_dated(period):
+        return None
+    tags_written = certificate_tags(period, ders)
+    return (period, ders) if tags_written is not None and d == tags_written[0][1] else None
+
+
+def key_sets(config, now):
+    """The key sets to sign certificates of now, {period: keys}: the
+    payment service's, of the periods it names among token_periods(now);
+    none for each of those where the exit sells nothing. None where the
+    service was not reached, or said something that is not a key set:
+    nothing is to be signed then."""
+    periods = token_periods(now)
+    if not paid(config):
+        return {period: [] for period in periods}
+    lines = payd("token-keys", fatal=False, wait=KEYS_WAIT)
+    if lines is None:
+        print("fips-exit: no certificate signed: the payment service did not name its token keys (not running, "
+              "or it failed: sudo journalctl -u fips-exit-payd)", file=sys.stderr)
+        return None
+    if lines[-1] == "ok 0":
+        return {period: [] for period in periods}
+    sets = {}
+    for line in lines[:-1]:
+        # period <n> <generation> <key set id> <sat>:<key> (five)
+        words = line.split(" ")
+        period = int(words[1]) if len(words) == 9 and words[0] == "period" and words[1].isdigit() else None
+        ders = []
+        for sat, word in zip(TOKEN_DENOMINATIONS, words[4:] if period is not None else []):
+            said_sat, _, text = word.partition(":")
+            der = from_base64(text) if said_sat == str(sat) else None
+            if der is not None:
+                ders.append(der)
+        if period is None or key_set_id(ders) != words[3] or certificate_tags(period, ders) is None:
+            print(f"fips-exit: no certificate signed: the payment service said something that is not a key set: "
+                  f"{shown(line, 120)}", file=sys.stderr)
+            return None
+        if period in periods:
+            sets[period] = ders
+    return sets
+
+
+def kept_certificates(pub):
+    """The certificates in CERTIFICATES that hold and are by `pub` (hex),
+    {(period, key set id): event}; None where the directory cannot be read,
+    as nothing is then known of what was signed."""
+    try:
+        names = sorted(os.listdir(CERTIFICATES))
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    kept = {}
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(CERTIFICATES, name)) as file:
+                event = json.load(file)
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not (isinstance(event, dict) and event_holds(event) and event["pubkey"] == pub and event["kind"] == KIND
+                and event["content"] == ""):
+            continue
+        read = certificate_read(event["tags"], event["created_at"])
+        if read is not None:
+            kept[(read[0], key_set_id(read[1]))] = event
+    return kept
+
+
+def keep_certificate(event, name):
+    """Write `event` to CERTIFICATES, as `name`, for anyone to read: it is
+    public. Whether it was."""
+    try:
+        if not os.path.isdir(CERTIFICATES):
+            os.makedirs(CERTIFICATES, exist_ok=True)
+            os.chmod(CERTIFICATES, 0o755)
+        path = os.path.join(CERTIFICATES, name)
+        part = f"{path}.{os.getpid()}.part"
+        with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), "w") as file:
+            json.dump(event, file, ensure_ascii=False, separators=(",", ":"))
+        os.chmod(part, 0o644)
+        os.replace(part, path)
+        return True
+    except OSError as error:
+        print(f"fips-exit: a certificate is not kept in {CERTIFICATES}: {error}", file=sys.stderr)
+        return False
+
+
+def certify(config, key, now, say):
+    """Sign the certificates due that are not signed yet, and keep them.
+    Returns the certificates kept, {(period, key set id): event}, and what
+    this run signed and why it signed nothing, for the advert's state."""
+    pub = schnorr_pubkey(key).hex()
+    found = {"signed": [], "why": None}
+    kept = kept_certificates(pub)
+    if kept is None:
+        found["why"] = f"{CERTIFICATES} cannot be read"
+        print(f"fips-exit: no certificate signed: {found['why']}", file=sys.stderr)
+        return {}, found
+    sets = key_sets(config, now)
+    if sets is None:
+        found["why"] = "the payment service did not name its token keys"
+        return kept, found
+    for period, ders in sorted(sets.items()):
+        key_set = key_set_id(ders)
+        others = [other for (of, other) in kept if of == period and other != key_set]
+        if (period, key_set) in kept or (not ders and others):
+            continue
+        event = build_event(key, certificate_tags(period, ders), certificate_dated(period))
+        if not keep_certificate(event, f"{period}-{key_set}.json"):
+            continue
+        kept[(period, key_set)] = event
+        found["signed"].append({"period": period, "keys": key_set})
+        say(f"certificate of period {period} signed: " + (f"key set {key_set}" if ders else "no token keys"))
+        if ders and any(other != "none" for other in others):
+            print(f"fips-exit: period {period} has another key set already: clients show this exit as having "
+                  "changed its token keys in this period (as after `fips-exit token-keys renew`)", file=sys.stderr)
+    return kept, found
+
+
+def send_certificates(kept, urls, pub, now, say, started, budget=RUN_BUDGET):
+    """Send the certificates in `kept` of the last CERTIFICATES_SENT
+    periods to those of `urls` that do not have them. What each relay had,
+    or was given."""
+    recent = [event for (period, _), event in sorted(kept.items()) if period > now // TOKEN_PERIOD - CERTIFICATES_SENT]
+    states = {}
+    if not recent:
+        return states
+    question = {"kinds": [KIND], "authors": [pub], "#t": [TOKENS_T]}
+    for url in urls:
+        if time.monotonic() - started > budget:
+            say(f"{url}: the certificates not asked for, the run took too long")
+            states[url] = "not asked: the run took too long"
+            continue
+        try:
+            held = {event.get("id") for event in fetch(question, url, most=50)}
+        except Exception as error:  # whatever one relay does, the next is still asked
+            say(f"{url}: the certificates not asked for: {shown(error, 160)}")
+            states[url] = f"not asked: {shown(error, 160)}"
+            continue
+        missing = [event for event in recent if event["id"] not in held]
+        given, why = 0, None
+        for event in missing:
+            if time.monotonic() - started > budget:
+                why = "the run took too long"
+                break
+            try:
+                publish(event, url, what="certificate")
+                given += 1
+            except Exception as error:
+                why = shown(error, 160)
+                break
+        if not missing:
+            states[url] = "has them"
+            continue
+        states[url] = f"given {given} of {len(missing)}" + (f": {why}" if why else "")
+        say(f"{url}: {given} of {len(missing)} certificates given" + (f" ({why})" if why else ""))
+    return states
+
+
 # --- on the local network ------------------------------------------------------
 #
 # With ADVERT_MDNS=on the same signed advert is also announced on the local
@@ -1779,7 +2063,7 @@ def cmd_advert(what="publish"):
     if what == "show":
         return advert(what, None)
     state = {"at": None, "advertised": False, "why": None, "event": None, "relays": {}, "lan": None,
-             "operator": None}
+             "operator": None, "certificates": None}
     # Stopped by systemd (the unit's time is up), the run still says so.
     before = signal.signal(signal.SIGTERM, lambda *_: sys.exit("fips-exit: stopped: the run took too long (SIGTERM)"))
     try:
@@ -1887,6 +2171,9 @@ def advert(what, state):
     # The exit's npub is the advert's key (FIPS_KEY), which need not be the node's: the one a list is to name.
     state["event"] = {"id": event["id"], "npub": npub_of(bytes.fromhex(event["pubkey"])), "created_at": event["created_at"],
                       "expires": now + ADVERT_TTL, "access": "paid" if terms else "allow-list"}
+    # The certificates of the token keys: signed and kept whether or not the
+    # advert goes anywhere; sent after the advert, to the same relays.
+    certificates, state["certificates"] = certify(config, key, now, print)
     if lan:
         written, why = mdns_announce(config, event)
         # Written and announced, or what keeps it from being seen there.
@@ -1916,6 +2203,7 @@ def advert(what, state):
             state["relays"][url] = shown(error, 160)
     if operator is not None:
         state["operator"] = operators_list(operator, urls, event["pubkey"], True, print, started)
+    state["certificates"]["relays"] = send_certificates(certificates, urls, event["pubkey"], now, print, started)
     if not accepted:
         die("no relay took the advert")
 
@@ -2415,9 +2703,6 @@ def cmd_orders(as_json=False):
     if len(lines) == 1:
         print("(none)")
 
-
-# A period of the token keys, in seconds (payd/proto/src/tokens.rs: PERIOD).
-TOKEN_PERIOD = 2_592_000
 
 
 def cmd_token_keys(*args):

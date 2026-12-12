@@ -53,8 +53,25 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   no advert, or what stopped the run (no relay took it, say, or systemd
   stopping a run that took too long). With `OPERATOR`, the organization's
   newest list too: its name, note, date and exits, whether it names this
-  exit, and what each relay had or was given. fips-ui shows it. `advert
-  show` keeps nothing.
+  exit, and what each relay had or was given. The certificates of the
+  token keys too (below): which the run signed, why it signed none, and
+  what each relay had or was given. fips-ui shows it. `advert show` keeps
+  nothing.
+- **Each run signs the certificate of the token keys** for the current
+  30-day period, and for the next once its keys are made a week ahead
+  ([Reputation](reputation.md), *The certificate*): an event by the exit's
+  key that names the keys its payment service signs buyers' tokens with,
+  or none, for an exit that sells nothing. It keeps every one it signs in
+  `/var/lib/fips-exit/certificates/`, readable by anyone, and sends those
+  of the last four periods to the relays in `ADVERT_RELAYS` that do not
+  have them. A certificate is dated by its period, so a lost directory
+  signs the same ones again; the older ones are the exit's record of its
+  months (phase 4 counts them), worth a copy beside the seed. A run that
+  cannot reach a selling exit's payment service signs none, and an exit
+  whose service says for a while that it sells nothing signs no
+  certificate without keys where it has one with keys: either would show
+  buyers a second key set for the period, *changed its token keys*. So
+  does `fips-exit token-keys renew`, which is what it is.
 - The advert says that this npub is an exit, the name and the note, the
   country, and `allow-list`: that it serves whom its operator put on its
   list. An exit that sells (`ACCESS=paid`, its payment service running, a

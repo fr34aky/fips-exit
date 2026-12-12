@@ -375,6 +375,12 @@ sudo fips-exit token-keys            # the current period's key set, and the nex
 sudo fips-exit token-keys renew      # new keys, after a leak: shows the generation to note
 ```
 
+Buyers take the keys from the certificate that `fips-exit advert` signs
+with the exit's key and publishes ([Being found](being-found.md)), never
+from the service: so that an exit cannot give one buyer keys of its own.
+The advert's next run, within the hour, signs a renewed key set; a buyer
+in between buys without tokens.
+
 ### Taking what was paid out of the wallet
 
 A wallet on a server is protected by holding little. Nothing a buyer does

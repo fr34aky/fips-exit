@@ -257,12 +257,19 @@ pub fn asked(site: &Site, asked: Option<&AskedTokens>, sat: u64, now: u64) -> Re
     if current > 0 && now < begins(current).saturating_add(DAY) {
         periods.push(current - 1);
     }
-    let set = periods
-        .into_iter()
-        .filter(|_| sells(site))
-        .find_map(|period| kept(&site.store, period, generation).ok().flatten().filter(|set| set.id() == asked.keys))
-        .ok_or(Fault::OtherKeys)?;
+    let mut found = None;
+    for period in periods.into_iter().filter(|_| sells(site)) {
+        if let Some(set) = kept(&site.store, period, generation).map_err(Fault::Store)?
+            && set.id() == asked.keys
+        {
+            found = Some(set);
+        }
+    }
+    let set = found.ok_or(Fault::OtherKeys)?;
     let given = split(sat);
+    if given.is_empty() {
+        return Err(Fault::Tokens(format!("a price of {sat} sat is given no tokens")));
+    }
     if asked.blinded.len() != given.len() {
         return Err(Fault::Tokens(format!(
             "{} blinded messages were sent, and a price of {sat} sat is given {} tokens",
@@ -284,6 +291,16 @@ pub fn asked(site: &Site, asked: Option<&AskedTokens>, sat: u64, now: u64) -> Re
     Ok(tokens)
 }
 
+/// Whether order `id` was asked with the blinded messages `asked` sends,
+/// or with none where it sends none: an order asked for again is that order
+/// only then.
+pub fn same(site: &Site, id: &str, asked: Option<&AskedTokens>) -> bool {
+    let Ok(kept) = site.store.tokens_of(id) else { return false };
+    let sent = asked.map(|asked| asked.blinded.as_slice()).unwrap_or_default();
+    kept.len() == sent.len()
+        && kept.iter().zip(sent).all(|(kept, text)| from_base64(text).is_some_and(|blinded| blinded == kept.blinded))
+}
+
 /// Whether `order` is paid as its tokens are signed for: in full, where
 /// what arrives on the chain may be a part of the price.
 fn paid_for_tokens(order: &Order) -> bool {
@@ -291,7 +308,9 @@ fn paid_for_tokens(order: &Order) -> bool {
 }
 
 /// Sign what `owner` sent that is not signed yet, off the service's
-/// threads. A message whose key is no longer kept is not signed.
+/// threads. A message whose key is no longer kept, or that its key does
+/// not sign, never will be: it is kept as one that cannot be signed (an
+/// empty signature), and said to be none.
 async fn sign(site: &Site, owner: &str) -> Result<(), String> {
     let unsigned: Vec<TokenAsked> =
         site.store.tokens_of(owner).map_err(|e| e.to_string())?.into_iter().filter(|t| t.signature.is_none()).collect();
@@ -302,13 +321,21 @@ async fn sign(site: &Site, owner: &str) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let mut secrets: HashMap<[u8; 32], Option<SecretKey>> = HashMap::new();
         for asked in unsigned {
-            let secret = secrets.entry(asked.key).or_insert_with(|| {
-                store.token_secret(&asked.key).ok().flatten().and_then(|der| SecretKey::from_der(&der).ok())
-            });
-            let Some(secret) = secret else { continue };
-            if let Some(signature) = fips_exit_proto::tokens::sign(secret, &asked.blinded) {
-                store.token_signed(&owner, asked.position, &signature).map_err(|e| e.to_string())?;
+            if let std::collections::hash_map::Entry::Vacant(entry) = secrets.entry(asked.key) {
+                // A store that cannot be read is asked again later.
+                let kept = store.token_secret(&asked.key).map_err(|e| e.to_string())?;
+                entry.insert(kept.and_then(|der| SecretKey::from_der(&der).ok()));
             }
+            let secret = secrets.get(&asked.key).and_then(Option::as_ref);
+            let signature = secret.and_then(|secret| fips_exit_proto::tokens::sign(secret, &asked.blinded));
+            if signature.is_none() {
+                eprintln!(
+                    "fips-exit-payd: token {} of {owner} cannot be signed: its key is no longer kept, or does not \
+                     sign it",
+                    asked.position
+                );
+            }
+            store.token_signed(&owner, asked.position, &signature.unwrap_or_default()).map_err(|e| e.to_string())?;
         }
         Ok(())
     })
@@ -342,12 +369,24 @@ pub async fn signing(site: Arc<Site>) {
 }
 
 /// The tokens of `order`, for an answer to its buyer: None where it asked
-/// for none; the blind signatures, in the order asked, once all are signed;
-/// null until then (the job that signs is told, where it is paid).
+/// for none; the blind signatures, in the order asked, once all are signed,
+/// each null that cannot be; null until then (the job that signs is told,
+/// where it is paid), and where the store cannot say.
 pub fn shown(site: &Site, order: &Order) -> Option<serde_json::Value> {
-    let asked = site.store.tokens_of(&order.id).ok().filter(|asked| !asked.is_empty())?;
-    let signatures: Option<Vec<serde_json::Value>> =
-        asked.iter().map(|token| token.signature.as_deref().map(|signature| base64(signature).into())).collect();
+    let asked = match site.store.tokens_of(&order.id) {
+        Ok(asked) if asked.is_empty() => return None,
+        Ok(asked) => asked,
+        Err(_) => return Some(serde_json::Value::Null),
+    };
+    let signatures: Option<Vec<serde_json::Value>> = asked
+        .iter()
+        .map(|token| {
+            token.signature.as_deref().map(|signature| match signature {
+                [] => serde_json::Value::Null,
+                signature => base64(signature).into(),
+            })
+        })
+        .collect();
     if signatures.is_none()
         && paid_for_tokens(order)
         && let Some(desk) = &site.desk
@@ -559,6 +598,10 @@ mod tests {
         at(store, &root, ends - 3600).unwrap();
         assert_eq!(taken(before, ends - 3600), Err("token-keys"));
         assert_eq!(asked(&w.site, None, 64, ends), Ok(Vec::new()));
+        // A price given no tokens takes none.
+        let current = &at(store, &root, ends - 3600).unwrap()[0];
+        let tokens = super::testing::asking_for(current, 64).tokens();
+        assert_eq!(asked(&w.site, Some(&tokens), 0, ends - 3600).map_err(|fault| fault.code()), Err("tokens"));
     }
 
     #[test]

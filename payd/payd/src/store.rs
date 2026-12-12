@@ -1097,13 +1097,14 @@ impl Store {
     /// waits for just what `asked` asks, at the price and for the bytes
     /// and days it is offered at now, was asked for at `since` or after,
     /// and does not end before `lasts`: what the same request, sent again,
-    /// is answered with.
-    pub fn invoice_recent(&self, asked: &NewInvoice<'_>, since: u64, lasts: u64) -> Result<Option<Order>, Refused> {
+    /// is answered with, of these the newest that was asked with the same
+    /// tokens. Newest first.
+    pub fn invoices_recent(&self, asked: &NewInvoice<'_>, since: u64, lasts: u64) -> Result<Vec<Order>, Refused> {
         Ok(Store::orders_where(
             &self.db(),
             "WHERE paid = 0 AND ended = 0 AND method = ?7 AND buyer = ?1 AND mint = ?2 AND offer = ?3
                AND target IS ?4 AND created >= ?5 AND expires >= ?6 AND sat = ?8 AND bytes = ?9 AND days = ?10
-             ORDER BY created DESC, id LIMIT 1",
+             ORDER BY created DESC, id",
             &[
                 &asked.buyer.to_string(),
                 &asked.mint,
@@ -1116,8 +1117,7 @@ impl Store {
                 &as_i64(asked.bytes),
                 &i64::from(asked.days),
             ],
-        )?
-        .pop())
+        )?)
     }
 
     /// Order `id` has ended: an invoice unpaid, and given up; an address,

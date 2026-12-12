@@ -171,7 +171,12 @@ has arrived. The answer carries the signatures, `"tokens": [...]`, in the
 order sent: a purchase by token at once, and again when the same token is
 sent again; an order by invoice or on the chain in what it says of the order
 (`GET /v1/orders/<order>`, `null` until they are signed) and with its key.
-The page's form gives none.
+An entry is `null` where its message could not be signed (its key was
+gone by the time the order was paid). An order's tokens are those it was
+first asked with: a token sent again is answered with the signatures of the
+messages first sent with it, and an invoice or an address asked for again
+is that order only with the same messages, or none as before, and else a
+new one. The page's form gives none.
 
 - The token is of a mint in `MINTS`, in sat, and worth the package's price
   after the fee its mint takes for redeeming it. One that is worth less, or

@@ -257,7 +257,6 @@ pub async fn order(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Ins
         .find(|offer| offer.id == asked.package)
         .ok_or_else(|| Fault::NoOffer(asked.package.clone()))?;
     let key = key_asked(asked)?;
-    let tokens = crate::tokens::asked(site, asked.tokens.as_ref(), offer.sat, unix_now())?;
     let mint = mint_for(desk, asked.mint.as_deref(), offer.sat, method)?;
     let target = tokio::time::timeout_at(until, whose(site, desk, caller, offer, key.as_deref()))
         .await
@@ -281,16 +280,23 @@ pub async fn order(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Ins
     // The same asked again a moment later (a form sent twice) is the order
     // there is for it already. An address is, beyond that, the same for as
     // long as nothing has arrived at it and it is good for a day more:
-    // asking again does not use up what an address may have waiting.
-    let there_is = || {
+    // asking again does not use up what an address may have waiting. The
+    // same means with the same blinded messages, or none as before: an
+    // order's tokens are those it was first asked with.
+    let there_is = || -> Result<Option<Order>, Fault> {
         let now = unix_now();
         let lasts = now.saturating_add(desk.invoices.life);
-        match site.store.invoice_recent(&asking, now.saturating_sub(SAME), lasts)? {
-            None if method == ONCHAIN => {
-                site.store.invoice_recent(&asking, 0, lasts.max(now.saturating_add(desk.invoices.chain_life / 2)))
-            }
-            found => Ok(found),
-        }
+        let same = |orders: Vec<Order>| {
+            orders.into_iter().find(|order| crate::tokens::same(site, &order.id, asked.tokens.as_ref()))
+        };
+        Ok(match same(site.store.invoices_recent(&asking, now.saturating_sub(SAME), lasts)?) {
+            None if method == ONCHAIN => same(site.store.invoices_recent(
+                &asking,
+                0,
+                lasts.max(now.saturating_add(desk.invoices.chain_life / 2)),
+            )?),
+            found => found,
+        })
     };
     // One at a time for an address: so that what it has waiting is counted
     // before another is added to it. Another request of this address that
@@ -309,6 +315,8 @@ pub async fn order(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Ins
     if let Some(order) = there_is()? {
         return Ok(order);
     }
+    // A new order: its tokens checked before the mint is asked anything.
+    let tokens = crate::tokens::asked(site, asked.tokens.as_ref(), offer.sat, unix_now())?;
     // Invoices and addresses are counted apart: neither takes the other's
     // place.
     let (its, all) = site.store.invoices_waiting(caller, method, unix_now())?;
@@ -1527,9 +1535,19 @@ mod tests {
         let ordered = order(&w.site, a(BUYER), &asked, soon()).await.unwrap();
         let seen = view(&w.site, &ordered);
         assert!(seen.get("tokens").is_some_and(serde_json::Value::is_null), "asked for, not paid: {seen}");
-        // The same asked again a moment later is that order, with what it
-        // sent first.
+        // The same asked again a moment later is that order: with the same
+        // messages, and after the keys were renewed too, as it was asked
+        // when they were not.
         assert_eq!(order(&w.site, a(BUYER), &asked, soon()).await.unwrap().id, ordered.id);
+        // With other messages, or none, it is another order: an order's
+        // tokens are those it was first asked with.
+        let other = Asked { tokens: Some(crate::tokens::testing::asking(&w.site, 64).await.tokens()), ..asked.clone() };
+        let second = order(&w.site, a(BUYER), &other, soon()).await.unwrap();
+        assert_ne!(second.id, ordered.id);
+        assert_ne!(ask(&w.site, BUYER, "small", None).await.unwrap().id, ordered.id);
+        crate::tokens::renew(&w.site, None).await.unwrap();
+        assert_eq!(order(&w.site, a(BUYER), &asked, soon()).await.unwrap().id, ordered.id);
+        assert_eq!(order(&w.site, a(BUYER), &other, soon()).await.unwrap().id, second.id);
         w.pay(ordered.request.as_deref().unwrap()).await;
         let paid = Looks::default().until_decided(&w.site, &ordered.id).await;
         assert!(paid.paid);
@@ -1543,6 +1561,27 @@ mod tests {
         // An order that asked for none says none.
         let plain = ask(&w.site, OTHER, "small", None).await.unwrap();
         assert!(view(&w.site, &plain).get("tokens").is_none());
+    }
+
+    /// A message whose key is gone by the time its order is paid cannot be
+    /// signed: it is said to be none, and not tried again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_whose_key_is_gone_is_said_to_be_none() {
+        let w = world(0, GIVE_UP).await;
+        w.hold().await;
+        let asking = crate::tokens::testing::asking(&w.site, 64).await;
+        let asked = Asked { tokens: Some(asking.tokens()), ..by_invoice("small", None) };
+        let ordered = order(&w.site, a(BUYER), &asked, soon()).await.unwrap();
+        w.site.store.change("DELETE FROM token_keys WHERE sat = 1");
+        w.pay(ordered.request.as_deref().unwrap()).await;
+        assert!(Looks::default().until_decided(&w.site, &ordered.id).await.paid);
+        crate::tokens::sign_due(&w.site).await;
+        let seen = view(&w.site, &of(&w.site, a(BUYER), &ordered.id).unwrap());
+        let said = seen["tokens"].as_array().unwrap();
+        // Six of 10 sat, signed; four of 1 sat, whose key is gone.
+        assert_eq!(said.iter().filter(|token| token.is_string()).count(), 6);
+        assert_eq!(said.iter().filter(|token| token.is_null()).count(), 4);
+        assert!(w.site.store.tokens_due().unwrap().is_empty());
     }
 
     /// On the chain, tokens are signed once the price has arrived in full:

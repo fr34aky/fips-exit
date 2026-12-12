@@ -245,7 +245,10 @@ IPv4 address derived from the client's fips address.
     patched), and only for an order that is paid, in full on the chain, so
     that the signatures anyone can have cost a purchase each. Signed off the
     service's threads, kept, and given to the order's buyer alone, the same
-    each time.
+    each time. An order made before `token-keys renew` and paid after it is
+    signed with the keys it was asked for, of the generation left behind:
+    they are in a certificate that was published, and a buyer's tokens are
+    not lost to a renewal, which says that keys changed in any case.
 11. **What a mint answers.** The operator chose it and trusts it with what
     the wallet holds, so it is not an adversary for money. Its answers are
     parsed by the wallet library all the same, and one of them decides a

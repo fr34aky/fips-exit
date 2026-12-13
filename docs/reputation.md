@@ -789,9 +789,11 @@ content     ""
   order shown; it refuses a token shown twice (the same key id and
   nonce), a key id or nonce not 64 lowercase hex digits, a signature not
   256 bytes in base64 written one way, a word it does not know, an
-  expiration not 90 days after the report's date, and any other tag. The
-  report's date is any second of the day: the start of it, or a second
-  more for each replacement. `Report::weight` counts each token once.
+  expiration not 90 days after the report's date, and any other tag; and,
+  as an advert is read, one dated more than ten minutes ahead (it would
+  never go, and nothing could replace it) or expired. The report's date is
+  any second of the day: the start of it, or a second more for each
+  replacement. `Report::weight` counts each token once.
 
 ### A name to a report
 
@@ -819,7 +821,9 @@ weight is the report's.
   own fips npub. fips2go asks a NIP-55 signer (Amber) where there is one,
   and offers no name otherwise.
 - *As built* (3b, part 1): `report::Name` in fips-exit-proto writes and
-  reads its tags, and `Name::digest` is what the proof signs; the proof
+  reads its tags, and `Name::digest` is what the proof signs: the SHA-256
+  of the prefix, the reporter's key (the name's author) and the exit's
+  key, so that a name copied under another key does not check. The proof
   itself is checked where secp256k1 is (`fips-exit-pay`, the relay on the
   mesh, `fips-exit advert`). A name has exactly these five tags, no
   expiration: a reader shows a name only beside a report it holds.

@@ -1,8 +1,9 @@
 {
- "about": "Buyers' reports of exits, and the names put to them (docs/reputation.md, phase 3): the cases every implementation is held to, beside tokens.json, whose keys certify the tokens here and whose tokens they are. Read by payd/proto (Rust), by fips-exit-pay, by fips-exit advert, which carries reports, and by the relay on the mesh's write policy. Made with Python's hashlib and the fips-exit script's BIP-340, checked against BIP-340's test vector 0: nothing of the Rust side. A report's `created_at` and its `tags` are as an event has them; `certified` says whether tokens.json's five keys are a certificate of the exit; a name's proof is BIP-340 by `report` of `digest`, sha256(\"fips-exit-named-v1\" || report || exit).",
+ "about": "Buyers' reports of exits, and the names put to them (docs/reputation.md, phase 3): the cases every implementation is held to, beside tokens.json, whose keys certify the tokens here and whose tokens they are. Read by payd/proto (Rust), by fips-exit-pay, by fips-exit advert, which carries reports, and by the relay on the mesh's write policy. Made with Python's hashlib and the fips-exit script's BIP-340, checked against BIP-340's test vector 0: nothing of the Rust side. A report's `created_at` and its `tags` are as an event has them, read at `now`; `certified` says whether tokens.json's five keys are a certificate of the exit; a name's proof is BIP-340 by `report` of `digest`, sha256(\"fips-exit-named-v1\" || reporter || exit), the reporter being the name's author.",
  "exit": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
  "author": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
  "lifetime": 7776000,
+ "now": 1797037200,
  "write": [
   {
    "case": "two tokens, the day's start",
@@ -1897,6 +1898,231 @@
    ],
    "created_at": 1797033600,
    "report": null
+  },
+  {
+   "case": "dated ten minutes ahead",
+   "tags": [
+    [
+     "d",
+     "fips-exit-report:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    ],
+    [
+     "p",
+     "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    ],
+    [
+     "t",
+     "fips-exit-report"
+    ],
+    [
+     "problem",
+     "not-served"
+    ],
+    [
+     "token",
+     "b1ca2af1dcd805734e03a11363a3b0a5988aabc1288b2c542df2c486f6c1dc64",
+     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+     "hpw1BrSIZEqo6oRgxoNAzbaP5PyklznSPDBhBeZXHIpLIAHW953Fjn3cnAH+VJoAfqGjG28ze6+8+uYg4/bqFBxfB8QK0ZscnGUQoaxHm6moPQGaw662AoZgDf83syPJqpJ5u8JaiWi/vwqJ1QoaCflxpZ92ZiCOkZ4hpTRvxYoz8VmZOc+OXfI0iZU1dXd2Et/OsWvk3WAxgFznYUAR/iiipuZXV0iXqOwdfu19K9bnhRdkzsmr4ZJXrAtMBye1K0AACd61p47YyeC2jch1k8x0Zbg8cc6tmjhe7pc19JC1/BJPi4U+2gS9vfkku9XSKIInMLI6aPdpfIysUTdLzQ=="
+    ],
+    [
+     "token",
+     "f1fbd9f66b5ea215cf852a19ea65a02319bb0e3a64ad28b2bc00712f9fcc6308",
+     "7777777777777777777777777777777777777777777777777777777777777777",
+     "OdIBAugHXO8Z01JQoVcnWut3+u6QcQ5ASM/1yIZMmM83Qem/G0oC/emKe+KxNy/FnaVI22J44JrvE90kvtuOC4/WggE3/ySMj8MWsFle5YfAsk8m5mJnPOg3/4JD7ApFer3UyJU+tyqzDkOpqesg3QXbOORrplt5+WY8P6+dnFs6x3jX2JH4zybF3Um+9vmHHVMfFSsQr8VfjvWSnH5zSCJueUAWSBAKRg2IGgzrFQ0f8IftEXuYCbVdVKYBjBQCnWJDZ66g58S+1egrELsmst33Vikpn9JyiaoUFK2lZWgCSZ86DxhowPPN1Pr0T78ChlzZeoyDm1snlXDbM4WH3g=="
+    ],
+    [
+     "expiration",
+     "1804813800"
+    ]
+   ],
+   "created_at": 1797037800,
+   "report": {
+    "exit": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "problem": "not-served",
+    "tokens": [
+     {
+      "key": "b1ca2af1dcd805734e03a11363a3b0a5988aabc1288b2c542df2c486f6c1dc64",
+      "nonce": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "signature": "hpw1BrSIZEqo6oRgxoNAzbaP5PyklznSPDBhBeZXHIpLIAHW953Fjn3cnAH+VJoAfqGjG28ze6+8+uYg4/bqFBxfB8QK0ZscnGUQoaxHm6moPQGaw662AoZgDf83syPJqpJ5u8JaiWi/vwqJ1QoaCflxpZ92ZiCOkZ4hpTRvxYoz8VmZOc+OXfI0iZU1dXd2Et/OsWvk3WAxgFznYUAR/iiipuZXV0iXqOwdfu19K9bnhRdkzsmr4ZJXrAtMBye1K0AACd61p47YyeC2jch1k8x0Zbg8cc6tmjhe7pc19JC1/BJPi4U+2gS9vfkku9XSKIInMLI6aPdpfIysUTdLzQ=="
+     },
+     {
+      "key": "f1fbd9f66b5ea215cf852a19ea65a02319bb0e3a64ad28b2bc00712f9fcc6308",
+      "nonce": "7777777777777777777777777777777777777777777777777777777777777777",
+      "signature": "OdIBAugHXO8Z01JQoVcnWut3+u6QcQ5ASM/1yIZMmM83Qem/G0oC/emKe+KxNy/FnaVI22J44JrvE90kvtuOC4/WggE3/ySMj8MWsFle5YfAsk8m5mJnPOg3/4JD7ApFer3UyJU+tyqzDkOpqesg3QXbOORrplt5+WY8P6+dnFs6x3jX2JH4zybF3Um+9vmHHVMfFSsQr8VfjvWSnH5zSCJueUAWSBAKRg2IGgzrFQ0f8IftEXuYCbVdVKYBjBQCnWJDZ66g58S+1egrELsmst33Vikpn9JyiaoUFK2lZWgCSZ86DxhowPPN1Pr0T78ChlzZeoyDm1snlXDbM4WH3g=="
+     }
+    ]
+   }
+  },
+  {
+   "case": "dated more than ten minutes ahead: it would never go",
+   "tags": [
+    [
+     "d",
+     "fips-exit-report:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    ],
+    [
+     "p",
+     "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    ],
+    [
+     "t",
+     "fips-exit-report"
+    ],
+    [
+     "problem",
+     "not-served"
+    ],
+    [
+     "token",
+     "b1ca2af1dcd805734e03a11363a3b0a5988aabc1288b2c542df2c486f6c1dc64",
+     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+     "hpw1BrSIZEqo6oRgxoNAzbaP5PyklznSPDBhBeZXHIpLIAHW953Fjn3cnAH+VJoAfqGjG28ze6+8+uYg4/bqFBxfB8QK0ZscnGUQoaxHm6moPQGaw662AoZgDf83syPJqpJ5u8JaiWi/vwqJ1QoaCflxpZ92ZiCOkZ4hpTRvxYoz8VmZOc+OXfI0iZU1dXd2Et/OsWvk3WAxgFznYUAR/iiipuZXV0iXqOwdfu19K9bnhRdkzsmr4ZJXrAtMBye1K0AACd61p47YyeC2jch1k8x0Zbg8cc6tmjhe7pc19JC1/BJPi4U+2gS9vfkku9XSKIInMLI6aPdpfIysUTdLzQ=="
+    ],
+    [
+     "token",
+     "f1fbd9f66b5ea215cf852a19ea65a02319bb0e3a64ad28b2bc00712f9fcc6308",
+     "7777777777777777777777777777777777777777777777777777777777777777",
+     "OdIBAugHXO8Z01JQoVcnWut3+u6QcQ5ASM/1yIZMmM83Qem/G0oC/emKe+KxNy/FnaVI22J44JrvE90kvtuOC4/WggE3/ySMj8MWsFle5YfAsk8m5mJnPOg3/4JD7ApFer3UyJU+tyqzDkOpqesg3QXbOORrplt5+WY8P6+dnFs6x3jX2JH4zybF3Um+9vmHHVMfFSsQr8VfjvWSnH5zSCJueUAWSBAKRg2IGgzrFQ0f8IftEXuYCbVdVKYBjBQCnWJDZ66g58S+1egrELsmst33Vikpn9JyiaoUFK2lZWgCSZ86DxhowPPN1Pr0T78ChlzZeoyDm1snlXDbM4WH3g=="
+    ],
+    [
+     "expiration",
+     "1804813801"
+    ]
+   ],
+   "created_at": 1797037801,
+   "report": null
+  },
+  {
+   "case": "dated far ahead",
+   "tags": [
+    [
+     "d",
+     "fips-exit-report:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    ],
+    [
+     "p",
+     "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    ],
+    [
+     "t",
+     "fips-exit-report"
+    ],
+    [
+     "problem",
+     "not-served"
+    ],
+    [
+     "token",
+     "b1ca2af1dcd805734e03a11363a3b0a5988aabc1288b2c542df2c486f6c1dc64",
+     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+     "hpw1BrSIZEqo6oRgxoNAzbaP5PyklznSPDBhBeZXHIpLIAHW953Fjn3cnAH+VJoAfqGjG28ze6+8+uYg4/bqFBxfB8QK0ZscnGUQoaxHm6moPQGaw662AoZgDf83syPJqpJ5u8JaiWi/vwqJ1QoaCflxpZ92ZiCOkZ4hpTRvxYoz8VmZOc+OXfI0iZU1dXd2Et/OsWvk3WAxgFznYUAR/iiipuZXV0iXqOwdfu19K9bnhRdkzsmr4ZJXrAtMBye1K0AACd61p47YyeC2jch1k8x0Zbg8cc6tmjhe7pc19JC1/BJPi4U+2gS9vfkku9XSKIInMLI6aPdpfIysUTdLzQ=="
+    ],
+    [
+     "token",
+     "f1fbd9f66b5ea215cf852a19ea65a02319bb0e3a64ad28b2bc00712f9fcc6308",
+     "7777777777777777777777777777777777777777777777777777777777777777",
+     "OdIBAugHXO8Z01JQoVcnWut3+u6QcQ5ASM/1yIZMmM83Qem/G0oC/emKe+KxNy/FnaVI22J44JrvE90kvtuOC4/WggE3/ySMj8MWsFle5YfAsk8m5mJnPOg3/4JD7ApFer3UyJU+tyqzDkOpqesg3QXbOORrplt5+WY8P6+dnFs6x3jX2JH4zybF3Um+9vmHHVMfFSsQr8VfjvWSnH5zSCJueUAWSBAKRg2IGgzrFQ0f8IftEXuYCbVdVKYBjBQCnWJDZ66g58S+1egrELsmst33Vikpn9JyiaoUFK2lZWgCSZ86DxhowPPN1Pr0T78ChlzZeoyDm1snlXDbM4WH3g=="
+    ],
+    [
+     "expiration",
+     "4110220800"
+    ]
+   ],
+   "created_at": 4102444800,
+   "report": null
+  },
+  {
+   "case": "expired",
+   "tags": [
+    [
+     "d",
+     "fips-exit-report:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    ],
+    [
+     "p",
+     "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    ],
+    [
+     "t",
+     "fips-exit-report"
+    ],
+    [
+     "problem",
+     "not-served"
+    ],
+    [
+     "token",
+     "b1ca2af1dcd805734e03a11363a3b0a5988aabc1288b2c542df2c486f6c1dc64",
+     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+     "hpw1BrSIZEqo6oRgxoNAzbaP5PyklznSPDBhBeZXHIpLIAHW953Fjn3cnAH+VJoAfqGjG28ze6+8+uYg4/bqFBxfB8QK0ZscnGUQoaxHm6moPQGaw662AoZgDf83syPJqpJ5u8JaiWi/vwqJ1QoaCflxpZ92ZiCOkZ4hpTRvxYoz8VmZOc+OXfI0iZU1dXd2Et/OsWvk3WAxgFznYUAR/iiipuZXV0iXqOwdfu19K9bnhRdkzsmr4ZJXrAtMBye1K0AACd61p47YyeC2jch1k8x0Zbg8cc6tmjhe7pc19JC1/BJPi4U+2gS9vfkku9XSKIInMLI6aPdpfIysUTdLzQ=="
+    ],
+    [
+     "token",
+     "f1fbd9f66b5ea215cf852a19ea65a02319bb0e3a64ad28b2bc00712f9fcc6308",
+     "7777777777777777777777777777777777777777777777777777777777777777",
+     "OdIBAugHXO8Z01JQoVcnWut3+u6QcQ5ASM/1yIZMmM83Qem/G0oC/emKe+KxNy/FnaVI22J44JrvE90kvtuOC4/WggE3/ySMj8MWsFle5YfAsk8m5mJnPOg3/4JD7ApFer3UyJU+tyqzDkOpqesg3QXbOORrplt5+WY8P6+dnFs6x3jX2JH4zybF3Um+9vmHHVMfFSsQr8VfjvWSnH5zSCJueUAWSBAKRg2IGgzrFQ0f8IftEXuYCbVdVKYBjBQCnWJDZ66g58S+1egrELsmst33Vikpn9JyiaoUFK2lZWgCSZ86DxhowPPN1Pr0T78ChlzZeoyDm1snlXDbM4WH3g=="
+    ],
+    [
+     "expiration",
+     "1797037200"
+    ]
+   ],
+   "created_at": 1789261200,
+   "report": null
+  },
+  {
+   "case": "a second before it expires",
+   "tags": [
+    [
+     "d",
+     "fips-exit-report:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    ],
+    [
+     "p",
+     "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+    ],
+    [
+     "t",
+     "fips-exit-report"
+    ],
+    [
+     "problem",
+     "not-served"
+    ],
+    [
+     "token",
+     "b1ca2af1dcd805734e03a11363a3b0a5988aabc1288b2c542df2c486f6c1dc64",
+     "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+     "hpw1BrSIZEqo6oRgxoNAzbaP5PyklznSPDBhBeZXHIpLIAHW953Fjn3cnAH+VJoAfqGjG28ze6+8+uYg4/bqFBxfB8QK0ZscnGUQoaxHm6moPQGaw662AoZgDf83syPJqpJ5u8JaiWi/vwqJ1QoaCflxpZ92ZiCOkZ4hpTRvxYoz8VmZOc+OXfI0iZU1dXd2Et/OsWvk3WAxgFznYUAR/iiipuZXV0iXqOwdfu19K9bnhRdkzsmr4ZJXrAtMBye1K0AACd61p47YyeC2jch1k8x0Zbg8cc6tmjhe7pc19JC1/BJPi4U+2gS9vfkku9XSKIInMLI6aPdpfIysUTdLzQ=="
+    ],
+    [
+     "token",
+     "f1fbd9f66b5ea215cf852a19ea65a02319bb0e3a64ad28b2bc00712f9fcc6308",
+     "7777777777777777777777777777777777777777777777777777777777777777",
+     "OdIBAugHXO8Z01JQoVcnWut3+u6QcQ5ASM/1yIZMmM83Qem/G0oC/emKe+KxNy/FnaVI22J44JrvE90kvtuOC4/WggE3/ySMj8MWsFle5YfAsk8m5mJnPOg3/4JD7ApFer3UyJU+tyqzDkOpqesg3QXbOORrplt5+WY8P6+dnFs6x3jX2JH4zybF3Um+9vmHHVMfFSsQr8VfjvWSnH5zSCJueUAWSBAKRg2IGgzrFQ0f8IftEXuYCbVdVKYBjBQCnWJDZ66g58S+1egrELsmst33Vikpn9JyiaoUFK2lZWgCSZ86DxhowPPN1Pr0T78ChlzZeoyDm1snlXDbM4WH3g=="
+    ],
+    [
+     "expiration",
+     "1797037201"
+    ]
+   ],
+   "created_at": 1789261201,
+   "report": {
+    "exit": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "problem": "not-served",
+    "tokens": [
+     {
+      "key": "b1ca2af1dcd805734e03a11363a3b0a5988aabc1288b2c542df2c486f6c1dc64",
+      "nonce": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "signature": "hpw1BrSIZEqo6oRgxoNAzbaP5PyklznSPDBhBeZXHIpLIAHW953Fjn3cnAH+VJoAfqGjG28ze6+8+uYg4/bqFBxfB8QK0ZscnGUQoaxHm6moPQGaw662AoZgDf83syPJqpJ5u8JaiWi/vwqJ1QoaCflxpZ92ZiCOkZ4hpTRvxYoz8VmZOc+OXfI0iZU1dXd2Et/OsWvk3WAxgFznYUAR/iiipuZXV0iXqOwdfu19K9bnhRdkzsmr4ZJXrAtMBye1K0AACd61p47YyeC2jch1k8x0Zbg8cc6tmjhe7pc19JC1/BJPi4U+2gS9vfkku9XSKIInMLI6aPdpfIysUTdLzQ=="
+     },
+     {
+      "key": "f1fbd9f66b5ea215cf852a19ea65a02319bb0e3a64ad28b2bc00712f9fcc6308",
+      "nonce": "7777777777777777777777777777777777777777777777777777777777777777",
+      "signature": "OdIBAugHXO8Z01JQoVcnWut3+u6QcQ5ASM/1yIZMmM83Qem/G0oC/emKe+KxNy/FnaVI22J44JrvE90kvtuOC4/WggE3/ySMj8MWsFle5YfAsk8m5mJnPOg3/4JD7ApFer3UyJU+tyqzDkOpqesg3QXbOORrplt5+WY8P6+dnFs6x3jX2JH4zybF3Um+9vmHHVMfFSsQr8VfjvWSnH5zSCJueUAWSBAKRg2IGgzrFQ0f8IftEXuYCbVdVKYBjBQCnWJDZ66g58S+1egrELsmst33Vikpn9JyiaoUFK2lZWgCSZ86DxhowPPN1Pr0T78ChlzZeoyDm1snlXDbM4WH3g=="
+     }
+    ]
+   }
   }
  ],
  "weight": [
@@ -2228,15 +2454,16 @@
  "names": {
   "secret": "3d17dfc40a935e4154e10ce025cf73c548f0843b276cc1e7d25d173c4b6c4ca8",
   "report": "f56e543cf9c7fd471cbb1bce3ab1ce3912f233c04262240b2dd2f7f36bd36db0",
+  "reporter": "0b6b886b279329bf983ebacf4d4f927b98c30ac699aa1e859d969f234a5ba3f8",
   "exit": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-  "digest": "fa01e0b9fe0e42bd140fec4429f2c19eb09327da30684e54d69351d411a842c5",
+  "digest": "8fd76aa4e2fb1f704c9e1ad8d35459736630d023596bf1d068e9482ddde455b1",
   "write": [
    {
     "case": "a name",
     "name": {
      "report": "f56e543cf9c7fd471cbb1bce3ab1ce3912f233c04262240b2dd2f7f36bd36db0",
      "exit": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-     "proof": "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+     "proof": "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
     },
     "tags": [
      [
@@ -2257,7 +2484,7 @@
      ],
      [
       "proof",
-      "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+      "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
      ]
     ]
    }
@@ -2284,13 +2511,13 @@
      ],
      [
       "proof",
-      "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+      "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
      ]
     ],
     "name": {
      "report": "f56e543cf9c7fd471cbb1bce3ab1ce3912f233c04262240b2dd2f7f36bd36db0",
      "exit": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-     "proof": "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+     "proof": "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
     }
    },
    {
@@ -2298,7 +2525,7 @@
     "tags": [
      [
       "proof",
-      "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+      "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
      ],
      [
       "t",
@@ -2320,7 +2547,7 @@
     "name": {
      "report": "f56e543cf9c7fd471cbb1bce3ab1ce3912f233c04262240b2dd2f7f36bd36db0",
      "exit": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-     "proof": "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+     "proof": "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
     }
    },
    {
@@ -2344,7 +2571,7 @@
      ],
      [
       "proof",
-      "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+      "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
      ]
     ],
     "name": null
@@ -2370,7 +2597,7 @@
      ],
      [
       "proof",
-      "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+      "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
      ]
     ],
     "name": null
@@ -2396,7 +2623,7 @@
      ],
      [
       "proof",
-      "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+      "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
      ]
     ],
     "name": null
@@ -2422,7 +2649,7 @@
      ],
      [
       "proof",
-      "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+      "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
      ]
     ],
     "name": null
@@ -2444,7 +2671,7 @@
      ],
      [
       "proof",
-      "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+      "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
      ]
     ],
     "name": null
@@ -2470,7 +2697,7 @@
      ],
      [
       "proof",
-      "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c8"
+      "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2e"
      ]
     ],
     "name": null
@@ -2496,7 +2723,7 @@
      ],
      [
       "proof",
-      "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+      "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
      ]
     ],
     "name": null
@@ -2522,7 +2749,7 @@
      ],
      [
       "proof",
-      "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a"
+      "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead"
      ],
      [
       "expiration",
@@ -2534,24 +2761,35 @@
   ],
   "proofs": [
    {
-    "case": "the report key's",
+    "case": "the report key's, for its reporter",
     "report": "f56e543cf9c7fd471cbb1bce3ab1ce3912f233c04262240b2dd2f7f36bd36db0",
+    "reporter": "0b6b886b279329bf983ebacf4d4f927b98c30ac699aa1e859d969f234a5ba3f8",
     "exit": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-    "proof": "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a",
+    "proof": "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead",
     "valid": true
    },
    {
     "case": "moved to another exit",
     "report": "f56e543cf9c7fd471cbb1bce3ab1ce3912f233c04262240b2dd2f7f36bd36db0",
+    "reporter": "0b6b886b279329bf983ebacf4d4f927b98c30ac699aa1e859d969f234a5ba3f8",
     "exit": "5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b",
-    "proof": "bfabc7b54c46947abc711cb5b97776681253913bf3199662587c7e555516d1147714b144ff8c4517378f54f009720c553f9daaa23bffaab0070879f84ea5c83a",
+    "proof": "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead",
+    "valid": false
+   },
+   {
+    "case": "copied by another reporter",
+    "report": "f56e543cf9c7fd471cbb1bce3ab1ce3912f233c04262240b2dd2f7f36bd36db0",
+    "reporter": "7bb211a5e21cfc517abf119f3360971d7217db17728ffa3547c982e693de473a",
+    "exit": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "proof": "ecc79cfbf89d83a158002157ab3dd40fcbfe9abb38df86096d028528c2ea0417954bb5dff4308090d0fb942218f31acdaf9f45b07b6874a62b46b466fc0d2ead",
     "valid": false
    },
    {
     "case": "by another key",
     "report": "f56e543cf9c7fd471cbb1bce3ab1ce3912f233c04262240b2dd2f7f36bd36db0",
+    "reporter": "0b6b886b279329bf983ebacf4d4f927b98c30ac699aa1e859d969f234a5ba3f8",
     "exit": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-    "proof": "ce28e47f3aa7e291ec6c65ee60320cd3809b65d832c1bd8a8685e926fc3e7ff4fe82f82eb9f5f473a24d3207051f804e69c6ebedb2bd8e61df304eedc00b75dc",
+    "proof": "fd3d7c76a21a5e172defb67999398f3d00ccff54688325a938e7e015ee03aeea6b8210ec3409df6dacdb8a95f39b64f6bd0d6ecbce3693dce7ef9404efa7f265",
     "valid": false
    }
   ]

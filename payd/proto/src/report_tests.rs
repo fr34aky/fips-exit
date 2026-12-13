@@ -46,6 +46,11 @@ fn number_of(value: &Value) -> u64 {
     value.as_u64().expect("a number")
 }
 
+/// When the vectors' reports are read.
+fn now() -> u64 {
+    number_of(&vectors()["now"])
+}
+
 #[test]
 fn a_report_is_written_as_the_vectors_say() {
     for case in vectors()["write"].as_array().unwrap() {
@@ -60,7 +65,7 @@ fn a_report_is_written_as_the_vectors_say() {
 fn a_report_is_read_as_the_vectors_say() {
     for case in vectors()["read"].as_array().unwrap() {
         let name = text(&case["case"]);
-        let read = Report::read(&tags_of(&case["tags"]), number_of(&case["created_at"]));
+        let read = Report::read(&tags_of(&case["tags"]), number_of(&case["created_at"]), now());
         let want = (!case["report"].is_null()).then(|| report_of(&case["report"]));
         assert_eq!(read, want, "{name}");
     }
@@ -72,7 +77,7 @@ fn what_a_report_carries_weighs_as_the_vectors_say() {
     let certified = [certificate()];
     for case in vectors["weight"].as_array().unwrap() {
         let name = text(&case["case"]);
-        let report = Report::read(&tags_of(&case["tags"]), 1797033600).expect(name);
+        let report = Report::read(&tags_of(&case["tags"]), 1797033600, now()).expect(name);
         let certificates: &[Certificate] = if case["certified"].as_bool().unwrap() { &certified } else { &[] };
         assert_eq!(report.weight(&bytes32(&case["author"]), certificates), number_of(&case["weight"]), "{name}");
     }
@@ -93,8 +98,9 @@ fn a_name_is_written_and_read_as_the_vectors_say() {
         let want = (!case["name"].is_null()).then(|| name_of(&case["name"]));
         assert_eq!(Name::read(&tags_of(&case["tags"])), want, "{}", text(&case["case"]));
     }
-    // What the proof signs, as hashlib computes it.
-    let digest = Name::digest(&bytes32(&names["report"]), &bytes32(&names["exit"]));
+    // What the proof signs, as hashlib computes it: the reporter's key and
+    // the exit's.
+    let digest = Name::digest(&bytes32(&names["reporter"]), &bytes32(&names["exit"]));
     assert_eq!(tokens::hex(&digest), text(&names["digest"]));
 }
 
@@ -115,11 +121,11 @@ fn a_report_is_one_of_each_report_key_and_exit_and_goes_after_90_days() {
 }
 
 #[test]
-fn a_token_is_counted_once_however_often_it_is_shown_across_reports_keys() {
+fn a_token_shown_twice_in_one_report_is_counted_once() {
     // A report shows a token once; one read from tags never holds it twice,
     // but one made in memory is weighed with each token once all the same.
     let vectors = vectors();
-    let mut report = Report::read(&tags_of(&vectors["weight"][0]["tags"]), 1797033600).unwrap();
+    let mut report = Report::read(&tags_of(&vectors["weight"][0]["tags"]), 1797033600, now()).unwrap();
     report.tokens.push(report.tokens[0].clone());
     assert_eq!(report.weight(&bytes32(&vectors["author"]), &[certificate()]), 100);
     assert_eq!(report.tags(1797033600), None, "and it is not written");
@@ -133,7 +139,7 @@ fn a_names_proof_checks_as_the_vectors_say() {
         let name = text(&case["case"]);
         let report = secp256k1::XOnlyPublicKey::from_slice(&bytes32(&case["report"])).expect(name);
         let proof = secp256k1::schnorr::Signature::from_slice(&hex64(text(&case["proof"])).unwrap()).expect(name);
-        let digest = Name::digest(&bytes32(&case["report"]), &bytes32(&case["exit"]));
+        let digest = Name::digest(&bytes32(&case["reporter"]), &bytes32(&case["exit"]));
         let checks = secp.verify_schnorr(&proof, &secp256k1::Message::from_digest(digest), &report).is_ok();
         assert_eq!(checks, case["valid"].as_bool().unwrap(), "{name}");
     }

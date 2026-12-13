@@ -173,7 +173,9 @@ pub fn from_base64(text: &str) -> Option<Vec<u8>> {
 }
 
 /// 32 random bytes, from where blinding takes its randomness: a token's
-/// nonce, or a report key's secret.
+/// nonce, or a report key's secret. As a secret, whoever makes the key
+/// draws again where secp256k1 refuses it (zero, or not below the curve's
+/// order: once in some 2^128 draws).
 pub fn random() -> [u8; 32] {
     let mut bytes = [0u8; 32];
     blind_rsa_signatures::reexports::rand::fill(&mut bytes);

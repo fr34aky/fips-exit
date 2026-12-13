@@ -30,9 +30,10 @@
 //! ["proof", <a BIP-340 signature by the report key of `Name::digest`, hex>]
 //! ```
 //!
-//! Its content is empty. The proof can be made only by whoever holds the
-//! report key, and names one exit: a name cannot be moved to another
-//! report, nor to another exit.
+//! Its content is empty. The proof is the report key's signature of the
+//! reporter's key (the name's author) and the exit's key: only whoever
+//! holds the report key can put a name to the report, the name cannot be
+//! taken by another reporter, and it cannot be moved to another exit.
 //!
 //! This module writes and reads the tags. The events' signatures and a
 //! name's proof are checked by the programs that have secp256k1, and the
@@ -41,8 +42,8 @@
 
 use blind_rsa_signatures::reexports::hmac_sha256::Hash as Sha256;
 
-use crate::number;
 use crate::tokens::{self, Certificate, DENOMINATIONS, MAX_TOKENS, SIZE};
+use crate::{MAX_SKEW_SECS, number};
 
 /// The `t` tag of every report, for a carrier to ask for all of them.
 pub const REPORT_T: &str = "fips-exit-report";
@@ -151,13 +152,18 @@ impl Report {
         Some(tags)
     }
 
-    /// The report in a kind 30078 event's `tags`, dated `created_at`: each
-    /// tag of [`Report::tags`] once, in any order, the tokens as many as
-    /// it takes; nothing else. None for anything else: an expiration not
-    /// its date's, a `d` not its exit's, a word it does not know, a token
-    /// not written as one or shown twice. The caller has checked the
-    /// event's kind, its signature and its empty content.
-    pub fn read(tags: &[Vec<String>], created_at: u64) -> Option<Report> {
+    /// The report in a kind 30078 event's `tags`, dated `created_at`, as
+    /// read at `now`: each tag of [`Report::tags`] once, in any order, the
+    /// tokens as many as it takes; nothing else. None for anything else: a
+    /// report dated more than [`MAX_SKEW_SECS`] ahead (one dated far ahead
+    /// would never go, and nothing could replace it), one expired, an
+    /// expiration not its date's, a `d` not its exit's, a word it does not
+    /// know, a token not written as one or shown twice. The caller has
+    /// checked the event's kind, its signature and its empty content.
+    pub fn read(tags: &[Vec<String>], created_at: u64, now: u64) -> Option<Report> {
+        if created_at > now.saturating_add(MAX_SKEW_SECS) {
+            return None;
+        }
         let (mut d, mut p, mut t, mut problem, mut expires) = (None, None, None, None, None);
         let mut shown = Vec::new();
         for tag in tags {
@@ -174,7 +180,7 @@ impl Report {
             }
         }
         let report = Report { exit: p?, problem: problem?, tokens: shown };
-        let dated = t.is_some() && expires? == expiration(created_at)?;
+        let dated = t.is_some() && expires? == expiration(created_at)? && expires? > now;
         (dated && d? == Report::d_tag(&report.exit) && report.holds()).then_some(report)
     }
 
@@ -218,7 +224,7 @@ pub fn day_of(unix: u64) -> u64 {
 }
 
 /// A reporter's name to a report: the report key, the exit, and the proof
-/// that the report key signed them.
+/// that the report key signed the reporter's key and the exit's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Name {
     pub report: [u8; 32],
@@ -228,11 +234,12 @@ pub struct Name {
 
 impl Name {
     /// What the proof is the report key's BIP-340 signature of: the SHA-256
-    /// of [`PROOF_PREFIX`], the report key and the exit's key.
-    pub fn digest(report: &[u8; 32], exit: &[u8; 32]) -> [u8; 32] {
+    /// of [`PROOF_PREFIX`], the reporter's key (the author of the name) and
+    /// the exit's key.
+    pub fn digest(reporter: &[u8; 32], exit: &[u8; 32]) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(PROOF_PREFIX);
-        hash.update(report);
+        hash.update(reporter);
         hash.update(exit);
         hash.finalize()
     }
@@ -261,8 +268,9 @@ impl Name {
     /// The name in a kind 30078 event's `tags`: each tag of [`Name::tags`]
     /// once, in any order, and nothing else; None where its `d` and `a` are
     /// not of one report key and its exit. Its proof is the caller's to
-    /// check (BIP-340, of [`Name::digest`] by `report`), as are the event's
-    /// kind, signature and empty content.
+    /// check: BIP-340, by `report`, of [`Name::digest`] of the event's
+    /// author and `exit`. So are the event's kind, signature and empty
+    /// content.
     pub fn read(tags: &[Vec<String>]) -> Option<Name> {
         let (mut d, mut p, mut t, mut a, mut proof) = (None, None, None, None, None);
         for tag in tags {

@@ -1043,15 +1043,19 @@ advert's other work.
   BIP-340, in Python of its own. What the relay holds it asks strfry
   (`strfry scan`, in its container; `RELAY_STRFRY` names another command),
   which is what strfry has whatever brought it, sync and import among
-  them: the keys of every certificate of the last four periods, read every
-  ten minutes, and again where none of a report's tokens is of a key it
-  knows, but at most every 30 seconds; and, for a name, its report. The
-  certificates and reports it took itself it remembers as well, as strfry
-  writes what it takes a moment later, and asks the policy about the next
-  event from the same thread (its Writer): a report sent right after its
-  certificate, or a name after its report, checks without a scan. At most
-  120 scans a minute: past that, a report or name that needs one is
-  refused as *cannot look up … now: try again later*. Besides the shape,
+  them: the keys of the certificates of the last four periods of a
+  report's exit, that exit's alone (an index lookup, some 25 ms), kept ten
+  minutes and read again sooner where none of a report's tokens is of a
+  key it knows, but not within five seconds; and, for a name, its report.
+  The certificates it took itself count for a minute as well, and the
+  reports it took for as long as it runs: strfry writes what it takes a
+  moment later, and asks the policy about the next event from the same
+  thread (its Writer), so a report sent right after its certificate, or a
+  name after its report, checks without a scan. At most 120 scans a minute
+  for reports and as many for names, apart, so that a stranger's names
+  cost no report its check: past that, a report or name that needs one is
+  refused as *cannot look up … now: try again later*. 10,000 exits' keys
+  are remembered at most. Besides the shape,
   a name dated more than ten minutes ahead is refused, as other events
   are. Two bounds, counted in memory since the policy started, as the
   certificates' three key sets: 1000 report keys' reports of one exit a
@@ -1072,11 +1076,14 @@ advert's other work.
   reports of an exit the newest, and keeps the reports one of whose tokens
   checks against a certificate of the last four periods, the names whose
   proof holds and whose report it keeps, and the certificates those need.
-  Then for each relay on the mesh, with one connection for each step: which
-  of the reports it has (by id, 100 a request), the certificates it lacks
-  of the reports it lacks (the newest 500 of those), those reports, and the
-  names it lacks of the reports it has now. Each batch goes at once and its
-  answers are counted; a refusal is said with its reason. What it found
+  Then for each relay on the mesh, with one connection for each step: what
+  it has at the reports' addresses (author and `d`, 100 a request: a
+  report it has a newer version of is not sent, where by id it would be
+  sent and refused every run), the certificates it lacks of the reports it
+  lacks (the newest 500 of those), those reports, and the names it lacks,
+  by address again, of the reports it has now. Each batch goes at once and
+  its answers are counted; a refusal is said with its reason. A public
+  relay that fails after its first pages leaves what they brought. What it found
   and gave each relay is kept in the advert's state, as `reports`. BIP-340
   in `fips-exit` was moved to Jacobian coordinates for this: a check took
   some 90 ms in Python, now some 2 ms, held to BIP-340's own test vectors.

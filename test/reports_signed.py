@@ -116,7 +116,7 @@ def report(x, report_secret, exit, created_at, key=None, problem="not-served", t
     key = token_key() if key is None else key
     author = x.schnorr_pubkey(report_secret).hex()
     tags = [["d", f"fips-exit-report:{exit}"], ["p", exit], ["t", "fips-exit-report"], ["problem", problem]]
-    for at in range(tokens):
+    for _ in range(tokens):
         n = nonce or os.urandom(32).hex()
         signature = token(key, message(exit, signed_for or author, n))
         tags.append(["token", hashlib.sha256(key[0]).hexdigest(), n, base64.b64encode(signature).decode()])

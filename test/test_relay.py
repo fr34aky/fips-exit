@@ -293,9 +293,9 @@ class Reports(Policy):
         self.day = self.now - self.now % 86400
         self.period = self.now // PERIOD
         self.certificate = signed.certificate(x, self.EXIT_SECRET, self.period)
-        for table in (policy._keys, policy._taken, policy._reporters, policy._reports, policy._names, policy._scans):
+        for table in (policy._keys, policy._taken, policy._reporters, policy._reports, policy._names,
+                      *policy._scans.values()):
             table.clear()
-        policy._keys_read, policy._keys_ever = None, False
 
     def secret(self, n):
         return bytes(30) + bytes([2, n])
@@ -373,7 +373,7 @@ class Reports(Policy):
         return policy.decide({"type": "new", "event": event, "sourceType": "IP6"}, now or self.now)
 
     def test_report_keys_of_one_exit_a_day_and_names_to_one_report_are_bounded(self):
-        held = lambda question: [self.certificate] if question.get("#t") else []
+        held = lambda question, of: [self.certificate] if question.get("#t") else []
         with unittest.mock.patch.object(policy, "held", held), unittest.mock.patch.object(policy, "REPORTERS_A_DAY", 2), \
                 unittest.mock.patch.object(policy, "NAMES_A_REPORT", 2):
             verdicts = [self.decide(self.report(n))[0] for n in (1, 2, 3)]
@@ -387,29 +387,45 @@ class Reports(Policy):
             self.assertEqual([self.decide(name)[0] for name in names], ["accept", "accept", "reject"])
             self.assertEqual(self.decide(names[0])[0], "accept")
 
-    def test_the_certificates_keys_are_read_from_strfry_only_now_and_then(self):
+    def test_an_exits_certificates_are_read_from_strfry_only_now_and_then(self):
         asked = []
-        held = lambda question: asked.append(question) or [self.certificate]
+        other_secret = bytes(31) + b"\x0b"
+        other = signed.certificate(x, other_secret, self.period)
+        held = lambda question, of: asked.append((question["authors"], of)) or \
+            [e for e in (self.certificate, other) if e["pubkey"] in question["authors"]]
         clock = [1000.0]
         with unittest.mock.patch.object(policy.time, "monotonic", lambda: clock[0]), \
                 unittest.mock.patch.object(policy, "held", held):
             self.assertEqual(self.decide(self.report(1))[0], "accept")
             self.assertEqual(self.decide(self.report(2))[0], "accept")
-            self.assertEqual(len(asked), 1)
+            self.assertEqual(asked, [([self.EXIT], "reports")], "one exit's, once")
+            # Another exit's: its own.
+            self.assertEqual(self.decide(signed.report(x, self.secret(3), other["pubkey"], self.day))[0], "accept")
+            self.assertEqual(len(asked), 2)
             # A key it does not know: asked again, but not twice in KEYS_SOONEST.
-            stranger = self.report(3, key=signed.token_key(2))
+            stranger = self.report(4, key=signed.token_key(2))
             clock[0] += policy.KEYS_SOONEST
             self.assertEqual(self.decide(stranger)[0], "reject")
             self.assertEqual(self.decide(stranger)[0], "reject")
-            self.assertEqual(len(asked), 2)
-            clock[0] += policy.KEYS_AGAIN
-            self.assertEqual(self.decide(self.report(4))[0], "accept")
             self.assertEqual(len(asked), 3)
+            clock[0] += policy.KEYS_AGAIN
+            self.assertEqual(self.decide(self.report(5))[0], "accept")
+            self.assertEqual(len(asked), 4)
 
-    def test_strfry_is_asked_so_many_times_a_minute_at_most(self):
+    def test_a_certificate_taken_here_counts_only_until_strfry_has_written_it(self):
+        clock = [1000.0]
+        with unittest.mock.patch.object(policy.time, "monotonic", lambda: clock[0]), \
+                unittest.mock.patch.object(policy, "held", lambda question, of: []):
+            self.assertEqual(self.decide(self.certificate)[0], "accept")
+            self.assertEqual(self.decide(self.report(1))[0], "accept")
+            clock[0] += policy.WRITTEN
+            self.assertEqual(self.decide(self.report(2))[0], "reject", "strfry no longer has it")
+
+    def test_strfry_is_asked_so_many_times_a_minute_at_most_for_reports_and_for_names_each(self):
         with unittest.mock.patch.object(policy, "SCANS_A_MINUTE", 2), \
                 unittest.mock.patch.object(policy, "STRFRY", [sys.executable, "-c", "print('{}')"]):
-            self.assertEqual([policy.held({}), policy.held({}), policy.held({})], [[{}], [{}], None])
+            self.assertEqual([policy.held({}, "names") for _ in range(3)], [[{}], [{}], None])
+            self.assertEqual(policy.held({}, "reports"), [{}], "names cost reports nothing")
 
 
 class Prune(unittest.TestCase):

@@ -53,10 +53,11 @@ The checks are fips-exit's own (payd/proto: `Advert::read`, `operator`,
 `tokens`, `report`), as loose as a client's where a client would cut
 instead of refuse; strfry has checked each event's id and signature before
 it gets here. What this relay holds, a report's certificates and a name's
-report, it asks strfry (`strfry scan`, RELAY_STRFRY): the certificates'
-keys every ten minutes, or when a report's are not among them, at most
-twice a minute; a report, for a name to a report not taken here since the
-policy started.
+report, it asks strfry (`strfry scan`, RELAY_STRFRY), at most 120 times a
+minute for reports and as many for names: an exit's certificates' keys,
+again after ten minutes, or sooner, but not within five seconds, where a
+report's are not among them; a report, for a name to a report not taken
+here since the policy started.
 """
 
 import base64
@@ -80,7 +81,7 @@ OWN_SOURCES = {"Import", "Stream", "Sync"}
 # where strfry runs this.
 STRFRY = shlex.split(os.environ.get("RELAY_STRFRY", "/app/strfry"))
 SCAN_WAIT = 10              # seconds a scan may take
-SCANS_A_MINUTE = 120        # at most, for each policy strfry runs
+SCANS_A_MINUTE = 120        # at most, for reports and for names each, in each policy strfry runs
 
 # Written by prune-operator-lists: a line for each list it deleted,
 # "<author> <created_at> <id>". Beside this file: `start` mounts the folder
@@ -128,17 +129,17 @@ PROOF_PREFIX = b"fips-exit-named-v1"
 TOKEN_SIZE = 256
 REPORTERS_A_DAY = 1000      # report keys whose reports of one exit are taken in a day
 NAMES_A_REPORT = 3
-KEYS_AGAIN = 600            # the certificates' keys read from strfry again this often, in seconds,
-KEYS_SOONEST = 30           # and sooner where a report's are not among them, but not this soon
+KEYS_AGAIN = 600            # an exit's certificates' keys read from strfry again this often, in seconds,
+KEYS_SOONEST = 5            # and sooner where a report's are not among them, but not this soon
+WRITTEN = 60                # strfry has written what this took by then, in seconds
 REMEMBERED = 100_000        # reports and names remembered at most, then forgotten
-_keys = {}                  # exit: {key id: (sat, modulus)}, of the certificates strfry held when read
-_keys_read = None           # when (time.monotonic) they were read, or last tried
-_keys_ever = False          # whether they ever were
-_taken = {}                 # exit: {key id: ((sat, modulus), period)}, of the certificates taken since
+EXITS_REMEMBERED = 10_000   # exits whose keys are remembered at most, then forgotten
+_keys = {}                  # exit: (when read, {key id: (sat, modulus)}), of the certificates strfry held
+_taken = {}                 # exit: (when taken, {key id: (sat, modulus)}), of the certificates taken here
 _reporters = {}             # (exit, day): the report keys whose reports of it were taken that day
 _reports = {}               # (report key, exit): of the reports taken
 _names = {}                 # report key: the authors of the names to its reports taken
-_scans = []                 # when (time.monotonic) each scan of the last minute was
+_scans = {"reports": [], "names": []}  # when (time.monotonic) each scan of the last minute was
 
 
 def newer(a, b):
@@ -325,22 +326,27 @@ def certificate(event, now):
     if d not in taken and len(taken) >= SETS_A_PERIOD:
         return f"from one key, {SETS_A_PERIOD} certificates of a period at most"
     taken.add(d)
-    # Its keys, for the reports that come with it: strfry is asked for
-    # them only now and then.
-    for key, value in certificate_keys(read[1]).items():
-        _taken.setdefault(event["pubkey"], {})[key] = (value, period)
+    # Its keys, for the reports that come with it before strfry has written
+    # it, which a scan would not find yet.
+    at = time.monotonic()
+    for exit in [exit for exit, (when, _) in _taken.items() if when <= at - WRITTEN]:
+        del _taken[exit]
+    keys = {**_taken[event["pubkey"]][1]} if event["pubkey"] in _taken else {}
+    _taken[event["pubkey"]] = (at, {**keys, **certificate_keys(read[1])})
     return None
 
 
-def held(question):
+def held(question, of):
     """The events strfry holds of `question` (a filter), as its `scan` says;
     None where it does not say, or this has asked SCANS_A_MINUTE times in
-    the last minute."""
+    the last minute `of` reports, or of names: a stranger's names, however
+    many, cost no report its check."""
     now = time.monotonic()
-    _scans[:] = [at for at in _scans if at > now - 60]
-    if len(_scans) >= SCANS_A_MINUTE:
+    scans = _scans[of]
+    scans[:] = [at for at in scans if at > now - 60]
+    if len(scans) >= SCANS_A_MINUTE:
         return None
-    _scans.append(now)
+    scans.append(now)
     try:
         done = subprocess.run(STRFRY + ["scan", json.dumps(question, separators=(",", ":"))], capture_output=True,
                               text=True, timeout=SCAN_WAIT, check=True, stdin=subprocess.DEVNULL)
@@ -364,47 +370,45 @@ def certificate_keys(ders):
             for sat, der in zip(DENOMINATIONS, ders)}
 
 
-def read_keys(now):
-    """Read the keys of the certificates strfry holds, of the periods kept,
-    into _keys. Whether strfry said."""
-    global _keys, _keys_read, _keys_ever
-    _keys_read = time.monotonic()
-    events = held({"kinds": [KIND], "#t": [TOKENS]})
+def read_keys(exit, now):
+    """The keys of the certificates of `exit` strfry holds, of the periods
+    kept, {key id: (sat, modulus)}; None where strfry does not say."""
+    events = held({"kinds": [KIND], "authors": [exit], "#t": [TOKENS]}, "reports")
     if events is None:
-        return False
+        return None
     keys = {}
     for event in events:
         try:
             read = certificate_read(event["tags"], event["created_at"])
-            if (read is None or event["kind"] != KIND or event.get("content") != "" or not HEX64.fullmatch(event["pubkey"])
+            if (read is None or event["pubkey"] != exit or event["kind"] != KIND or event.get("content") != ""
                     or read[0] <= now // PERIOD - PERIODS_KEPT):
                 continue
         except (KeyError, TypeError):
             continue
-        keys.setdefault(event["pubkey"], {}).update(certificate_keys(read[1]))
-    _keys, _keys_ever = keys, True
-    for exit in list(_taken):
-        _taken[exit] = {key: kept for key, kept in _taken[exit].items() if kept[1] > now // PERIOD - PERIODS_KEPT}
-    return True
+        keys.update(certificate_keys(read[1]))
+    return keys
 
 
 def exit_keys(exit, wanted, now):
     """The token keys of the certificates of `exit` this relay keeps, {key
-    id: (sat, modulus)}, read again where they are old, or lack every key
-    of `wanted` and were not read just now; None where they never were read
-    and strfry does not say."""
-    def known():
-        taken = {key: value for key, (value, period) in _taken.get(exit, {}).items()
-                 if period > now // PERIOD - PERIODS_KEPT}
-        return {**_keys.get(exit, {}), **taken}
-    keys = known()
-    since = None if _keys_read is None else time.monotonic() - _keys_read
-    if since is None or since >= KEYS_AGAIN or (not wanted & set(keys) and since >= KEYS_SOONEST):
-        if read_keys(now):
-            keys = known()
-        elif not _keys_ever and not wanted & set(keys):
+    id: (sat, modulus)}: those read from strfry, again where they are old,
+    or lack every key of `wanted` and were not read just now, and those of
+    the certificates taken here a moment ago. None where they were never
+    read and strfry does not say."""
+    at = time.monotonic()
+    taken = _taken[exit][1] if exit in _taken and _taken[exit][0] > at - WRITTEN else {}
+    when, keys = _keys.get(exit, (None, {}))
+    if (when is None or at - when >= KEYS_AGAIN
+            or (not wanted & (set(keys) | set(taken)) and at - when >= KEYS_SOONEST)):
+        read = read_keys(exit, now)
+        if read is not None:
+            if exit not in _keys and len(_keys) >= EXITS_REMEMBERED:
+                _keys.clear()
+            _keys[exit] = (at, read)
+            when, keys = at, read
+        elif when is None and not wanted & set(taken):
             return None
-    return keys
+    return {**keys, **taken}
 
 
 def report_read(tags, created_at, now):
@@ -641,7 +645,7 @@ def report_held(report, exit, now):
     does not say."""
     if (report, exit) in _reports:
         return True
-    events = held({"kinds": [KIND], "authors": [report], "#d": [f"{REPORT}:{exit}"]})
+    events = held({"kinds": [KIND], "authors": [report], "#d": [f"{REPORT}:{exit}"]}, "names")
     if events is None:
         return None
     for event in events:

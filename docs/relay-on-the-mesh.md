@@ -180,7 +180,7 @@ pruned lists' record and `authors` stay as they are.
 - *this relay cannot look up its certificates now* (or *the report*), in
   what it answers a report or a name: the policy could not run `strfry
   scan` (`write policy: strfry scan: …` in the log says why), or asked it
-  120 times in the last minute. Where strfry is not `/app/strfry` with its
+  120 times in the last minute for reports, or for names. Where strfry is not `/app/strfry` with its
   config found by default, set `RELAY_STRFRY` (*What it takes*).
 - Another node's `curl` waits and gives up: the firewall (step 2).
 - What strfry holds is in `/opt/fips-relay/db`. To start it empty:

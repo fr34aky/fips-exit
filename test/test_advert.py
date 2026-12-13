@@ -2070,6 +2070,41 @@ class Carry(unittest.TestCase):
         untils = [question.get("until") for question in self.public.asked if question.get("#t") == ["fips-exit-report"]]
         self.assertEqual(untils[:2], [None, self.day - 2 * 86400])
 
+    def test_a_relay_that_stops_after_its_first_pages_keeps_what_they_brought(self):
+        reports = [signed.report(x, self.secret(n), self.EXIT, self.day - n * 86400) for n in range(1, 4)]
+        self.public.held = [self.certificate] + reports
+        real, pages = x.fetch, []
+
+        def fetch(question, url, most=20):
+            if question.get("#t") == ["fips-exit-report"]:
+                pages.append(question)
+                if len(pages) > 1:
+                    raise x.AdvertError("the relay would not say: rate-limited")
+            return real(question, url, most=min(most, 2))
+
+        with unittest.mock.patch.object(x, "fetch", fetch):
+            found, said = self.carry()
+        self.assertEqual(found["found"]["reports"], 2)
+        self.assertEqual(found["asked"][self.public.url], "asked")
+        self.assertEqual(self.sent()[1:], [reports[0]["id"], reports[1]["id"]])
+
+    def test_a_relay_on_the_mesh_that_has_a_newer_version_is_not_sent_the_older_and_gets_its_names(self):
+        older = signed.report(x, self.secret(1), self.EXIT, self.day - 86400)
+        newer = signed.report(x, self.secret(1), self.EXIT, self.day, problem="broken")
+        name = signed.name(x, self.secret(2), self.secret(1), self.EXIT, self.now - 60)
+        self.public.held = [self.certificate, older, name]
+        self.mesh.held = [self.certificate, newer]
+        found, said = self.carry()
+        self.assertEqual(self.sent(), [name["id"]])
+        self.assertEqual(found["relays"][self.mesh.url], {"reports": 0, "names": 1, "certificates": 0, "refused": 0})
+        # A newer name than the public relays have, likewise.
+        self.mesh.sent.clear()
+        self.mesh.held[-1:] = []
+        renamed = signed.name(x, self.secret(2), self.secret(1), self.EXIT, self.now)
+        self.mesh.held += [newer, renamed]
+        self.carry()
+        self.assertEqual(self.sent(), [])
+
     def test_an_advert_run_carries_only_between_relays_on_the_mesh_and_public_ones(self):
         state = {"reports": None}
         calls = []

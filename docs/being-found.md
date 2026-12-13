@@ -55,8 +55,8 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   newest list too: its name, note, date and exits, whether it names this
   exit, and what each relay had or was given. The certificates of the
   token keys too (below): which the run signed, why it signed none, and
-  what each relay had or was given. fips-ui shows it. `advert show` keeps
-  nothing.
+  what each relay had or was given; and the buyers' reports it carried
+  (below), as `reports`. fips-ui shows it. `advert show` keeps nothing.
 - **Each run signs the certificate of the token keys** for the current
   30-day period, and for the next once its keys are made a week ahead
   ([Reputation](reputation.md), *The certificate*): an event by the exit's
@@ -72,6 +72,18 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   certificate without keys where it has one with keys: either would show
   buyers a second key set for the period, *changed its token keys*. So
   does `fips-exit token-keys renew`, which is what it is.
+- **Each run carries buyers' reports** of every exit to the relays on the
+  mesh in `ADVERT_RELAYS`, from the public ones there (`default` has
+  both): a buyer sends a report of a problem with an exit to public relays
+  alone, and a phone on the mesh alone asks only the relay on the mesh
+  ([Reputation](reputation.md), *Reports on the relay on the mesh*). It
+  asks the public relays for the reports of the last 30 days, checks
+  each as the relay on the mesh does (signed by its report key, and a
+  token of it signed by a key of a certificate of its exit), and gives
+  the relay on the mesh those it lacks, at most 500 a run, the newest
+  first, with the certificates they need and the names put to them. It
+  cannot make a report, nor change one. Nothing is carried where
+  `ADVERT_RELAYS` has no relay on the mesh, or no public one.
 - The advert says that this npub is an exit, the name and the note, the
   country, and `allow-list`: that it serves whom its operator put on its
   list. An exit that sells (`ACCESS=paid`, its payment service running, a

@@ -4,7 +4,9 @@ whose author no current exit advert there names, and notes each one it
 deletes in PRUNED, which write-policy.py reads: no older list of that author
 is taken again (docs/relay-on-the-mesh.md). And every exit's certificate of
 its token keys of a period older than the last four, which write-policy.py
-takes no more either: nothing is noted of those.
+takes no more either; every buyer's report past its expiration, where strfry
+has not deleted it yet; and every name put to a report the relay no longer
+has. Nothing is noted of those.
 
 An advert is current when it was published in the last day and its
 expiration is still ahead: an exit publishes one every hour, valid for three,
@@ -36,6 +38,9 @@ PERIOD = 2_592_000
 PERIODS_KEPT = 4
 # Deleted in batches of this many ids, so that no command line grows long.
 BATCH = 500
+# Buyers' reports, and the names put to them (write-policy.py).
+REPORT = "fips-exit-report"
+NAMED = "fips-exit-named"
 
 
 def scan(d=None, t=None):
@@ -76,6 +81,29 @@ def certificates(now):
         print(f"pruned {len(old)} certificate(s) of token keys", file=sys.stderr)
 
 
+def reports_and_names(now):
+    """Delete the reports whose expiration has passed, and the names to a
+    report this relay does not have."""
+    held, gone = set(), []
+    for event in scan(t=REPORT):
+        d = value(event, "d") or ""
+        if not d.startswith(REPORT + ":"):
+            continue  # not a report: whatever else the host's own keys keep under that `t` stays
+        expires = value(event, "expiration") or ""
+        if re.fullmatch(r"[0-9]{1,20}", expires) and int(expires) <= now:
+            gone.append(event)
+        else:
+            held.add((event["pubkey"], d))
+    expired = len(gone)
+    for event in scan(t=NAMED):
+        d = value(event, "d") or ""
+        if d.startswith(NAMED + ":") and (d[len(NAMED) + 1:], f"{REPORT}:{value(event, 'p')}") not in held:
+            gone.append(event)
+    if gone:
+        delete(gone)
+        print(f"pruned {expired} expired report(s) and {len(gone) - expired} name(s) to no report", file=sys.stderr)
+
+
 def operator_lists(now):
     """Delete the operators' lists that no current advert names, and note
     them in PRUNED."""
@@ -102,11 +130,10 @@ def operator_lists(now):
 
 
 def main():
-    """Each of the two, whatever the other does; a failure of either is the
-    run's."""
+    """Each step, whatever the others do; a failure of any is the run's."""
     now = int(time.time())
     failed = False
-    for step in (operator_lists, certificates):
+    for step in (operator_lists, certificates, reports_and_names):
         try:
             step(now)
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as e:

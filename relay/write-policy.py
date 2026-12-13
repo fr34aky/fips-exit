@@ -26,6 +26,23 @@ exits and clients need, and nothing else from strangers:
   sets of a period from one key, since the policy started: an exit has one,
   or none and then one, and the `d` of each is its own, so that one key
   could otherwise fill the relay with certificates kept for months.
+- A buyer's report of a problem with an exit (docs/reputation.md, *The
+  report*): kind 30078, `d` = `fips-exit-report:<exit>`, from any key (the
+  report key of a purchase); its content empty, at most 56 tags and 32 KiB
+  of them, exactly as payd/proto's `Report::read` reads one (one to 50
+  tokens, an expiration 90 days after its date and still ahead, not dated
+  more than ten minutes ahead), and at least one of its tokens a signature
+  of that report key and exit by a token key of a certificate of that exit
+  this relay keeps. At most 1000 report keys' reports of one exit a day,
+  since the policy started: only an exit can make tokens of its own keys
+  without paying, and it could otherwise fill the relay with reports of
+  itself.
+- A name put to a report (*A name to a report*): kind 30078, `d` =
+  `fips-exit-named:<report key>`, from any key (the reporter's); its
+  content empty, exactly as payd/proto's `Name::read` reads one, not dated
+  more than ten minutes ahead, its proof the report key's signature of its
+  author and its exit, and that report on this relay. At most three names
+  to one report, since the policy started.
 
 Besides those, what the host chooses: every event of the keys in the file
 `authors` beside this one (hex, one a line), and what strfry itself brings
@@ -33,9 +50,14 @@ in (`strfry import`, `stream`, `router` and `sync`). Everything else is
 refused, with a reason.
 
 The checks are fips-exit's own (payd/proto: `Advert::read`, `operator`,
-`tokens`), as loose as a client's where a client would cut instead of
-refuse; strfry has checked each event's id and signature before it gets
-here.
+`tokens`, `report`), as loose as a client's where a client would cut
+instead of refuse; strfry has checked each event's id and signature before
+it gets here. What this relay holds, a report's certificates and a name's
+report, it asks strfry (`strfry scan`, RELAY_STRFRY), at most 120 times a
+minute for reports and as many for names: an exit's certificates' keys,
+again after ten minutes, or sooner, but not within five seconds, where a
+report's are not among them; a report, for a name to a report not taken
+here since the policy started.
 """
 
 import base64
@@ -43,6 +65,8 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 import time
 
@@ -52,6 +76,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 AUTHORS = os.environ.get("RELAY_AUTHORS", os.path.join(HERE, "authors"))
 # What strfry brings in itself, on the host's command, rather than a client.
 OWN_SOURCES = {"Import", "Stream", "Sync"}
+
+# How this asks strfry what it holds: its `scan`, in strfry's own container,
+# where strfry runs this.
+STRFRY = shlex.split(os.environ.get("RELAY_STRFRY", "/app/strfry"))
+SCAN_WAIT = 10              # seconds a scan may take
+SCANS_A_MINUTE = 120        # at most, for reports and for names each, in each policy strfry runs
 
 # Written by prune-operator-lists: a line for each list it deleted,
 # "<author> <created_at> <id>". Beside this file: `start` mounts the folder
@@ -86,6 +116,30 @@ KEY_LEN = len(KEY_HEAD) + 256 + len(KEY_TAIL)
 SETS_A_PERIOD = 3
 _sets = {}                  # (author, period): the `d` of each certificate taken
 _sets_now = None            # the period in which the old periods' were last let go
+
+# A buyer's report, and the name put to one, as payd/proto/src/report.rs
+# writes them; payd/proto/vectors/reports.json holds this to them.
+REPORT = "fips-exit-report"
+NAMED = "fips-exit-named"
+REPORT_LIFETIME = 90 * 86400
+REPORT_TOKENS = 50
+PROBLEMS = ("unreachable", "not-served", "broken", "advert-wrong")
+TOKEN_PREFIX = b"fips-exit-token-v1"
+PROOF_PREFIX = b"fips-exit-named-v1"
+TOKEN_SIZE = 256
+REPORTERS_A_DAY = 1000      # report keys whose reports of one exit are taken in a day
+NAMES_A_REPORT = 3
+KEYS_AGAIN = 600            # an exit's certificates' keys read from strfry again this often, in seconds,
+KEYS_SOONEST = 5            # and sooner where a report's are not among them, but not this soon
+WRITTEN = 60                # strfry has written what this took by then, in seconds
+REMEMBERED = 100_000        # reports and names remembered at most, then forgotten
+EXITS_REMEMBERED = 10_000   # exits whose keys are remembered at most, then forgotten
+_keys = {}                  # exit: (when read, {key id: (sat, modulus)}), of the certificates strfry held
+_taken = {}                 # exit: (when taken, {key id: (sat, modulus)}), of the certificates taken here
+_reporters = {}             # (exit, day): the report keys whose reports of it were taken that day
+_reports = {}               # (report key, exit): of the reports taken
+_names = {}                 # report key: the authors of the names to its reports taken
+_scans = {"reports": [], "names": []}  # when (time.monotonic) each scan of the last minute was
 
 
 def newer(a, b):
@@ -272,6 +326,361 @@ def certificate(event, now):
     if d not in taken and len(taken) >= SETS_A_PERIOD:
         return f"from one key, {SETS_A_PERIOD} certificates of a period at most"
     taken.add(d)
+    # Its keys, for the reports that come with it before strfry has written
+    # it, which a scan would not find yet.
+    at = time.monotonic()
+    for exit in [exit for exit, (when, _) in _taken.items() if when <= at - WRITTEN]:
+        del _taken[exit]
+    keys = {**_taken[event["pubkey"]][1]} if event["pubkey"] in _taken else {}
+    _taken[event["pubkey"]] = (at, {**keys, **certificate_keys(read[1])})
+    return None
+
+
+def held(question, of):
+    """The events strfry holds of `question` (a filter), as its `scan` says;
+    None where it does not say, or this has asked SCANS_A_MINUTE times in
+    the last minute `of` reports, or of names: a stranger's names, however
+    many, cost no report its check."""
+    now = time.monotonic()
+    scans = _scans[of]
+    scans[:] = [at for at in scans if at > now - 60]
+    if len(scans) >= SCANS_A_MINUTE:
+        return None
+    scans.append(now)
+    try:
+        done = subprocess.run(STRFRY + ["scan", json.dumps(question, separators=(",", ":"))], capture_output=True,
+                              text=True, timeout=SCAN_WAIT, check=True, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"write policy: strfry scan: {error}", file=sys.stderr, flush=True)
+        return None
+    events = []
+    for line in done.stdout.splitlines():
+        try:
+            event = json.loads(line) if line.startswith("{") else None
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def certificate_keys(ders):
+    """The token keys of a certificate, {key id: (sat, modulus)}."""
+    return {hashlib.sha256(der).hexdigest(): (sat, int.from_bytes(der[len(KEY_HEAD):-len(KEY_TAIL)], "big"))
+            for sat, der in zip(DENOMINATIONS, ders)}
+
+
+def read_keys(exit, now):
+    """The keys of the certificates of `exit` strfry holds, of the periods
+    kept, {key id: (sat, modulus)}; None where strfry does not say."""
+    events = held({"kinds": [KIND], "authors": [exit], "#t": [TOKENS]}, "reports")
+    if events is None:
+        return None
+    keys = {}
+    for event in events:
+        try:
+            read = certificate_read(event["tags"], event["created_at"])
+            if (read is None or event["pubkey"] != exit or event["kind"] != KIND or event.get("content") != ""
+                    or read[0] <= now // PERIOD - PERIODS_KEPT):
+                continue
+        except (KeyError, TypeError):
+            continue
+        keys.update(certificate_keys(read[1]))
+    return keys
+
+
+def exit_keys(exit, wanted, now):
+    """The token keys of the certificates of `exit` this relay keeps, {key
+    id: (sat, modulus)}: those read from strfry, again where they are old,
+    or lack every key of `wanted` and were not read just now, and those of
+    the certificates taken here a moment ago. None where they were never
+    read and strfry does not say."""
+    at = time.monotonic()
+    taken = _taken[exit][1] if exit in _taken and _taken[exit][0] > at - WRITTEN else {}
+    when, keys = _keys.get(exit, (None, {}))
+    if (when is None or at - when >= KEYS_AGAIN
+            or (not wanted & (set(keys) | set(taken)) and at - when >= KEYS_SOONEST)):
+        read = read_keys(exit, now)
+        if read is not None:
+            if exit not in _keys and len(_keys) >= EXITS_REMEMBERED:
+                _keys.clear()
+            _keys[exit] = (at, read)
+            when, keys = at, read
+        elif when is None and not wanted & set(taken):
+            return None
+    return {**keys, **taken}
+
+
+def report_read(tags, created_at, now):
+    """The report in an event's tags, dated `created_at`, as payd/proto's
+    Report::read reads it at `now`: {"exit", "problem", "tokens"}, each
+    token (key id, nonce, signature); None for anything else: a tag it does
+    not take or one twice, a word it does not know, a token not written as
+    one or shown twice, none or more than REPORT_TOKENS, an expiration not
+    its date's or past, a `d` not its exit's, or dated ahead."""
+    if created_at > now + AHEAD:
+        return None
+    d = exit = problem = expires = None
+    t = False
+    tokens = []
+    for tag in tags:
+        if not (isinstance(tag, list) and all(isinstance(word, str) for word in tag)):
+            return None
+        name = tag[0] if tag else None
+        if len(tag) == 2 and name == "d" and d is None:
+            d = tag[1]
+        elif len(tag) == 2 and name == "p" and exit is None:
+            if not HEX64.fullmatch(tag[1]):
+                return None
+            exit = tag[1]
+        elif tag == ["t", REPORT] and not t:
+            t = True
+        elif len(tag) == 2 and name == "problem" and problem is None:
+            if tag[1] not in PROBLEMS:
+                return None
+            problem = tag[1]
+        elif len(tag) == 4 and name == "token" and len(tokens) < REPORT_TOKENS:
+            signature = from_base64(tag[3])
+            if not (HEX64.fullmatch(tag[1]) and HEX64.fullmatch(tag[2]) and signature is not None
+                    and len(signature) == TOKEN_SIZE):
+                return None
+            tokens.append((tag[1], tag[2], signature))
+        elif len(tag) == 2 and name == "expiration" and expires is None:
+            if not (re.fullmatch(r"0|[1-9][0-9]{0,19}", tag[1]) and int(tag[1]) < 2**64):
+                return None
+            expires = int(tag[1])
+        else:
+            return None
+    if exit is None or problem is None or not t or expires is None:
+        return None
+    if expires != created_at + REPORT_LIFETIME or expires <= now or d != f"{REPORT}:{exit}":
+        return None
+    if not tokens or len({(key, nonce) for key, nonce, _ in tokens}) != len(tokens):
+        return None
+    return {"exit": exit, "problem": problem, "tokens": tokens}
+
+
+def _mgf1(seed, length):
+    out = b""
+    for counter in range((length + 47) // 48):
+        out += hashlib.sha384(seed + counter.to_bytes(4, "big")).digest()
+    return out[:length]
+
+
+def token_checks(n, signature, message):
+    """Is `signature` a token of `message`: the key's RSASSA-PSS signature
+    of it (RFC 8017; SHA-384, MGF1 with SHA-384, a salt of 48 bytes), as
+    RFC 9474's RSABSSA-SHA384-PSS-Deterministic makes one, by the token key
+    whose modulus is `n` (2048 bits) and exponent 65537?"""
+    if len(signature) != TOKEN_SIZE:
+        return False
+    s = int.from_bytes(signature, "big")
+    if s >= n:
+        return False
+    em = pow(s, 65537, n).to_bytes(TOKEN_SIZE, "big")
+    # emBits is 2047: the encoded message's first bit is not used.
+    masked, h = em[:TOKEN_SIZE - 49], em[TOKEN_SIZE - 49:-1]
+    if em[-1] != 0xBC or masked[0] & 0x80:
+        return False
+    db = bytes(a ^ b for a, b in zip(masked, _mgf1(h, len(masked))))
+    db = bytes([db[0] & 0x7F]) + db[1:]
+    padding = TOKEN_SIZE - 48 - 48 - 2
+    if db[:padding] != bytes(padding) or db[padding] != 1:
+        return False
+    salt = db[padding + 1:]
+    return hashlib.sha384(bytes(8) + hashlib.sha384(message).digest() + salt).digest() == h
+
+
+def token_message(exit, report, nonce):
+    """What a token signs (payd/proto's tokens::message): for the exit, the
+    report key and one nonce, each 64 hex digits."""
+    return TOKEN_PREFIX + bytes.fromhex(exit) + bytes.fromhex(report) + bytes.fromhex(nonce)
+
+
+def forgotten(table):
+    """Let a table of what was taken go, all of it, once it holds REMEMBERED."""
+    if len(table) >= REMEMBERED:
+        table.clear()
+
+
+def report(event, now):
+    """Why a buyer's report is refused, or None."""
+    tags = event["tags"]
+    if event.get("content") != "":
+        return "a report says nothing in its content"
+    if len(tags) > 56 or len(json.dumps(tags)) > 32768:
+        return "a report is smaller"
+    read = report_read(tags, event["created_at"], now)
+    if read is None:
+        return "a report as payd/proto writes one: one to 50 tokens, an expiration 90 days after its date, nothing else"
+    exit, author, day = read["exit"], event["pubkey"], now // 86400
+    for old in [key for key in _reporters if key[1] < day]:
+        del _reporters[old]
+    reporters = _reporters.get((exit, day), set())
+    if author not in reporters and len(reporters) >= REPORTERS_A_DAY:
+        return f"{REPORTERS_A_DAY} report keys' reports of one exit a day at most"
+    keys = exit_keys(exit, {key for key, _, _ in read["tokens"]}, now)
+    if keys is None:
+        return "this relay cannot look up its certificates now: try again later"
+    if not any(key in keys and token_checks(keys[key][1], signature, token_message(exit, author, nonce))
+               for key, nonce, signature in read["tokens"]):
+        return "a report none of whose tokens checks against a certificate of its exit that this relay keeps"
+    _reporters.setdefault((exit, day), set()).add(author)
+    forgotten(_reports)
+    _reports[(author, exit)] = True
+    return None
+
+
+def name_read(tags):
+    """The name in an event's tags, as payd/proto's Name::read reads it:
+    {"report", "exit", "proof"}, or None. Its proof is checked apart."""
+    d = exit = a = proof = None
+    t = False
+    for tag in tags:
+        if not (isinstance(tag, list) and all(isinstance(word, str) for word in tag)):
+            return None
+        name = tag[0] if tag else None
+        if len(tag) == 2 and name == "d" and d is None:
+            d = tag[1]
+        elif len(tag) == 2 and name == "p" and exit is None:
+            if not HEX64.fullmatch(tag[1]):
+                return None
+            exit = tag[1]
+        elif tag == ["t", NAMED] and not t:
+            t = True
+        elif len(tag) == 2 and name == "a" and a is None:
+            a = tag[1]
+        elif len(tag) == 2 and name == "proof" and proof is None:
+            if not re.fullmatch(r"[0-9a-f]{128}", tag[1]):
+                return None
+            proof = tag[1]
+        else:
+            return None
+    if d is None or exit is None or not t or a is None or proof is None or not d.startswith(NAMED + ":"):
+        return None
+    report = d[len(NAMED) + 1:]
+    if not HEX64.fullmatch(report) or a != f"{KIND}:{report}:{REPORT}:{exit}":
+        return None
+    return {"report": report, "exit": exit, "proof": proof}
+
+
+# BIP-340 signatures over secp256k1, as fips-exit checks them (its
+# schnorr_verify), for a name's proof: strfry checks the events' own.
+SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
+SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+SECP_G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+          0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def _double(point):
+    if point is None or point[1] == 0:
+        return None
+    x, y, z = point
+    yy = y * y % SECP_P
+    s = 4 * x * yy % SECP_P
+    m = 3 * x * x % SECP_P
+    x3 = (m * m - 2 * s) % SECP_P
+    return x3, (m * (s - x3) - 8 * yy * yy) % SECP_P, 2 * y * z % SECP_P
+
+
+def _add(a, b):
+    """a + b, in Jacobian coordinates (X, Y, Z: x = X/Z², y = Y/Z³), or None."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    (x1, y1, z1), (x2, y2, z2) = a, b
+    z1z1, z2z2 = z1 * z1 % SECP_P, z2 * z2 % SECP_P
+    u1, u2 = x1 * z2z2 % SECP_P, x2 * z1z1 % SECP_P
+    s1, s2 = y1 * z2 * z2z2 % SECP_P, y2 * z1 * z1z1 % SECP_P
+    if u1 == u2:
+        return _double(a) if s1 == s2 else None
+    h, r = (u2 - u1) % SECP_P, (s2 - s1) % SECP_P
+    hh = h * h % SECP_P
+    hhh, v = h * hh % SECP_P, u1 * hh % SECP_P
+    x3 = (r * r - hhh - 2 * v) % SECP_P
+    return x3, (r * (v - x3) - s1 * hhh) % SECP_P, h * z1 * z2 % SECP_P
+
+
+def schnorr_verify(message, pub, sig):
+    """Is `sig` (64 bytes) `pub`'s (32, x only) BIP-340 signature of the
+    32-byte `message`?"""
+    if len(message) != 32 or len(pub) != 32 or len(sig) != 64:
+        return False
+    x = int.from_bytes(pub, "big")
+    r, s = int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")
+    if x >= SECP_P or r >= SECP_P or s >= SECP_N:
+        return False
+    c = (pow(x, 3, SECP_P) + 7) % SECP_P
+    y = pow(c, (SECP_P + 1) // 4, SECP_P)
+    if y * y % SECP_P != c:
+        return False
+    point = (x, y if y % 2 == 0 else SECP_P - y, 1)
+    tag = hashlib.sha256(b"BIP0340/challenge").digest()
+    e = int.from_bytes(hashlib.sha256(tag + tag + sig[:32] + pub + message).digest(), "big") % SECP_N
+    g, k, j = (SECP_G[0], SECP_G[1], 1), s, SECP_N - e
+    both, out = _add(g, point), None
+    for at in range(max(k.bit_length(), j.bit_length()) - 1, -1, -1):
+        out = _double(out)
+        bits = (k >> at & 1, j >> at & 1)
+        if bits != (0, 0):
+            out = _add(out, both if bits == (1, 1) else g if bits[0] else point)
+    if out is None:
+        return False
+    inverse = pow(out[2], -1, SECP_P)
+    square = inverse * inverse % SECP_P
+    return out[0] * square % SECP_P == r and out[1] * square * inverse % SECP_P % 2 == 0
+
+
+def name_proof_checks(name, author):
+    """Does the name's proof hold: the report key's BIP-340 signature of
+    the SHA-256 of PROOF_PREFIX, the name's author and the exit?"""
+    digest = hashlib.sha256(PROOF_PREFIX + bytes.fromhex(author) + bytes.fromhex(name["exit"])).digest()
+    return schnorr_verify(digest, bytes.fromhex(name["report"]), bytes.fromhex(name["proof"]))
+
+
+def report_held(report, exit, now):
+    """Does this relay have a report of `exit` by the report key `report`,
+    not expired: one taken here, or one strfry holds? None where strfry
+    does not say."""
+    if (report, exit) in _reports:
+        return True
+    events = held({"kinds": [KIND], "authors": [report], "#d": [f"{REPORT}:{exit}"]}, "names")
+    if events is None:
+        return None
+    for event in events:
+        try:
+            if (event["pubkey"] == report and event["kind"] == KIND
+                    and report_read(event["tags"], event["created_at"], now) is not None):
+                return True
+        except (KeyError, TypeError):
+            continue
+    return False
+
+
+def name(event, now):
+    """Why a name put to a report is refused, or None."""
+    tags = event["tags"]
+    if event.get("content") != "":
+        return "a name says nothing in its content"
+    if event["created_at"] > now + AHEAD:
+        return "dated ahead"
+    read = name_read(tags) if len(tags) <= 6 else None
+    if read is None:
+        return "a name as payd/proto writes one: d, p, t, a and proof, nothing else"
+    authors = _names.get(read["report"], set())
+    if event["pubkey"] not in authors and len(authors) >= NAMES_A_REPORT:
+        return f"{NAMES_A_REPORT} names to one report at most"
+    if not name_proof_checks(read, event["pubkey"]):
+        return "a name whose proof is not its report key's signature of its author and exit"
+    has = report_held(read["report"], read["exit"], now)
+    if has is None:
+        return "this relay cannot look up the report now: try again later"
+    if not has:
+        return "a name to a report this relay does not have"
+    if read["report"] not in _names:
+        forgotten(_names)
+    _names.setdefault(read["report"], set()).add(event["pubkey"])
     return None
 
 
@@ -287,8 +696,13 @@ def decide(request, now):
         why = operator_list(event, now)
     elif isinstance(d, str) and d.startswith(TOKENS + ":"):
         why = certificate(event, now)
+    elif isinstance(d, str) and d.startswith(REPORT + ":"):
+        why = report(event, now)
+    elif isinstance(d, str) and d.startswith(NAMED + ":"):
+        why = name(event, now)
     else:
-        why = "this relay on the mesh takes fips-exit's adverts, operators' lists and exits' certificates"
+        why = ("this relay on the mesh takes fips-exit's adverts, operators' lists, exits' certificates, and "
+               "buyers' reports and the names put to them")
     return ("reject", f"blocked: {why}") if why else ("accept", "")
 
 

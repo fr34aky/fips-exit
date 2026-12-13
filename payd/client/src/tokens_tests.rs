@@ -69,6 +69,8 @@ fn the_key_set_the_terms_name_is_read_and_is_of_this_period_or_beside_it() {
     let after = begins + 3600;
     assert!(current(700, after) && current(699, after) && !current(698, after) && !current(701, after));
     assert!(!current(699, begins + DAY) && !current(700, begins - DAY - 1));
+    // A period no exit can mean, at any time: none, and no overflow.
+    assert!(!current(u64::MAX, mid) && !current(u64::MAX, 0) && !current(u64::MAX, u64::MAX));
 }
 
 #[test]

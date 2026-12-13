@@ -1151,8 +1151,11 @@ This is how it is to be built.
 
 `fips-exit advert` stamps each certificate of the current period and of
 the next, at its hourly run, on an exit with relays in `ADVERT_RELAYS`: one
-on no relay could not send the proofs anywhere. One of an earlier period is
-not stamped, since it would not count.
+on no relay could not send the proofs anywhere. One whose period ended more
+than a day ago is not stamped, since it would not count. The stamps come
+last in the run, after the certificates are sent and the reports carried,
+with two minutes of their own: the hosts they wait on hold up nothing
+else.
 
 - **Sent.** The certificate's id, with a nonce of 16 random bytes after it,
   hashed with SHA-256, goes to the aggregators the OpenTimestamps client
@@ -1169,9 +1172,10 @@ not stamped, since it would not count.
   is kept beside the certificate, as `<period>-<key set>.pending`.
 - **Checked.** A Bitcoin attestation names a block's height. The run asks
   mempool.space and blockstream.info for that block's hash and header: each
-  header has to have that hash, a hash within the target it names, and the
-  two have to be the same; and the message attested has to be the header's
-  merkle root. An attestation that is not is refused, and its calendar not
+  header has to have that hash, a hash within the target it names, a target
+  no easier than 2^180 (eight times Bitcoin's in December 2026, so that a
+  header made up costs about a block's work), and the two have to be the
+  same; and the message attested has to be the header's merkle root. An attestation that is not is refused, and its calendar not
   asked of again; one whose block the explorers cannot say is checked at
   the next run.
 - **Kept and sent.** The proof, cut down to the one path from the

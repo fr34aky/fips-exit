@@ -1935,24 +1935,51 @@ def certify(config, key, now, say, found, wait=KEYS_WAIT):
 
 def certificates(config, key, urls, now, started, state):
     """The certificates' part of a publishing run, after the advert: signed,
-    kept, and sent to `urls`, within what is left of RUN_BUDGET since
-    `started`. Whatever goes wrong is said and kept in the state, and stops
-    nothing else."""
+    kept, and sent to `urls` with the proofs of their stamps kept so far,
+    within what is left of RUN_BUDGET since `started`. Whatever goes wrong
+    is said and kept in the state, and stops nothing else. The certificates
+    kept, {(period, key set id): event}, for the stamps."""
     found = state["certificates"] = {"signed": [], "why": None, "stamps": {}, "relays": {}}
     try:
         left = RUN_BUDGET - (time.monotonic() - started)
         if left <= 0:
             found["why"] = "the run took too long"
             print("fips-exit: no certificate signed: the run took too long (the next one signs them)", file=sys.stderr)
-            return
+            return {}
         kept = certify(config, key, now, print, found, wait=max(5, min(KEYS_WAIT, left)))
-        # Stamped only by an exit that says on Nostr that it is there: one
-        # that does not cannot send the proofs anywhere.
-        proofs = stamp_certificates(key, kept, now, print, started, found["stamps"]) if urls else {}
+        pub = schnorr_pubkey(key).hex()
+        proofs = {event["id"]: proof for (period, key_set), event in kept.items()
+                  if (proof := kept_proof(f"{period}-{key_set}", pub, event["id"])) is not None}
         found["relays"] = send_certificates(kept, proofs, urls, print, started)
+        return kept
     except Exception as error:  # the advert went out: the certificates wait for the next run
         found["why"] = f"stopped: {type(error).__name__}: {shown(error, 160)}"
         print(f"fips-exit: the certificates: {found['why']}", file=sys.stderr)
+        return {}
+
+
+def stamps(key, kept, urls, now, started, state):
+    """The stamps' part of a publishing run, last: the certificates in
+    `kept` stamped as far as STAMP_BUDGET takes them, within what is left of
+    RUN_BUDGET since `started`, and the proofs this made sent to `urls`.
+    Only on an exit that says on Nostr that it is there: one that does not
+    could send the proofs nowhere. Whatever goes wrong is said and kept in
+    the state, and stops nothing else."""
+    found = state["certificates"]
+    if not urls or not kept or found is None:
+        return
+    try:
+        ends = min(time.monotonic() + STAMP_BUDGET, started + RUN_BUDGET)
+        if time.monotonic() >= ends:
+            print("fips-exit: no certificate stamped: the run took too long (the next one stamps them)",
+                  file=sys.stderr)
+            return
+        made = stamp_certificates(key, kept, now, print, ends, found["stamps"])
+        if made:
+            found["relays"] = send_certificates(kept, made, urls, print, started)
+    except Exception as error:  # the certificates went out: the stamps wait for the next run
+        found["why"] = f"stopped: {type(error).__name__}: {shown(error, 160)}"
+        print(f"fips-exit: the stamps: {found['why']}", file=sys.stderr)
 
 
 def send_certificates(kept, proofs, urls, say, started, budget=RUN_BUDGET):
@@ -2057,6 +2084,13 @@ HTTP_TIMEOUT = 10
 STAMP_LATE = 86_400
 STAMP_GIVE_UP = 7 * 86_400
 STAMP_MOST = 4096
+# How long a run may spend on the stamps, after everything else.
+STAMP_BUDGET = 120
+# The easiest target a block's header may name: eight times Bitcoin's in
+# December 2026 (2^177), so that a header made up for a proof costs about
+# as much work as a block, and a block is stamped within days, never years
+# back, when the target was easier.
+MOST_TARGET = 2**180
 
 
 class Stamp:
@@ -2264,16 +2298,19 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def http(url, data=None, accept=None, most=10_000):
+def http(url, data=None, accept=None, most=10_000, ends=None):
     """(status, body) of one HTTPS request: a POST of `data`, or else a GET.
     The body only of 200, of at most `most` bytes; a redirect is not
-    followed."""
+    followed. Each step of it within HTTP_TIMEOUT, and none begun after
+    `ends` (time.monotonic) gets more than what is left before it, a second
+    at least."""
     headers = {"User-Agent": "fips-exit"}
     if accept is not None:
         headers["Accept"] = accept
+    timeout = HTTP_TIMEOUT if ends is None else max(1.0, min(HTTP_TIMEOUT, ends - time.monotonic()))
     try:
         with urllib.request.build_opener(_NoRedirect).open(
-                urllib.request.Request(url, data=data, headers=headers), timeout=HTTP_TIMEOUT) as answer:
+                urllib.request.Request(url, data=data, headers=headers), timeout=timeout) as answer:
             status, body = answer.status, answer.read(most + 1)
     except urllib.error.HTTPError as error:
         error.close()
@@ -2289,13 +2326,14 @@ def block_hash(header):
 
 
 def proof_of_work(header):
-    """Is the block's hash within the target its header names?"""
+    """Is the block's hash within the target its header names, and that
+    target no easier than MOST_TARGET?"""
     bits = int.from_bytes(header[72:76], "little")
     exponent, mantissa = bits >> 24, bits & 0x7FFFFF
     if bits & 0x800000 or not mantissa:
         return False
     target = mantissa << 8 * (exponent - 3) if exponent >= 3 else mantissa >> 8 * (3 - exponent)
-    return int(block_hash(header), 16) <= target
+    return target <= MOST_TARGET and int(block_hash(header), 16) <= target
 
 
 def block_header(height, ends):
@@ -2307,13 +2345,13 @@ def block_header(height, ends):
         if time.monotonic() > ends:
             return None, "the run took too long"
         try:
-            status, body = http(f"{source}/block-height/{height}", most=100)
+            status, body = http(f"{source}/block-height/{height}", most=100, ends=ends)
             if status == 404:
                 return None, f"{source} has no block {height} yet"
             hash_ = body.decode("ascii", "replace").strip()
             if status != 200 or not re.fullmatch(r"[0-9a-f]{64}", hash_):
                 raise AdvertError(f"HTTP {status}" if status != 200 else "not a block's hash")
-            status, body = http(f"{source}/block/{hash_}/header", most=200)
+            status, body = http(f"{source}/block/{hash_}/header", most=200, ends=ends)
             text = body.decode("ascii", "replace").strip()
             if status != 200 or not re.fullmatch(r"[0-9a-f]{160}", text):
                 raise AdvertError(f"HTTP {status}" if status != 200 else "not a block's header")
@@ -2336,7 +2374,7 @@ def ots_submit(digest, aggregators, ends, say):
         if time.monotonic() > ends:
             break
         try:
-            status, body = http(f"{url}/digest", data=digest, accept=OTS_ACCEPT)
+            status, body = http(f"{url}/digest", data=digest, accept=OTS_ACCEPT, ends=ends)
             if status != 200:
                 raise AdvertError(f"HTTP {status}")
             took[url] = ots_reply(body, digest)
@@ -2359,7 +2397,7 @@ def ots_upgrade(root, ends, say):
                 continue
             asked += 1
             try:
-                status, body = http(f"{uri}/timestamp/{node.msg.hex()}", accept=OTS_ACCEPT)
+                status, body = http(f"{uri}/timestamp/{node.msg.hex()}", accept=OTS_ACCEPT, ends=ends)
                 if status == 404:
                     continue  # not in a block yet
                 if status != 200:
@@ -2400,7 +2438,8 @@ def kept_pending(name, certificate):
         nonce = bytes.fromhex(kept["nonce"])
         took = [url for url in kept["took"] if url in OTS_AGGREGATORS]
         since = kept["since"]
-        refused = {(bytes.fromhex(msg), height) for msg, height in kept.get("refused", [])}
+        refused = {(bytes.fromhex(msg), height) for msg, height in kept.get("refused", [])
+                   if _whole(height, 0, 2**32 - 1)}
     except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
         return None
     if stamp.msg.hex() != certificate or len(nonce) != 16 or not _whole(since, 0, 2**63):
@@ -2431,7 +2470,7 @@ def stamp_one(key, name, certificate, now, ends, say, complain):
     late = (period + 1) * TOKEN_PERIOD + STAMP_LATE
     pending = kept_pending(name, certificate["id"])
     if pending is None:
-        if period < now // TOKEN_PERIOD:
+        if now > late:
             return None, "too late"
         pending = {"stamp": Stamp(bytes.fromhex(certificate["id"])), "nonce": os.urandom(16), "took": [],
                    "since": now, "refused": set()}
@@ -2492,26 +2531,26 @@ def stamp_one(key, name, certificate, now, ends, say, complain):
     return None, "waiting"
 
 
-def stamp_certificates(key, kept, now, say, started, found, budget=RUN_BUDGET):
+def stamp_certificates(key, kept, now, say, ends, found):
     """Stamp the certificates in `kept`, {(period, key set id): event}, as
-    far as this run takes them. The proofs kept, {certificate id: event};
-    what became of each certificate goes in `found`, {"<period>-<key set
-    id>": a word}, where it is not stamped."""
-    proofs = {}
-    ends = started + budget
+    far as this run takes them before `ends` (time.monotonic). The proofs
+    this made, {certificate id: event}; what became of each certificate
+    goes in `found`, {"<period>-<key set id>": a word}, where it was not
+    stamped before."""
+    made = {}
     complain = lambda line: print(line if line.startswith("fips-exit: ") else f"fips-exit: {line}", file=sys.stderr)
     for (period, key_set), certificate in sorted(kept.items()):
         name = f"{period}-{key_set}"
         try:
             proof, state = stamp_one(key, name, certificate, now, ends, say, complain)
-        except OSError as error:
-            complain(f"certificate of period {period} not stamped: {shown(error, 160)}")
-            proof, state = None, f"not kept: {shown(error, 120)}"
-        if proof is not None:
-            proofs[certificate["id"]] = proof
+        except Exception as error:  # one certificate's stamp, whatever it meets, is not the others'
+            complain(f"certificate of period {period} not stamped: {type(error).__name__}: {shown(error, 160)}")
+            proof, state = None, f"stopped: {shown(error, 120)}"
+        if proof is not None and state != "stamped":
+            made[certificate["id"]] = proof
         if state not in ("stamped", "too late"):
             found[name] = state
-    return proofs
+    return made
 
 
 # --- buyers' reports, carried to the relay on the mesh ---------------------------
@@ -3278,9 +3317,12 @@ def advert(what, state):
     # The certificates of the token keys, once the advert is out: a payment
     # service slow to name its keys, or anything else in them, never holds
     # it up. Signed and kept whether or not the advert went anywhere.
-    certificates(config, key, urls, now, started, state)
+    kept = certificates(config, key, urls, now, started, state)
     # Buyers' reports, carried from the public relays to those on the mesh.
     carry_reports(urls, now, started, state)
+    # The certificates' stamps, last: the calendars and block explorers they
+    # wait on hold up nothing else.
+    stamps(key, kept, urls, now, started, state)
     if nowhere:
         die("the advert went nowhere")
     if urls and not accepted:

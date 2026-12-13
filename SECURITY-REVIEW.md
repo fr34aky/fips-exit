@@ -722,7 +722,10 @@ IPv4 address derived from the client's fips address.
     on an exit with relays in `ADVERT_RELAYS`. The script is the client,
     over HTTPS (Python's `urllib`, its certificates checked as Python
     checks any, no redirect followed, ten seconds for each step of a
-    connection, every step within the run's eight minutes). It asks only
+    connection). The stamps come last in a run, after the certificates are
+    sent and the reports carried, with two minutes of their own within the
+    run's eight, and no step of a request gets more than is left of them:
+    a host that does not answer holds up nothing else. It asks only
     hosts it names itself: the four aggregators, mempool.space and
     blockstream.info, and the calendars a reply names only where they are
     those the OpenTimestamps client asks (`https://` and a name under
@@ -739,8 +742,10 @@ IPv4 address derived from the client's fips address.
     calendar can withhold a proof, or say a block holds what it does not:
     a block's header is asked of both explorers by height (a hash of 64
     hex digits, a header of 160, nothing else), each header has to be of
-    the hash named and within the target it names, the two have to be the
-    same, and the message attested has to be its merkle root. An
+    the hash named and within the target it names, a target no easier than
+    2^180 (eight times Bitcoin's in December 2026, so that a header made up
+    costs about a block's work), the two have to be the same, and the
+    message attested has to be its merkle root. An
     attestation that is not is refused and its calendar not asked of
     again. Both explorers lying together could make the exit publish a
     proof that does not hold; clients check proofs themselves (phase 4b),
@@ -748,7 +753,9 @@ IPv4 address derived from the client's fips address.
     What the run writes is public: `<period>-<key set>.pending` and
     `.stamp` beside the certificates (0644, written whole and renamed into
     place), read back only as they were written (a proof that does not
-    hold, by the exit's key, of that certificate, is not sent). What the
+    hold, by the exit's key, of that certificate, is not sent); whatever
+    one certificate's stamp meets stops neither the others' nor the
+    certificates being sent. What the
     hosts learn is the machine's address and that it stamps something: a
     hash of the certificate's id with a nonce, which links to the
     certificate only once the proof is published.

@@ -46,7 +46,7 @@ x.CERTIFICATES = os.path.join(_NO_AVAHI.name, "certificates")
 
 # Never the network beyond loopback: no OpenTimestamps calendar and no block
 # explorer. A test that stamps stands its own in (Calendars).
-def _no_network(url, data=None, accept=None, most=10_000):
+def _no_network(url, data=None, accept=None, most=10_000, ends=None):
     raise OSError(f"no network in the tests: {url}")
 
 
@@ -1923,7 +1923,7 @@ def mined_header(root, when, bits=0x207FFFFF):
     easiest target there is."""
     for nonce in range(10_000):
         header = struct.pack("<I", 0x20000000) + bytes(32) + root + struct.pack("<III", when, bits, nonce)
-        if x.proof_of_work(header):
+        if int(x.block_hash(header), 16) <= 0x7FFFFF << 8 * (0x20 - 3):
             return header
     raise AssertionError("not mined")
 
@@ -1939,10 +1939,11 @@ class Calendars:
 
     def __init__(self):
         self.asked, self.down, self.uris, self.replies, self.lies, self.swaps = [], set(), {}, {}, {}, {}
-        self.waiting, self.proven, self.blocks, self.height = {}, {}, {}, 900_000
+        self.waiting, self.proven, self.blocks, self.height, self.ends = {}, {}, {}, 900_000, []
 
-    def __call__(self, url, data=None, accept=None, most=10_000):
+    def __call__(self, url, data=None, accept=None, most=10_000, ends=None):
         self.asked.append(url)
+        self.ends.append(ends)
         if any(url.startswith(down) for down in self.down):
             raise OSError("not reached")
         if data is not None:
@@ -2007,9 +2008,11 @@ class Stamps(AdvertCommand):
         self.relay = StoreRelay()
         self.addCleanup(self.relay.close)
         self.calendars = Calendars()
-        patch = unittest.mock.patch.object(x, "http", self.calendars)
-        patch.start()
-        self.addCleanup(patch.stop)
+        # Blocks mined here, at the easiest target there is.
+        for patch in (unittest.mock.patch.object(x, "http", self.calendars),
+                      unittest.mock.patch.object(x, "MOST_TARGET", 2**256)):
+            patch.start()
+            self.addCleanup(patch.stop)
         self.configure(ADVERT_RELAYS=self.relay.url)
 
     def run_at(self, now):
@@ -2187,6 +2190,53 @@ class Stamps(AdvertCommand):
         self.run_at(self.LATE + x.STAMP_GIVE_UP + 3600)
         self.assertEqual(self.stamps(), {"701-none": "waiting"})
 
+    def test_one_not_sent_in_its_period_is_sent_in_the_day_after_it_and_not_later(self):
+        self.calendars.down = set(x.OTS_AGGREGATORS)
+        self.run_at(701 * x.TOKEN_PERIOD - 3600)
+        self.calendars.down = set()
+        out, _ = self.run_at(self.LATE - 3600)
+        self.assertIn("certificate of period 700 sent to be stamped", out)
+        os.unlink(os.path.join(x.CERTIFICATES, "700-none.pending"))
+        out, _ = self.run_at(self.LATE + 1)
+        self.assertNotIn("certificate of period 700 sent", out)
+        self.assertNotIn("700-none", self.stamps())
+
+    def test_whatever_one_stamp_meets_stops_neither_the_others_nor_the_certificates(self):
+        self.run_at(701 * x.TOKEN_PERIOD - 86400)
+        self.calendars.mine(701 * x.TOKEN_PERIOD - 80000)
+        # 700's waiting is kept with a refusal not as the script writes one.
+        path = os.path.join(x.CERTIFICATES, "700-none.pending")
+        with open(path) as file:
+            pending = json.load(file)
+        with open(path, "w") as file:
+            json.dump(dict(pending, refused=[["ab" * 32, "5"], ["ab" * 32, 5]]), file)
+        self.assertEqual(x.kept_pending("700-none", self.certificate(700)["id"])["refused"], {(bytes.fromhex("ab" * 32), 5)})
+        real, broken = x.ots_upgrade, self.certificate(700)["id"]
+
+        def upgrade(root, ends, say):
+            if root.msg.hex() == broken:
+                raise RuntimeError("boom")
+            real(root, ends, say)
+
+        certificates = lambda: [event for event in self.relay.held if "fips-exit-tokens" in str(event)]
+        self.relay.held = [event for event in self.relay.held if event not in certificates()]
+        with unittest.mock.patch.object(x, "ots_upgrade", upgrade):
+            out, said = self.run_at(701 * x.TOKEN_PERIOD - 3600)
+        self.assertIn("fips-exit: certificate of period 700 not stamped: RuntimeError: boom\n", said)
+        self.assertEqual(self.stamps()["700-none"], "stopped: boom")
+        self.assertRegex(self.stamps()["701-none"], r"^stamped: block 90000[1-8]$")
+        self.assertEqual(len(certificates()), 2)
+        self.assertEqual(len(self.proofs()), 1)
+        # Every request it made had the run's end to keep to.
+        self.assertNotIn(None, self.calendars.ends)
+
+    def test_the_stamps_have_a_budget_of_their_own_after_everything_else(self):
+        with unittest.mock.patch.object(x, "STAMP_BUDGET", 0):
+            out, said = self.run_at(self.MID)
+        self.assertIn("fips-exit: no certificate stamped: the run took too long (the next one stamps them)\n", said)
+        self.assertEqual(self.calendars.asked, [])
+        self.assertEqual(self.advert_state()["certificates"]["relays"], {self.relay.url: "given 1 of 1"})
+
     def test_a_block_later_than_a_day_after_the_period_is_kept_and_said_not_to_count(self):
         self.run_at(self.LATE - 2 * 86400)
         self.calendars.mine(self.LATE + 60)
@@ -2210,7 +2260,7 @@ class Stamps(AdvertCommand):
     def test_a_reply_that_names_many_calendars_gets_no_more_of_the_run(self):
         asked = []
 
-        def http(url, data=None, accept=None, most=10_000):
+        def http(url, data=None, accept=None, most=10_000, ends=None):
             if data is None:
                 asked.append(url)
                 return 404, b""
@@ -2320,11 +2370,16 @@ class StampForm(unittest.TestCase):
 
     def test_a_block_header_its_hash_and_its_work(self):
         self.assertEqual(x.block_hash(self.HEADER), "000000000000000003e892881a8cdcdc117c06d444057c98b6f04a9ee75a2319")
-        self.assertTrue(x.proof_of_work(self.HEADER))
-        self.assertFalse(x.proof_of_work(self.HEADER[:-1] + b"\x00"))
-        # A negative target, or none.
-        for bits in (0x1D80FFFF, 0x1D000000):
-            self.assertFalse(x.proof_of_work(self.HEADER[:72] + struct.pack("<I", bits) + self.HEADER[76:]))
+        # A block of 2015, of a target easier than MOST_TARGET: it would not
+        # be taken now; and one of the easiest target, made up, neither.
+        self.assertFalse(x.proof_of_work(self.HEADER))
+        self.assertFalse(x.proof_of_work(mined_header(bytes(32), 0)))
+        with unittest.mock.patch.object(x, "MOST_TARGET", 2**256):
+            self.assertTrue(x.proof_of_work(self.HEADER))
+            self.assertFalse(x.proof_of_work(self.HEADER[:-1] + b"\x00"))
+            # A negative target, or none.
+            for bits in (0x1D80FFFF, 0x1D000000):
+                self.assertFalse(x.proof_of_work(self.HEADER[:72] + struct.pack("<I", bits) + self.HEADER[76:]))
 
 
 class ReportForm(unittest.TestCase):

@@ -77,7 +77,8 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   does `fips-exit token-keys renew`, which is what it is.
 - **Each run stamps the certificates** of the current period and the next
   with OpenTimestamps ([Reputation](reputation.md), *Stamps*), on an exit
-  with relays in `ADVERT_RELAYS`: it sends a hash of each, once, to
+  with relays in `ADVERT_RELAYS`, last in the run and for two minutes at
+  most: it sends a hash of each, once, to
   OpenTimestamps's public aggregators, which put it in a Bitcoin block
   within hours, for nothing; later runs ask their calendars until a block
   holds it, check that block's header with mempool.space and

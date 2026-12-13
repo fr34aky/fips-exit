@@ -616,8 +616,8 @@ fn no_name_goes_where_no_report_of_it_does() {
     // The kept entry still has the date of what went: it was dated so here
     // to give it up. As made, with none of it gone, nothing can be named.
     kept.change_reports(&npub, now, |reports| reports[0]["sent_dated"] = Value::Null).unwrap();
-    let (ended, _, err) = named(&state, 10);
-    assert!(ended == crate::FAILED && err.contains("its report did not go out"), "{err}");
+    let (ended, out, err) = run(&state, &format!("report {npub} --name {}", find::npub_of(&key_of(10))));
+    assert!(ended == crate::FAILED && out.is_empty() && err.contains("its report did not go out"), "{out}{err}");
     // A name kept to go with a report given up, with none gone: given up.
     kept.change_reports(&npub, now, |reports| reports[0]["due"] = json!(now - 1)).unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -649,4 +649,28 @@ fn a_name_to_a_report_given_up_before_it_was_kept_so_goes_by_itself() {
     let (ended, out, err) = named(&state, 9);
     assert!(ended == DONE && out.contains("it goes to the relays") && !out.contains("with the report"), "{out}{err}");
     assert!(entry_of(&state)["due"].as_u64().is_some_and(|due| due > now));
+}
+
+#[test]
+fn no_name_goes_with_a_report_the_next_send_gives_up() {
+    let state = scratch("name-expiring");
+    let npub = exit().1;
+    bought(&state, 350, DAY);
+    assert_eq!(run(&state, &format!("report {npub} unreachable")).0, DONE);
+    let kept = Kept::at(state.to_str(), &|_| None);
+    let now = now();
+    // Still waiting, but expired, and none of it went: no name.
+    kept.change_reports(&npub, now, |reports| reports[0]["reported"]["created_at"] = json!(now - LIFETIME)).unwrap();
+    let (ended, out, err) = run(&state, &format!("report {npub} --name {}", find::npub_of(&key_of(9))));
+    assert!(ended == crate::FAILED && out.is_empty() && err.contains("its report did not go out"), "{out}{err}");
+    // Given up by 0.16.0 as made while one went, unmarked: by itself.
+    kept.change_reports(&npub, now, |reports| {
+        reports[0]["reported"]["created_at"] = json!(now - DAY);
+        reports[0]["sent_dated"] = json!(now - DAY);
+    })
+    .unwrap();
+    let entry = entry_of(&state);
+    assert!(report_waits(&entry) && entry["due"].is_u64() && !goes(&entry, now) && nameable(&entry, now));
+    let (ended, out, err) = named(&state, 9);
+    assert!(ended == DONE && !out.contains("with the report"), "{out}{err}");
 }

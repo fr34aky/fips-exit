@@ -316,6 +316,9 @@ impl At<'_> {
                 entry["order"].as_str().or(entry["channel"].as_str()).unwrap_or_default()
             )));
         }
+        if !nameable(&entry, now()) {
+            return Err(Stop::Failed(NOT_SENT.into()));
+        }
         let (Some(secret), Some(report)) = (unhex32(&entry["key"]), unhex32(&entry["report"])) else {
             return Err(Stop::Failed(format!("the report key of {} is not kept", label(&entry))));
         };
@@ -407,7 +410,7 @@ impl At<'_> {
             return Err(Stop::Failed(NOT_SENT.into()));
         }
         // With the report, where it is still to go; on its own otherwise.
-        let with_report = report_waits(&entry) && entry["due"].is_u64();
+        let with_report = goes(&entry, now) && entry["due"].is_u64();
         let due = match entry["due"].as_u64() {
             Some(due) if with_report => due,
             _ => now + drawn(SOONEST, LATEST),
@@ -782,7 +785,13 @@ fn name_given_up(entry: &Value, now: u64) -> bool {
 /// it, or one of the purchase went and is still read?
 fn nameable(entry: &Value, now: u64) -> bool {
     let read = entry["sent_dated"].as_u64().is_some_and(|at| at.saturating_add(LIFETIME) > now);
-    entry["reported"].is_object() && (report_waits(entry) || read)
+    entry["reported"].is_object() && (goes(entry, now) || read)
+}
+
+/// Is the report kept in `entry` still to go, and not one the next send
+/// gives up (expired, or given up by 0.16.0, which did not mark it)?
+fn goes(entry: &Value, now: u64) -> bool {
+    report_waits(entry) && given_up(entry, now).is_none()
 }
 
 /// Of `entries`, those still to go at `now`, at the exit `npub`: what can no

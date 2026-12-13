@@ -851,7 +851,7 @@ fn history_line(summary: &Summary, now: u64) -> String {
 /// were given tokens and how many not (docs/reputation.md, *No tokens*);
 /// None where it kept none.
 fn purchases(kept: &Kept, npub: &str) -> Option<(usize, usize)> {
-    let counted = crate::tokens::counted(&kept.reports(npub));
+    let counted = crate::tokens::counted(&kept.reports(npub), now());
     (counted != (0, 0)).then_some(counted)
 }
 

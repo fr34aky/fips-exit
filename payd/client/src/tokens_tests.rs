@@ -193,16 +193,25 @@ fn tokens_that_do_not_check_or_are_not_given_count_as_none() {
         assert_eq!(given(&mut entry, signatures, &exit), Given::Unchecked, "{case}");
         assert_eq!((&entry["tokens"], &entry["asked"], &entry["why"]), (&json!([]), &json!([]), &json!(why)), "{case}");
     }
-    // Counted once paid: those that still wait count as neither.
+    // Tokens that do not check are the exit's doing.
+    let mut unchecked = entry.clone();
+    assert_eq!(given(&mut unchecked, None, &exit), Given::Unchecked);
+    assert_eq!(unchecked["by_exit"], true);
+    // Counted once paid, in the last 90 days, and by the exit's doing:
+    // those that still wait count as neither, and so do those without
+    // where that may be this node's doing.
+    let now = 1_800_000_000;
     let mut had = entry.clone();
     assert_eq!(given(&mut had, Some(&right), &exit), Given::Tokens(6, 1500));
-    let mut none = without(1500, 1_800_000_000, "the exit gives no tokens");
+    let mut none = without(1500, now, "the exit gives no tokens", true);
+    let mut ours = without(1500, now, "no relay has the exit's certificate of its token keys", false);
+    let mut old = without(1500, now - crate::kept::REPORTS_KEPT - 1, "the exit gives no tokens", true);
     let mut waiting = fresh();
-    let unpaid = without(1500, 1_800_000_000, "the exit gives no tokens");
-    for entry in [&mut had, &mut none, &mut waiting] {
+    let unpaid = without(1500, now, "the exit gives no tokens", true);
+    for entry in [&mut had, &mut none, &mut ours, &mut old, &mut waiting, &mut unchecked] {
         entry["package"] = json!("p0123456789abcdef");
     }
-    assert_eq!(counted(&[had, none, waiting, unpaid]), (1, 1));
+    assert_eq!(counted(&[had, none, ours, old, waiting, unpaid, unchecked], now), (1, 2));
 }
 
 #[test]

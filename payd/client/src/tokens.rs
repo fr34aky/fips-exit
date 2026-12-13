@@ -20,7 +20,7 @@
 //!   "key": <the report key's secret, hex>, "report": <the report key, hex>, "keys": <the key set's id>,
 //!   "asked":  [ { "key": <key id>, "nonce", "blinded", "secret" } ],   until the signatures come
 //!   "tokens": [ { "key": <key id>, "nonce", "signature" } ],           then: [] where it has none,
-//!   "why": <why it has none>,
+//!   "why": <why it has none>, "by_exit": <whether that is the exit's doing>,
 //!   "certificate": <the certificate event, as signed>,
 //!   "sent": null }
 //! ```
@@ -113,16 +113,16 @@ pub fn among(events: &[Value], exit: &[u8; 32], period: u64, keys: Option<&str>)
 /// Ask `asking` (relays, at their addresses) for every certificate of
 /// `period`, as `find` asks for every advert: no relay learns which exit
 /// this node is about to buy from, as one asked for one author's would.
-/// All at once, within [`find::WAIT`]; what they gave, not yet checked, and
-/// why those that gave nothing gave nothing.
-pub fn certificates(asking: &[(&Relay, Vec<SocketAddr>)], period: u64) -> (Vec<Value>, Vec<String>) {
+/// All at once, within [`find::WAIT`]; what they gave, not yet checked,
+/// why those that gave nothing gave nothing, and how many answered.
+pub fn certificates(asking: &[(&Relay, Vec<SocketAddr>)], period: u64) -> (Vec<Value>, Vec<String>, usize) {
     #[cfg(test)]
     if let Some(given) = tests::GIVEN.with(|given| given.borrow().clone()) {
-        return (given, Vec::new());
+        return (given, Vec::new(), 1);
     }
     let tls = match find::tls_config() {
         Ok(tls) => tls,
-        Err(why) => return (Vec::new(), vec![why]),
+        Err(why) => return (Vec::new(), vec![why], 0),
     };
     let dated = tokens::made(period);
     let filter = json!({
@@ -145,14 +145,17 @@ pub fn certificates(asking: &[(&Relay, Vec<SocketAddr>)], period: u64) -> (Vec<V
                 (relay.url.as_str(), thread)
             })
             .collect();
-        let (mut events, mut failed) = (Vec::new(), Vec::new());
+        let (mut events, mut failed, mut answered) = (Vec::new(), Vec::new(), 0);
         for (url, thread) in asked {
             match thread.join().unwrap_or_else(|_| Err("failed".into())) {
-                Ok(given) => events.extend(given),
+                Ok(given) => {
+                    events.extend(given);
+                    answered += 1;
+                }
                 Err(why) => failed.push(format!("{url}: {why}")),
             }
         }
-        (events, failed)
+        (events, failed, answered)
     })
 }
 
@@ -223,9 +226,11 @@ pub fn token_id(token: &str) -> String {
 }
 
 /// What is kept of a purchase for `sat` without tokens, made at `now`;
-/// `why` it has none.
-pub fn without(sat: u64, now: u64, why: &str) -> Value {
-    json!({ "at": now, "sat": sat, "tokens": [], "why": why, "sent": null })
+/// `why` it has none, and whether that is the exit's doing (`by_exit`), as
+/// opposed to what may be this node's: its clock, or relays its network
+/// does not reach.
+pub fn without(sat: u64, now: u64, why: &str, by_exit: bool) -> Value {
+    json!({ "at": now, "sat": sat, "tokens": [], "why": why, "by_exit": by_exit, "sent": null })
 }
 
 /// What came of the signatures an answer carried.
@@ -267,6 +272,7 @@ pub fn given(entry: &mut Value, signatures: Option<&Value>, exit: &[u8; 32]) -> 
         Err(why) => {
             entry["tokens"] = json!([]);
             entry["why"] = json!(why);
+            entry["by_exit"] = json!(true);
             Given::Unchecked
         }
     }
@@ -308,15 +314,21 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     bytes?.try_into().ok()
 }
 
-/// Of the paid purchases kept for an exit, how many were given tokens and
-/// how many not: those that still wait for theirs count as neither.
-pub fn counted(entries: &[Value]) -> (usize, usize) {
+/// Of the purchases kept for an exit that were paid in the 90 days before
+/// `now`, how many were given tokens and how many not, by the exit's doing:
+/// those that still wait for theirs count as neither, and so do those
+/// without where that may be this node's doing.
+pub fn counted(entries: &[Value], now: u64) -> (usize, usize) {
+    let since = now.saturating_sub(crate::kept::REPORTS_KEPT);
     let (mut given, mut none) = (0, 0);
     for entry in entries.iter().filter(|entry| entry["package"].is_string() && !waits(entry)) {
+        if entry["at"].as_u64().is_none_or(|at| at < since) {
+            continue;
+        }
         match entry["tokens"].as_array() {
             Some(tokens) if !tokens.is_empty() => given += 1,
-            Some(_) => none += 1,
-            None => {}
+            Some(_) if entry["by_exit"] == true => none += 1,
+            _ => {}
         }
     }
     (given, none)

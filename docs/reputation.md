@@ -764,18 +764,25 @@ written before the order is sent:
     another period, or no relay has the certificate. A build without
     `find` reads no relays, and asks for no tokens.
   - An entry also keeps `report` (the report key), `keys` (the key set's
-    id), `why`, and, for a purchase by token, `token`: the token's SHA-256.
-    A cashu purchase run again with the same token finds its entry by that
-    and sends what it sent the first time, or nothing once its tokens are
-    had. An entry is kept under its report key until the order is made,
-    then under its order; one whose order was refused, or whose token was,
-    is dropped.
+    id), `why` with `by_exit` (whether it is the exit's doing), and, for a
+    purchase by token, `token`: the token's SHA-256. A cashu purchase run
+    again with the same token finds its entry by that and sends what it
+    sent the first time, or nothing once its tokens are had. An entry is
+    kept under its report key until the order is made, then under its
+    order. It is dropped where the order was refused or ended unpaid, and
+    where the token is known to be untouched: nothing sent, or refused
+    with no answer lost before. A refusal of the tokens themselves
+    (`token-keys`, `tokens`) says so too, as payd answers a token it took
+    before it looks at the tokens: the same again then asks for new ones.
   - The signatures come with a cashu purchase's answer, and for an order
     with `GET /v1/orders/<id>` once it is paid: a run that waited for the
     payment asks three times more where they are not signed yet, and
     `fips-exit-pay order <exit> <order>` asks again later.
   - `find` says *gave no tokens for N of your M purchases there*, of the
-    paid purchases kept (`"tokens": {"given", "none"}` with `--json`).
+    purchases paid in the last 90 days (`"tokens": {"given", "none"}` with
+    `--json`), counting only what is the exit's doing: not a purchase made
+    while no relay answered, nor one whose terms named another period,
+    which this node's clock may cause.
     *Gives no tokens*, of a paid exit whose certificate names none, needs
     `find` to read certificates: later.
 

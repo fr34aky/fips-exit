@@ -23,6 +23,11 @@ struct Shop {
     site: Arc<Site>,
     at: SocketAddr,
     state: PathBuf,
+    /// The exit's npub, as the client names it.
+    npub: String,
+    /// What the relays give the client when it asks for certificates of
+    /// token keys: where this is None, it asks the relays, and reaches none.
+    certificates: std::sync::Mutex<Option<Vec<serde_json::Value>>>,
 }
 
 async fn shop() -> Shop {
@@ -37,7 +42,7 @@ async fn shop() -> Shop {
     tokio::spawn(crate::http::serve(listener, site.clone(), crate::http::Limits::default(), |_| true));
     tokio::spawn(crate::invoices::keep(site.clone()));
     let state = w.dir.join("client-state");
-    Shop { w, site, at, state }
+    Shop { w, site, at, state, npub: NPUB.into(), certificates: Default::default() }
 }
 
 impl Shop {
@@ -45,11 +50,12 @@ impl Shop {
     /// it ended, what it wrote, and what it said beside.
     async fn run(&self, line: &str, input: &str) -> (u8, String, String) {
         let mut args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
-        args.insert(1, NPUB.to_string());
+        args.insert(1, self.npub.clone());
         // By its own name and port, at the socket it listens on here.
         args.extend(["--port".to_string(), "5170".to_string(), "--connect".to_string(), self.at.to_string()]);
         args.extend(["--state".to_string(), self.state.display().to_string()]);
         let input = input.to_string();
+        let certificates = self.certificates.lock().unwrap().clone();
         tokio::task::spawn_blocking(move || {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let ended = fips_exit_pay::run(
@@ -68,6 +74,7 @@ impl Shop {
                     pace: Some(Duration::from_millis(300)),
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(Vec::new()),
+                    certificates: certificates.as_deref(),
                 },
             );
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -89,7 +96,7 @@ impl Shop {
     }
 
     fn kept(&self) -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(self.state.join(format!("{NPUB}.json"))).unwrap()).unwrap()
+        serde_json::from_slice(&std::fs::read(self.state.join(format!("{}.json", self.npub))).unwrap()).unwrap()
     }
 
     /// The package used here, and its key, as they are kept.

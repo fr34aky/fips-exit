@@ -21,6 +21,12 @@
 //! that file has them. **The mint is asked from this node's own address**,
 //! over the internet and not over the mesh.
 //!
+//! Where the exit gives tokens (docs/reputation.md, *Payment channels*),
+//! a channel is given them for each 100 sat or more it paid since its last
+//! ones, asked after the payment, and for what is left at its close: kept
+//! in `reports`, under one report key for the channel, as a purchase's
+//! are (`tokens`).
+//!
 //! What can be lost: what was signed over and not yet used, if the exit
 //! stops serving; and the use of what is locked until the channel expires,
 //! if the exit never closes it. Nothing more, at a mint that is not the
@@ -119,6 +125,8 @@ impl Run {
                 let mut record = self.channel_open_here()?;
                 let view = self.channel_pay(&mut record, sat)?;
                 self.channel_said(around, &record, &view);
+                #[cfg(feature = "find")]
+                self.channel_tokens(around, &record, &view);
                 Ok(DONE)
             }
             Some("keep") => self.channel_keep(around),
@@ -662,6 +670,8 @@ impl Run {
                             ),
                         }
                         self.channel_key(around, &record, &paid);
+                        #[cfg(feature = "find")]
+                        self.channel_tokens(around, &record, &paid);
                         // Did it buy what the exit's price says, within a
                         // hundredth? And is the package live for it?
                         let bought =
@@ -709,7 +719,16 @@ impl Run {
         let mut said: Option<Said> = None;
         if record.state != State::Locking {
             let id = record.id();
-            let mut view = match self.channel_sent(&json!({ "channel": id, "close": true })) {
+            #[cfg(feature = "find")]
+            let (closing, asks) = self.channel_closing(around, &record);
+            #[cfg(not(feature = "find"))]
+            let (closing, asks) = (json!({ "channel": id, "close": true }), false);
+            let sent = self.channel_sent(&closing);
+            #[cfg(feature = "find")]
+            let sent = if asks { self.channel_closed_tokens(around, &id, sent) } else { sent };
+            #[cfg(not(feature = "find"))]
+            let _ = asks;
+            let mut view = match sent {
                 Ok(Ok(view)) => Some(view),
                 Ok(Err(answer)) if record.state == State::Locked && answer.body["code"] == "no-such-channel" => None,
                 Ok(Err(answer)) => {
@@ -866,5 +885,275 @@ impl Run {
             file.display()
         );
         Ok(DONE)
+    }
+}
+
+/// Tokens for what a channel pays (docs/reputation.md, *Payment channels*):
+/// under one report key for the channel, kept in one entry with all it was
+/// given, for 100 sat or more paid since the last ones, and for what is
+/// left at the close.
+#[cfg(feature = "find")]
+impl Run {
+    /// What is kept of the tokens of channel `id`.
+    fn channel_entry(&self, id: &str) -> Option<Value> {
+        self.kept.reports(&self.exit.npub).into_iter().rev().find(|kept| kept["channel"] == id)
+    }
+
+    /// Tokens for what channel `record` paid since its last ones, where
+    /// the exit's `view` says that is 100 sat or more: asked in a request of
+    /// their own, on the balance the exit has, which is paid already, so
+    /// that what becomes of them changes nothing of what is paid. What was
+    /// asked before and not answered is asked again first, as it was.
+    fn channel_tokens(&self, around: &mut Around, record: &Record, view: &Value) {
+        if record.state != State::Open || view["state"] != "open" {
+            return;
+        }
+        let id = record.id();
+        let kept = self.channel_entry(&id);
+        if let Some(entry) = kept.as_ref().filter(|entry| tokens::waits(entry)) {
+            self.channel_tokens_again(around, record, entry);
+            return;
+        }
+        let Some(from) = view["tokens_from"].as_u64() else {
+            // An exit that gives none: said with the first payment.
+            if kept.is_none() {
+                self.channel_without(around, &id, view, "the exit gives no tokens", "");
+            }
+            return;
+        };
+        let balance = view["balance"].as_u64().unwrap_or(0);
+        let without = kept.as_ref().is_some_and(|kept| kept["why"].is_string());
+        if without || balance < from.saturating_add(tokens::CHANNEL_STEP) {
+            return;
+        }
+        let Ok(signature) = record.sign(balance) else { return };
+        let Some(sent) = self.channel_batch(around, record, kept, view, from, balance) else { return };
+        let asked = json!({ "channel": id, "balance": balance, "signature": signature, "tokens": sent });
+        self.channel_tokens_sent(around, &id, &asked);
+    }
+
+    /// What the kept `entry` of channel `record` waits for, asked again as
+    /// it was: the exit answers it with what it signed, if it did.
+    fn channel_tokens_again(&self, around: &mut Around, record: &Record, entry: &Value) {
+        let (Some(sent), Some(balance)) = (tokens::channel_asked_again(entry), entry["balance"].as_u64()) else {
+            return;
+        };
+        let Ok(signature) = record.sign(balance) else { return };
+        let id = record.id();
+        let asked = json!({ "channel": id, "balance": balance, "signature": signature, "tokens": sent });
+        self.channel_tokens_sent(around, &id, &asked);
+    }
+
+    /// Tokens for what channel `record` paid from `from` to `balance`, as
+    /// the exit's `view` has it: blinded with the exit's certificate, and
+    /// kept (in `kept`, or a new entry) before they are sent, or not asked
+    /// for. What the request carries as its `tokens`.
+    fn channel_batch(
+        &self,
+        around: &mut Around,
+        record: &Record,
+        kept: Option<Value>,
+        view: &Value,
+        from: u64,
+        balance: u64,
+    ) -> Option<Value> {
+        let id = record.id();
+        let found = self.channel_certificate(around, kept.as_ref(), &id, view)?;
+        let mut entry = kept.unwrap_or_else(|| json!({ "channel": id }));
+        if let Some(package) = view["package"].as_str().filter(|package| show::is_package_id(package)) {
+            entry["package"] = json!(package);
+        }
+        let sent = tokens::channel_asking(&mut entry, &self.exit_key(), &found, from, balance, now())?;
+        let kept = self.kept.change_reports(&self.exit.npub, now(), |reports| {
+            reports.retain(|kept| kept["channel"] != id.as_str());
+            reports.push(entry);
+        });
+        match kept {
+            Ok(()) => Some(sent),
+            Err(why) => {
+                note!(
+                    around,
+                    "fips-exit-pay: the channel's tokens are not asked for: what unblinds them cannot be kept ({why})"
+                );
+                None
+            }
+        }
+    }
+
+    /// The exit's certificate for channel `id`'s next tokens: the one its
+    /// tokens were given with before, where the terms still name its keys,
+    /// or else the relays'. None where tokens are not to be asked for now.
+    fn channel_certificate(
+        &self,
+        around: &mut Around,
+        kept: Option<&Value>,
+        id: &str,
+        view: &Value,
+    ) -> Option<tokens::Found> {
+        let terms = self.terms_of().ok()?;
+        if let (Some((period, keys)), Some(kept)) = (tokens::named(&terms), kept)
+            && tokens::current(period, now())
+        {
+            for event in tokens::certificates_of(kept) {
+                let tags: Option<Vec<Vec<String>>> = serde_json::from_value(event["tags"].clone()).ok();
+                let certificate = tags
+                    .zip(event["created_at"].as_u64())
+                    .and_then(|(tags, created_at)| fips_exit_proto::tokens::Certificate::read(&tags, created_at));
+                if let Some(certificate) =
+                    certificate.filter(|certificate| certificate.period == period && certificate.key_set() == keys)
+                {
+                    return Some(tokens::Found { certificate, event });
+                }
+            }
+        }
+        let relays = find::relays_asked(&self.asked).unwrap_or_default();
+        match self.certified(around, &terms, &relays) {
+            Ok(found) => Some(found),
+            Err(without) if without.by_exit => {
+                self.channel_without(around, id, view, without.why, &without.said);
+                None
+            }
+            // Perhaps this node's doing: asked again with the next payment.
+            Err(without) => {
+                note!(
+                    around,
+                    "fips-exit-pay: {}{}: the channel's tokens are asked for again with its next payment",
+                    without.why,
+                    without.said
+                );
+                None
+            }
+        }
+    }
+
+    /// Channel `id` is paid without tokens, by the exit's doing, `why`:
+    /// said, and kept so.
+    fn channel_without(&self, around: &mut Around, id: &str, view: &Value, why: &str, said: &str) {
+        note!(
+            around,
+            "fips-exit-pay: {why}{said}: the channel is paid without tokens, and a problem with it cannot be reported"
+        );
+        let (now, balance) = (now(), view["balance"].as_u64().unwrap_or(0));
+        let package = view["package"].as_str().filter(|package| show::is_package_id(package)).map(str::to_string);
+        let _ = self.kept.change_reports(&self.exit.npub, now, |reports| {
+            match reports.iter_mut().rev().find(|kept| kept["channel"] == id) {
+                Some(kept) => {
+                    kept["why"] = json!(why);
+                    kept["by_exit"] = json!(true);
+                    kept["asked"] = json!([]);
+                }
+                None => {
+                    let mut entry = tokens::without(balance, now, why, true);
+                    entry["channel"] = json!(id);
+                    if let Some(package) = package {
+                        entry["package"] = json!(package);
+                    }
+                    reports.push(entry);
+                }
+            }
+        });
+    }
+
+    /// Send what asks for channel `id`'s tokens, and see what came of it.
+    fn channel_tokens_sent(&self, around: &mut Around, id: &str, asked: &Value) {
+        match self.channel_sent(asked) {
+            Ok(Ok(view)) => self.channel_tokens_came(around, id, &view),
+            // Refused: not given, which the exit would have answered with
+            // what it signed. The next payment asks anew.
+            Ok(Err(answer)) => {
+                self.channel_batch_dropped(id);
+                note!(
+                    around,
+                    "fips-exit-pay: the exit gave no tokens ({}): the next payment asks again",
+                    refusal(&answer)
+                );
+            }
+            Err(Stop::Failed(why)) => {
+                self.channel_batch_dropped(id);
+                note!(around, "fips-exit-pay: the exit gave no tokens ({why}): the next payment asks again");
+            }
+            Err(Stop::Waiting(why)) | Err(Stop::Usage(why)) => note!(
+                around,
+                "fips-exit-pay: whether the exit gave the channel's tokens is not known ({why}): its next payment asks \
+                 again, for the same"
+            ),
+        }
+    }
+
+    /// What the exit's answer `view` carries of channel `id`'s tokens.
+    fn channel_tokens_came(&self, around: &mut Around, id: &str, view: &Value) {
+        let package = view["package"].as_str().unwrap_or_default();
+        self.tokens_came(around, ("channel", id), "", package, view, false);
+    }
+
+    /// What channel `id` waits for is not given: dropped.
+    fn channel_batch_dropped(&self, id: &str) {
+        if self.channel_entry(id).is_some_and(|entry| tokens::waits(&entry)) {
+            let _ = self.kept.change_reports(&self.exit.npub, now(), |reports| {
+                if let Some(kept) = reports.iter_mut().rev().find(|kept| kept["channel"] == id) {
+                    kept["asked"] = json!([]);
+                }
+            });
+        }
+    }
+
+    /// What asks the exit to close channel `record`: with tokens for what is
+    /// left of it since its last ones, where there is any, and whether it
+    /// does. What it waits for is asked again first.
+    fn channel_closing(&self, around: &mut Around, record: &Record) -> (Value, bool) {
+        let id = record.id();
+        let plain = json!({ "channel": id, "close": true });
+        let seen = |run: &Self| {
+            let answer = ask(&run.exit, "GET", &format!("/v1/channel/{id}"), None, QUESTION).ok();
+            answer.filter(|answer| answer.status == 200).map(|answer| answer.body)
+        };
+        if record.state != State::Open {
+            return (plain, false);
+        }
+        let Some(mut view) = seen(self) else { return (plain, false) };
+        if let Some(entry) = self.channel_entry(&id).filter(tokens::waits) {
+            self.channel_tokens_again(around, record, &entry);
+            let Some(again) = seen(self) else { return (plain, false) };
+            view = again;
+        }
+        let kept = self.channel_entry(&id);
+        let (Some(from), Some(balance)) = (view["tokens_from"].as_u64(), view["balance"].as_u64()) else {
+            return (plain, false);
+        };
+        let settled = kept.as_ref().is_some_and(|kept| kept["why"].is_string() || tokens::waits(kept));
+        if balance <= from || settled {
+            return (plain, false);
+        }
+        match self.channel_batch(around, record, kept, &view, from, balance) {
+            Some(sent) => (json!({ "channel": id, "close": true, "balance": balance, "tokens": sent }), true),
+            None => (plain, false),
+        }
+    }
+
+    /// What came of a close that asked for tokens, `sent`: where the exit
+    /// refused them, it is asked to close the channel without.
+    fn channel_closed_tokens(
+        &self,
+        around: &mut Around,
+        id: &str,
+        sent: Result<Result<Value, Answer>, Stop>,
+    ) -> Result<Result<Value, Answer>, Stop> {
+        match sent {
+            Ok(Err(answer)) if ["tokens", "token-keys"].contains(&answer.body["code"].as_str().unwrap_or_default()) => {
+                self.channel_batch_dropped(id);
+                note!(
+                    around,
+                    "fips-exit-pay: the exit gives no tokens for what is left of the channel ({}): it is asked to close \
+                     it without",
+                    refusal(&answer)
+                );
+                self.channel_sent(&json!({ "channel": id, "close": true }))
+            }
+            Ok(Ok(view)) => {
+                self.channel_tokens_came(around, id, &view);
+                Ok(Ok(view))
+            }
+            other => other,
+        }
     }
 }

@@ -2,21 +2,7 @@ use super::*;
 use crate::find::tests::{signed, signed_saying};
 use fips_exit_proto::tokens::blind_rsa_signatures::DefaultRng;
 use fips_exit_proto::tokens::{KEY_BITS, KeyPair};
-use std::cell::RefCell;
 use std::sync::OnceLock;
-
-thread_local! {
-    /// In a test, what every relay gives when it is asked for certificates.
-    pub(crate) static GIVEN: RefCell<Option<Vec<Value>>> = const { RefCell::new(None) };
-}
-
-/// As if every relay asked for certificates gave `events`, while `f` runs.
-pub(crate) fn relays_giving<T>(events: Vec<Value>, f: impl FnOnce() -> T) -> T {
-    GIVEN.with(|given| *given.borrow_mut() = Some(events));
-    let done = f();
-    GIVEN.with(|given| *given.borrow_mut() = None);
-    done
-}
 
 /// Five token keys, made once for all the tests.
 pub(crate) fn pairs() -> &'static [KeyPair] {
@@ -219,4 +205,41 @@ fn a_purchase_by_token_is_kept_under_the_tokens_hash() {
     let id = token_id("cashuBtoken");
     assert_eq!(id, token_id("cashuBtoken\n"));
     assert!(id.len() == 64 && id != token_id("cashuBother") && !id.contains("cashu"));
+}
+
+#[test]
+fn a_channel_keeps_one_report_key_and_adds_what_each_payment_is_given() {
+    let (exit, now) = (key_of(7), 1_800_000_000);
+    let mut entry = json!({ "channel": "c".repeat(64) });
+    let sent = channel_asking(&mut entry, &exit, &found(), 0, 150, now).unwrap();
+    assert_eq!((&sent["from"], sent["blinded"].as_array().unwrap().len()), (&json!(0), 6));
+    assert_eq!((&sent["keys"], channel_asked_again(&entry)), (&json!(certificate(700).key_set()), Some(sent.clone())));
+    let (report, key) = (entry["report"].clone(), entry["key"].clone());
+    let signatures = signatures_for(&entry);
+    assert_eq!(given(&mut entry, Some(&signatures), &exit), Given::Tokens(6, 150));
+    assert_eq!(entry["certificates"], json!([found().event]));
+    // The next payment's: under the same report key, from where those end.
+    let sent = channel_asking(&mut entry, &exit, &found(), 150, 250, now + 60).unwrap();
+    assert_eq!((&sent["from"], sent["blinded"].as_array().unwrap().len()), (&json!(150), 1));
+    assert_eq!(
+        (&entry["report"], &entry["key"], &entry["at"], &entry["sat"]),
+        (&report, &key, &json!(now), &json!(250))
+    );
+    let signatures = signatures_for(&entry);
+    assert_eq!(given(&mut entry, Some(&signatures), &exit), Given::Tokens(1, 100));
+    assert_eq!(entry["tokens"].as_array().unwrap().len(), 7);
+    // One that does not check: those before stay, and the channel is one
+    // without by the exit's doing.
+    channel_asking(&mut entry, &exit, &found(), 250, 280, now + 120).unwrap();
+    assert_eq!(given(&mut entry, None, &exit), Given::Unchecked);
+    assert_eq!((entry["tokens"].as_array().unwrap().len(), &entry["by_exit"]), (7, &json!(true)));
+    entry["package"] = json!("p0123456789abcdef");
+    assert_eq!(counted(std::slice::from_ref(&entry), now), (0, 1));
+    // Nothing paid since: nothing to ask for.
+    assert_eq!(channel_asking(&mut json!({ "channel": "c".repeat(64) }), &exit, &found(), 280, 280, now), None);
+    // A certificate is listed once, the latest with those before.
+    let mut two = json!({ "certificate": certificate_event(7, 701), "certificates": [found().event] });
+    assert_eq!(certificates_of(&two), vec![found().event, certificate_event(7, 701)]);
+    two["certificate"] = found().event;
+    assert_eq!(certificates_of(&two), vec![found().event]);
 }

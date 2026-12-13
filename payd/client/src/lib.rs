@@ -168,6 +168,10 @@ pub struct Around<'a> {
     /// The adverts exits announce on this network, listened for so long:
     /// [`lan`], but for a test.
     pub lan: &'a (dyn Fn(Duration) -> Result<Vec<serde_json::Value>, String> + Sync),
+    /// What every relay gives when it is asked for the certificates of
+    /// exits' token keys, in the place of the relays, for a test; None:
+    /// the relays are asked.
+    pub certificates: Option<&'a [serde_json::Value]>,
 }
 
 /// The signed adverts exits announce on this network (mDNS), within
@@ -646,6 +650,16 @@ enum Plan {
     Unasked,
 }
 
+/// Why tokens are not asked for: in a few words, whether that is the
+/// exit's doing (and so says *gave no tokens* of it) or may be this
+/// node's, and what more there is to say of it.
+#[cfg(feature = "find")]
+struct Without {
+    why: &'static str,
+    by_exit: bool,
+    said: String,
+}
+
 /// Where a purchase this run waited for is paid and its tokens are not
 /// signed yet, the order is asked about again this many times.
 #[cfg(feature = "find")]
@@ -944,47 +958,17 @@ impl Run {
             }
             return Ok(Plan::Again(kept["report"].as_str().unwrap_or_default().to_string()));
         }
-        let named = tokens::named(terms);
-        if let Some((period, _)) = &named
-            && !tokens::current(*period, now)
-        {
-            let why = "the exit's terms name token keys of another period (or this node's clock is wrong)";
-            return Ok(self.without(around, why, false));
-        }
-        let period = named.as_ref().map_or_else(|| fips_exit_proto::tokens::period_of(now), |(period, _)| *period);
-        if !self.json() {
-            say!(around, "reading the exit's token keys on the relays ...");
-        }
-        let (asking, mut failed) = find::reachable(&relays, around);
-        let (events, more, answered) = tokens::certificates(&asking, period);
-        failed.extend(more.into_iter().map(|why| (String::new(), why)));
         let exit = self.exit_key();
-        let entry = match tokens::among(&events, &exit, period, named.as_ref().map(|(_, keys)| keys.as_str())) {
-            tokens::Certified::Same(found) => tokens::asking(price, &exit, &found, now),
-            tokens::Certified::Other => {
-                return Ok(self.without(around, "the exit's token keys are not those on the relays", true));
-            }
-            tokens::Certified::Nothing if named.is_none() => {
-                return Ok(self.without(around, "the exit gives no tokens", true));
-            }
-            tokens::Certified::Nothing => {
-                let why = "no relay has the exit's certificate of its token keys";
-                let said = match failed.first() {
-                    Some((url, first)) => {
-                        let url = if url.is_empty() { String::new() } else { format!("{}: ", plain(url, 80)) };
-                        format!(
-                            " ({} of {} relays gave nothing; {url}{})",
-                            failed.len(),
-                            relays.len(),
-                            plain(first, 120)
-                        )
-                    }
-                    None => String::new(),
-                };
-                note!(around, "fips-exit-pay: {why}{said}: it is bought without tokens");
-                // The exit's doing only where a relay answered: else this
-                // node's network may reach none.
-                return Ok(Plan::Without(why.into(), answered > 0));
+        let entry = match self.certified(around, terms, &relays) {
+            Ok(found) => tokens::asking(price, &exit, &found, now),
+            Err(without) => {
+                note!(
+                    around,
+                    "fips-exit-pay: {}{}: it is bought without tokens, and a problem with it cannot be reported",
+                    without.why,
+                    without.said
+                );
+                return Ok(Plan::Without(without.why.into(), without.by_exit));
             }
         };
         let Some((mut entry, sent)) = entry else {
@@ -1004,6 +988,52 @@ impl Run {
             Err(why) => {
                 note!(around, "fips-exit-pay: no tokens are asked for: what unblinds them cannot be kept ({why})");
                 Ok(Plan::Unasked)
+            }
+        }
+    }
+
+    /// The exit's certificate of the key set its `terms` name, from
+    /// `relays` (docs/reputation.md, *At purchase*); or why tokens are not
+    /// to be asked for.
+    #[cfg(feature = "find")]
+    fn certified(&self, around: &mut Around, terms: &Value, relays: &[find::Relay]) -> Result<tokens::Found, Without> {
+        let now = now();
+        let named = tokens::named(terms);
+        if let Some((period, _)) = &named
+            && !tokens::current(*period, now)
+        {
+            let why = "the exit's terms name token keys of another period (or this node's clock is wrong)";
+            return Err(Without { why, by_exit: false, said: String::new() });
+        }
+        let period = named.as_ref().map_or_else(|| fips_exit_proto::tokens::period_of(now), |(period, _)| *period);
+        if !self.json() {
+            say!(around, "reading the exit's token keys on the relays ...");
+        }
+        let (asking, mut failed) = find::reachable(relays, around);
+        let (events, more, answered) = tokens::certificates(&asking, period, around.certificates);
+        failed.extend(more.into_iter().map(|why| (String::new(), why)));
+        let by_exit = |why| Err(Without { why, by_exit: true, said: String::new() });
+        match tokens::among(&events, &self.exit_key(), period, named.as_ref().map(|(_, keys)| keys.as_str())) {
+            tokens::Certified::Same(found) => Ok(found),
+            tokens::Certified::Other => by_exit("the exit's token keys are not those on the relays"),
+            tokens::Certified::Nothing if named.is_none() => by_exit("the exit gives no tokens"),
+            tokens::Certified::Nothing => {
+                let said = match failed.first() {
+                    Some((url, first)) => {
+                        let url = if url.is_empty() { String::new() } else { format!("{}: ", plain(url, 80)) };
+                        format!(
+                            " ({} of {} relays gave nothing; {url}{})",
+                            failed.len(),
+                            relays.len(),
+                            plain(first, 120)
+                        )
+                    }
+                    None => String::new(),
+                };
+                // The exit's doing only where a relay answered: else this
+                // node's network may reach none.
+                let why = "no relay has the exit's certificate of its token keys";
+                Err(Without { why, by_exit: answered > 0, said })
             }
         }
     }
@@ -1071,7 +1101,10 @@ impl Run {
         loop {
             let kept = self.kept.reports(&self.exit.npub);
             let Some(entry) = kept.iter().rev().find(|kept| kept[field] == id) else { return };
-            if !tokens::waits(entry) && entry["package"] == package && entry["order"] == order {
+            if !tokens::waits(entry)
+                && entry["package"] == package
+                && (entry["order"] == order || !show::is_order_id(order))
+            {
                 return;
             }
             let given = self.kept.change_reports(&self.exit.npub, now(), |reports| {
@@ -1108,9 +1141,10 @@ impl Run {
                 Ok(Some((tokens::Given::NotYet, _))) => {
                     // A purchase by token whose answer named no order: the
                     // same token again is answered with its signatures.
-                    let again = match show::is_order_id(order) {
-                        true => format!("`fips-exit-pay order {} {order}` asks for them again", self.exit.npub),
-                        false => "the same again, with the same token, asks for them: it is not paid twice".into(),
+                    let again = match (field, show::is_order_id(order)) {
+                        ("channel", _) => "the channel asks for them again with its next payment, or its close".into(),
+                        (_, true) => format!("`fips-exit-pay order {} {order}` asks for them again", self.exit.npub),
+                        _ => "the same again, with the same token, asks for them: it is not paid twice".into(),
                     };
                     note!(around, "fips-exit-pay: its tokens are not signed yet: {again}");
                     return;
@@ -1801,6 +1835,7 @@ mod tests {
                 pace: None,
                 client_config: "/nonexistent/client.conf",
                 lan: &|_| Ok(Vec::new()),
+                certificates: None,
             },
         );
         (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -1860,6 +1895,7 @@ mod tests {
                     pace: None,
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(Vec::new()),
+                    certificates: None,
                 },
             );
             let err = String::from_utf8(err).unwrap();
@@ -1902,6 +1938,7 @@ mod tests {
                 pace: None,
                 client_config: path.to_str().unwrap(),
                 lan: &|_| Ok(Vec::new()),
+                certificates: None,
             },
         );
         (ended, String::from_utf8(err).unwrap(), looked_up.into_inner())
@@ -1965,6 +2002,7 @@ mod tests {
                     pace: None,
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(Vec::new()),
+                    certificates: None,
                 },
             );
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -2052,6 +2090,7 @@ mod tests {
                     pace: None,
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(Vec::new()),
+                    certificates: None,
                 },
             )
         };
@@ -2067,6 +2106,17 @@ mod tests {
     /// `answers`, one for each request. How it ended, what it wrote, what
     /// it said beside, and what the stand-in was asked.
     fn against(line: &str, answers: Vec<Vec<u8>>, state: &std::path::Path) -> (u8, String, String, Vec<String>) {
+        against_with(line, answers, state, None)
+    }
+
+    /// The same, with the relays giving `certificates` where they are asked
+    /// for them.
+    fn against_with(
+        line: &str,
+        answers: Vec<Vec<u8>>,
+        state: &std::path::Path,
+        certificates: Option<&[Value]>,
+    ) -> (u8, String, String, Vec<String>) {
         let (exit, served) = http::testing::service(answers);
         let line = format!("{line} --connect {} --state {}", exit.at, state.display());
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -2082,6 +2132,7 @@ mod tests {
                 pace: Some(Duration::from_millis(20)),
                 client_config: "/nonexistent/client.conf",
                 lan: &|_| Ok(Vec::new()),
+                certificates,
             },
         );
         // The stand-in ends once it has given its last answer, a moment
@@ -2287,7 +2338,7 @@ mod tests {
             [vec![ok(&terms), created(&waiting(RIGHT, 1500))], vec![ok(&unsigned); 1 + TOKEN_LOOKS], vec![ok(&key)]]
                 .concat();
         let line = format!("buy {npub} 1gb --invoice");
-        let (ended, out, err, asked) = tokens::tests::relays_giving(relays, || against(&line, answers, &state));
+        let (ended, out, err, asked) = against_with(&line, answers, &state, Some(&relays));
         assert_eq!((ended, asked.len()), (DONE, 7), "{out}{err}");
         assert!(out.contains("reading the exit's token keys on the relays"), "{out}");
         assert!(
@@ -2326,7 +2377,7 @@ mod tests {
         let answers = vec![ok(&terms), created(&made), ok(&ended_unpaid)];
         let line = format!("buy {npub} 1gb --invoice");
         let relays = vec![tokens::tests::certificate_event(7, period)];
-        let (ended, _, err, _) = tokens::tests::relays_giving(relays, || against(&line, answers, &state));
+        let (ended, _, err, _) = against_with(&line, answers, &state, Some(&relays));
         assert!(ended == FAILED && err.contains("nothing was paid for it"), "{err}");
         assert_eq!(reports_at(&state, &npub), kept, "the paid purchase's stays");
         let _ = std::fs::remove_dir_all(&state);
@@ -2343,7 +2394,7 @@ mod tests {
             http::testing::json("503 Service Unavailable", "{\"error\":\"Not known yet.\",\"code\":\"not-yet\"}");
         let line = format!("buy {npub} 1gb --token-file -");
         let answers = [vec![ok(&terms)], vec![not_yet; TRIES]].concat();
-        let (ended, _, _, first) = tokens::tests::relays_giving(relays(), || against(&line, answers, &state));
+        let (ended, _, _, first) = against_with(&line, answers, &state, Some(&relays()));
         assert_eq!(ended, WAITING);
         let kept = reports_at(&state, &npub);
         assert_eq!((kept.len(), &kept[0]["token"]), (1, &json!(tokens::token_id("cashuBtoken"))));
@@ -2368,7 +2419,7 @@ mod tests {
         assert!(tokens::waits(&reports_at(&state, &npub)[0]));
         let signatures = tokens::tests::signatures_for(&kept[0]);
         let answers = vec![ok(&terms), ok(&bought(signatures.clone()))];
-        let (ended, out, err, again) = tokens::tests::relays_giving(Vec::new(), || against(&line, answers, &state));
+        let (ended, out, err, again) = against_with(&line, answers, &state, Some(&Vec::new()));
         assert_eq!(ended, DONE, "{err}");
         assert_eq!(carries(&again[1]), Some(sent));
         assert!(
@@ -2386,21 +2437,19 @@ mod tests {
         std::fs::write(&file, "cashuBother").unwrap();
         let used = http::testing::json("409 Conflict", "{\"error\":\"This token was spent.\",\"code\":\"used\"}");
         let line = format!("buy {npub} 1gb --token-file {}", file.display());
-        let (ended, _, _, refused) =
-            tokens::tests::relays_giving(relays(), || against(&line, vec![ok(&terms), used.clone()], &state));
+        let (ended, _, _, refused) = against_with(&line, vec![ok(&terms), used.clone()], &state, Some(&relays()));
         assert!(ended == FAILED && carries(&refused[1]).is_some());
         assert_eq!(reports_at(&state, &npub).len(), 1);
         // And so does one turned away unread.
         let unread = b"HTTP/1.1 413 Payload Too Large\r\ncontent-type: text/plain\r\n\r\ntoo long\n".to_vec();
-        let (ended, _, err, _) =
-            tokens::tests::relays_giving(relays(), || against(&line, vec![ok(&terms), unread], &state));
+        let (ended, _, err, _) = against_with(&line, vec![ok(&terms), unread], &state, Some(&relays()));
         assert!(ended == FAILED && err.contains("413"), "{err}");
         assert_eq!(reports_at(&state, &npub).len(), 1);
         // But where an answer was lost first, the exit may have taken it:
         // what was kept stays, for the same token again.
         let lost = b"HTTP/1.1 200 OK\r\ncontent-le".to_vec();
         let answers = vec![ok(&terms), lost, used];
-        let (ended, _, _, _) = tokens::tests::relays_giving(relays(), || against(&line, answers, &state));
+        let (ended, _, _, _) = against_with(&line, answers, &state, Some(&relays()));
         assert_eq!(ended, FAILED);
         let kept = reports_at(&state, &npub);
         let other = kept.iter().find(|kept| kept["token"] == tokens::token_id("cashuBother")).unwrap();
@@ -2451,7 +2500,7 @@ mod tests {
             let line = format!("buy {npub} 1gb --token-file {}", file.display());
             let answers = vec![ok(terms), ok(&bought)];
             let (ended, _, err, asked) = match relays {
-                Some(relays) => tokens::tests::relays_giving(relays, || against(&line, answers, &state)),
+                Some(relays) => against_with(&line, answers, &state, Some(&relays)),
                 None => against(&line, answers, &state),
             };
             assert_eq!(ended, DONE, "{why}: {err}");

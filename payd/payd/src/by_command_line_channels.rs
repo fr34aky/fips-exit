@@ -10,8 +10,13 @@ use crate::sync::unix_now;
 /// An exit that takes channels at its mint, which it has tested: answering
 /// on a socket, and keeping its channels as a service does.
 async fn shop(fee_ppk: u64) -> Shop {
+    shop_as(fee_ppk, NPUB).await
+}
+
+/// The same, for the exit `npub`.
+async fn shop_as(fee_ppk: u64, npub: &str) -> Shop {
     let w = world_with(fee_ppk, Duration::from_secs(600), 3600, "", "CHANNEL_MINTS=@mint\n").await;
-    let site = w.as_exit(NPUB, |_| {});
+    let site = w.as_exit(npub, |_| {});
     let mint = w.the_mint();
     let passed = ChannelTest {
         mint: mint.name.clone(),
@@ -34,7 +39,7 @@ async fn shop(fee_ppk: u64) -> Shop {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let state = w.dir.join("client-state");
-    Shop { w, site, at, state }
+    Shop { w, site, at, state, npub: npub.into(), certificates: Default::default() }
 }
 
 impl Shop {
@@ -328,4 +333,110 @@ async fn a_channel_the_exit_took_without_its_answer_arriving_is_closed_all_the_s
     assert_eq!(ended, DONE, "{out}{err}");
     assert!(out.contains("the exit closed it at 0 of 64 sat") && out.contains("64 sat came home"), "{out}");
     assert_eq!(shop.home().0, 64);
+}
+
+/// The exit whose key's secret is 32 bytes of 7: its key, and its npub.
+fn exit_seven() -> ([u8; 32], String) {
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let keypair = bitcoin::secp256k1::Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+    let key = keypair.x_only_public_key().0.serialize();
+    (key, fips_exit_pay::find::npub_of(&key))
+}
+
+/// The certificate of `set`, signed by that exit, as `fips-exit advert`
+/// signs it.
+fn certificate_of(set: &crate::tokens::KeySet) -> serde_json::Value {
+    use fips_exit_proto::tokens::{Certificate, hex};
+    use sha2::{Digest, Sha256};
+    let certificate = Certificate { period: set.period, keys: set.keys.iter().map(|(_, der)| der.clone()).collect() };
+    let (tags, created_at) = (certificate.tags().unwrap(), certificate.created_at());
+    let secp = bitcoin::secp256k1::Secp256k1::new();
+    let keypair = bitcoin::secp256k1::Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+    let pubkey = hex(&keypair.x_only_public_key().0.serialize());
+    let said = serde_json::json!([0, pubkey, created_at, fips_exit_proto::KIND, tags, ""]).to_string();
+    let id: [u8; 32] = Sha256::digest(said.as_bytes()).into();
+    let sig = secp.sign_schnorr_no_aux_rand(&bitcoin::secp256k1::Message::from_digest(id), &keypair);
+    serde_json::json!({ "id": hex(&id), "pubkey": pubkey, "created_at": created_at, "kind": fips_exit_proto::KIND,
+                        "tags": tags, "content": "", "sig": hex(&sig.serialize()) })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_from_the_command_line_is_given_tokens_for_what_it_pays() {
+    let (exit, npub) = exit_seven();
+    let shop = shop_as(0, &npub).await;
+    let set = crate::tokens::ensure(&shop.site).await.unwrap().remove(0);
+    let certificate = certificate_of(&set);
+    let reports = || shop.kept()["reports"].as_array().cloned().unwrap_or_default();
+    let of = |id: &str| reports().into_iter().find(|entry| entry["channel"] == id);
+
+    // Relays that answer and have no certificate: the channel is paid
+    // without tokens, by the exit's doing, and it is kept so.
+    *shop.certificates.lock().unwrap() = Some(Vec::new());
+    let token = shop.token_file(400, "first").await;
+    let (ended, _, err) = shop.run(&format!("channel open --token-file {}", token.display()), "").await;
+    assert_eq!(ended, DONE, "{err}");
+    let first = shop.kept_channel()["channel"].as_str().unwrap().to_string();
+    let (ended, _, err) = shop.run("channel pay 150", "").await;
+    assert_eq!(ended, DONE, "{err}");
+    assert!(err.contains("no relay has the exit's certificate") && err.contains("paid without tokens"), "{err}");
+    let without = of(&first).unwrap();
+    assert_eq!((&without["tokens"], &without["by_exit"]), (&serde_json::json!([]), &true.into()));
+    let (ended, out, err) = shop.run("channel close", "").await;
+    assert!(ended == DONE && !out.contains("given"), "{out}{err}");
+    assert_eq!(shop.site.store.channel_tokens_through(&first).unwrap(), 0);
+
+    // With the certificate on the relays: tokens for 100 sat or more paid
+    // since the last ones, in a request of their own.
+    *shop.certificates.lock().unwrap() = Some(vec![certificate.clone()]);
+    let token = shop.token_file(1000, "second").await;
+    let (ended, _, err) = shop.run(&format!("channel open --token-file {}", token.display()), "").await;
+    assert_eq!(ended, DONE, "{err}");
+    let second = shop.kept_channel()["channel"].as_str().unwrap().to_string();
+    let (ended, out, err) = shop.run("channel pay 50", "").await;
+    assert!(ended == DONE && !out.contains("given") && of(&second).is_none(), "{out}{err}");
+    let (ended, out, err) = shop.run("channel pay 100", "").await;
+    assert_eq!(ended, DONE, "{err}");
+    assert!(out.contains("reading the exit's token keys") && out.contains("given 6 tokens, for 150 sat"), "{out}");
+    let report = of(&second).unwrap()["report"].clone();
+    // The relays have nothing now: the certificate kept with the channel's
+    // tokens serves, and they are not asked.
+    *shop.certificates.lock().unwrap() = Some(Vec::new());
+    let (ended, out, err) = shop.run("channel pay 100", "").await;
+    assert_eq!(ended, DONE, "{err}");
+    assert!(!out.contains("reading the exit's token keys") && out.contains("given 1 token, for 100 sat"), "{out}");
+    let (ended, out, _) = shop.run("channel pay 30", "").await;
+    assert!(ended == DONE && !out.contains("given"), "{out}");
+    // What is left since, at the close: less than 100 sat, once.
+    let (ended, out, err) = shop.run("channel close", "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+    assert!(out.contains("given 3 tokens, for 30 sat") && out.contains("the exit closed it at 280"), "{out}");
+    assert_eq!(shop.site.store.channel_tokens_through(&second).unwrap(), 280);
+
+    // One report key for the channel, and each token checks against the
+    // exit's certificate.
+    let entry = of(&second).unwrap();
+    assert!(!fips_exit_pay::tokens::waits(&entry) && entry["report"] == report, "{entry}");
+    assert_eq!(entry["certificates"], serde_json::json!([certificate]));
+    let report: [u8; 32] = from_hex(report.as_str().unwrap());
+    let given = entry["tokens"].as_array().unwrap();
+    assert_eq!(given.len(), 10);
+    let mut sat = 0;
+    for token in given {
+        use fips_exit_proto::tokens::{DENOMINATIONS, from_base64, key_id, message, read_key, verify};
+        let at =
+            set.keys.iter().position(|(_, der)| fips_exit_proto::tokens::hex(&key_id(der)) == token["key"]).unwrap();
+        let key = read_key(&set.keys[at].1).unwrap();
+        let nonce: [u8; 32] = from_hex(token["nonce"].as_str().unwrap());
+        let signature = from_base64(token["signature"].as_str().unwrap()).unwrap();
+        assert!(verify(&key, &signature, &message(&exit, &report, &nonce)));
+        sat += DENOMINATIONS[at];
+    }
+    assert_eq!(sat, 280);
+    assert_eq!(fips_exit_pay::tokens::counted(&reports(), unix_now()), (1, 1));
+}
+
+fn from_hex<const N: usize>(text: &str) -> [u8; N] {
+    let bytes: Vec<u8> =
+        (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap()).collect();
+    bytes.try_into().unwrap()
 }

@@ -164,6 +164,25 @@ prune.
 
 ## Keeping it up to date
 
+Update the relay before the exits that publish to it, or with them: a
+policy older than an exit refuses what is new in what the exit sends,
+until it is updated. Nothing is lost meanwhile: each of the exit's runs
+gives the relay again what it lacks.
+
+Updating puts the new `write-policy.py` and `strfry.conf` in place of
+those in `/opt/fips-relay`. If you changed either, see your changes
+first, before pulling, while the clone still has the files you copied:
+
+```sh
+diff fips-exit/relay/write-policy.py /opt/fips-relay/write-policy.py
+diff fips-exit/relay/strfry.conf /opt/fips-relay/strfry.conf
+```
+
+Nothing printed: you changed nothing. Otherwise keep what it shows, and
+make those changes again after the update. Keys of your own belong in
+`authors`, which updating leaves alone, as it leaves what the relay holds
+and the pruned lists' record.
+
 ```sh
 git -C fips-exit pull
 sudo cp fips-exit/relay/* /opt/fips-relay/
@@ -176,8 +195,27 @@ place anew, and:
 sudo systemctl restart fips-relay
 ```
 
-strfry's version is the image's tag in `start`. What the relay holds, the
-pruned lists' record and `authors` stay as they are.
+strfry's version is the image's tag in `start`.
+
+To check it:
+
+```sh
+sudo journalctl -u fips-relay -n 20
+if held=$(sudo docker exec fips-relay ./strfry scan '{"kinds":[30078],"#t":["fips-exit-tokens"]}' 2>/dev/null); then echo "$held" | grep -c .; else echo "strfry cannot be asked"; fi
+```
+
+The log shows strfry started, and no `Traceback` from the write policy.
+The second asks strfry as the policy does: it prints the number of exits'
+certificates the relay holds, 0 or more, or *strfry cannot be asked*
+where the relay is not running or its scan fails (*When something is
+wrong*). Within the hour, each exit that publishes here says in its own
+log (`sudo journalctl -u fips-exit-advert`, on the exit) that the relay
+took its advert, `ws://npub1….fips: accepted`, and the certificates and
+stamps it lacked, `… certificates and stamps given`. What the relay
+refuses, the exit's log has as `refused as: blocked:` and the relay's
+reason. *this relay on the mesh takes …*, a list of what it takes, means
+the relay is older than the exit and does not know what it was sent; any
+other reason is one of the relay's checks.
 
 ## When something is wrong
 

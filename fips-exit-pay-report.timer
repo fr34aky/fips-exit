@@ -1,0 +1,12 @@
+[Unit]
+Description=fips-exit-pay: send the reports of exits that are due, every hour
+
+[Timer]
+# A report goes out 2 to 26 hours after it is made, from the first run
+# after that; each run at a random time in its hour, so that when a report
+# appears says nothing of when the timer runs.
+OnCalendar=hourly
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

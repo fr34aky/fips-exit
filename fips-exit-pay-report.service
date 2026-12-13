@@ -1,0 +1,9 @@
+[Unit]
+Description=fips-exit-pay: send the reports of exits that are due
+Documentation=https://github.com/fr34aky/fips-exit/blob/main/docs/reputation.md
+
+[Service]
+Type=oneshot
+# The timer waits a random time first, drawn afresh each hour: so does
+# `report --send` without --no-wait, run by hand. It talks to no exit.
+ExecStart=/usr/local/bin/fips-exit-pay report --send --no-wait

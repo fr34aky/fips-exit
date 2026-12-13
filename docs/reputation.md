@@ -902,6 +902,15 @@ weight is the report's.
   itself is checked where secp256k1 is (`fips-exit-pay`, the relay on the
   mesh, `fips-exit advert`). A name has exactly these five tags, no
   expiration: a reader shows a name only beside a report it holds.
+- *As built* (3b, part 4), in `fips-exit-pay` (`client/src/report.rs`):
+  `report <exit> --name <npub>` prints the name with its proof, dated now,
+  for the purchase whose report is made (the newest, or `--order`'s), and
+  `--publish-name <file>` checks the signed event as a reader does (id,
+  signature, the five tags, the proof by the report key over its author
+  and this exit) before it keeps it to go with the report, or alone a
+  while later where the report has gone. Both refuse an npub whose fips
+  address is one of this machine's (`/proc/net/if_inet6`): the node's own
+  key cannot be read without root, its address can.
 
 ### Sending
 
@@ -924,6 +933,37 @@ weight is the report's.
   traffic never goes through the VPN, so never through the exit either.
   `fips-exit-pay` reads the daemon's status: while the whole machine goes
   through the exit the report is about, it waits.
+- *As built* (3b, part 4), in `fips-exit-pay` (`client/src/report.rs`):
+  - `report <exit> <problem>` asks nothing of the exit and needs no
+    relay: it signs the report with the purchase's report key and keeps
+    it in the purchase's entry (`reported`), with the time it is due
+    (`due`). A purchase is the newest with tokens, or `--order`'s (an
+    order, or a channel). `--day` is the problem's: not to come, not
+    before the purchase, and late enough in the report's 90 days that it
+    is still taken when it goes. A replacement of one that was sent
+    (`sent_dated`) is dated its day or later, a second later on its day;
+    one not sent yet is replaced here alone. `--sat` takes the tokens
+    largest first, which comes as close as any choice of powers of ten.
+  - `report <exit>` lists what is kept there, and what was reported.
+  - `report --send` sends what is due at every exit kept here, each to
+    every relay on one connection of its own: the certificates its
+    tokens are of, the report, then the name. A report or name one relay
+    took is kept as sent (`sent`, `sent_id`, `name_sent_id`); one no relay
+    took goes again with the next run. An entry with something still to
+    go is kept past its 90 days. `--relays` names others, but never one
+    on the mesh (`ws://`).
+  - It waits a random time of up to an hour first, but with `--no-wait`;
+    the user timer (`fips-exit-pay-report.timer`, `OnCalendar=hourly`,
+    `RandomizedDelaySec=1h`) has systemd draw that wait afresh each hour
+    and passes `--no-wait`, so that no process sleeps for an hour.
+  - *The whole machine:* `MODE=machine` in fips-exit-client's config, and
+    its status (`STATUS`, `/run/fips-exit-client/status` by default, there
+    while its daemon runs) naming the exit by `exit_npub`. The reports of
+    that exit wait; the others go.
+  - `find` prints `report it: fips-exit-pay report <npub> not-served
+    --order <id> --day <date>` under an exit, for the newest package the
+    history judged not served (`Summary::unserved_packages`, each with
+    when) of which a purchase kept here has tokens and no report yet.
 
 ### Reading reports
 

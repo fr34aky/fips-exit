@@ -1171,6 +1171,10 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         if let Some(said) = purchases(&kept, &exit.npub).and_then(tokens_line) {
             say!(around, "  {said}");
         }
+        let unserved = summary.as_ref().map_or(&[][..], |summary| &summary.unserved_packages[..]);
+        if let Some(command) = crate::report::not_served(&kept, &exit.npub, unserved) {
+            say!(around, "  report it: {command}");
+        }
         // Not on the day it was first listed: that says nothing yet.
         if let Some(&first) = known.get(&exit.npub).filter(|&&first| at.saturating_sub(first) >= history::DAY) {
             say!(around, "  known since {}", day(first));

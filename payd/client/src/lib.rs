@@ -61,7 +61,7 @@ pub const PORT: u16 = 5170;
 pub const CLIENT_CONFIG: &str = "/etc/fips-exit/client.conf";
 /// The commands an exit may be left out of: those where nothing that could
 /// be an npub follows it (`remove` names members by their npubs).
-const EXIT_LEFT_OUT: [&str; 7] = ["terms", "buy", "order", "key", "package", "join", "leave"];
+const EXIT_LEFT_OUT: [&str; 8] = ["terms", "buy", "order", "key", "package", "join", "leave", "report"];
 /// The terms' format this program knows.
 const TERMS: u64 = 1;
 /// How long a question may take, and a token's purchase: the service takes
@@ -128,6 +128,19 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
   operator --publish <file> [--relays \"<url> ...\"]
                                      check a signed list as clients will (- for standard input), and
                                      publish it to the relays
+  report  <exit>                     what was bought there and kept, and what was reported
+  report  <exit> <problem>           report a problem with the exit (unreachable, not-served, broken,
+                                     advert-wrong), with a purchase's tokens: it goes out 2 to 26 hours
+                                     later, by report --send. The exit is not asked
+            --order <order>            that purchase's (an order, or a channel), not the newest's
+            --day <date>               the day it was on (UTC; today by default)
+            --sat <n>                  tokens worth this much (the largest power of ten in the price)
+  report  <exit> --name <npub>       the event that puts that npub's name to the report, to be signed
+  report  <exit> --publish-name <file>
+                                     check the signed name (- for standard input): it goes with the report
+  report  --send [--no-wait] [--relays \"<url> ...\"]
+                                     send what is due, after a wait of up to an hour, to the public
+                                     relays: a timer runs it every hour (fips-exit-pay-report.timer)
 
   <exit> left out: the exit fips-exit-client goes through (EXIT in /etc/fips-exit/client.conf), but for remove
 ";
@@ -227,7 +240,7 @@ impl From<Failed> for Stop {
 }
 
 /// The flags there are, and whether each takes a value.
-const FLAGS: [(&str, bool); 29] = [
+const FLAGS: [(&str, bool); 33] = [
     ("--country", true),
     ("--operator", true),
     ("--exits", true),
@@ -257,6 +270,10 @@ const FLAGS: [(&str, bool); 29] = [
     ("--no-wait", false),
     ("--wait", false),
     ("--new", false),
+    ("--day", true),
+    ("--order", true),
+    ("--send", false),
+    ("--publish-name", true),
 ];
 /// The flags every command takes.
 const EVERY: [&str; 5] = ["--port", "--connect", "--state", "--json", "--no-qr"];
@@ -442,6 +459,14 @@ impl Asked {
                     "find: this fips-exit-pay is built without it (--no-default-features): name an exit by its npub",
                 );
             }
+            #[cfg(feature = "find")]
+            "report" => self.report_rightly()?,
+            #[cfg(not(feature = "find"))]
+            "report" => {
+                return usage(
+                    "report: this fips-exit-pay is built without find (--no-default-features): it sends no reports",
+                );
+            }
             #[cfg(feature = "channels")]
             "channel" => self.channel_rightly()?,
             #[cfg(not(feature = "channels"))]
@@ -490,6 +515,8 @@ pub mod find;
 #[cfg(feature = "find")]
 pub mod operators;
 #[cfg(feature = "find")]
+mod report;
+#[cfg(feature = "find")]
 pub mod tokens;
 
 /// Run what `args` ask for (without the program's own name). How it ended.
@@ -537,6 +564,12 @@ fn command(args: &[String], around: &mut Around) -> Result<u8, Stop> {
         asked.rightly()?;
         return operators::operator(&asked, around);
     }
+    // At every exit, and to none of them.
+    #[cfg(feature = "find")]
+    if name == "report" && asked.has("--send") {
+        asked.rightly()?;
+        return report::send(&asked, around);
+    }
     // Left out, the exit is the one fips-exit-client goes through. A word
     // that begins as an npub does is one, mistyped or not: it is said so.
     let named = asked
@@ -560,6 +593,11 @@ fn command(args: &[String], around: &mut Around) -> Result<u8, Stop> {
     let npub = asked.words.get(1).cloned();
     asked.rightly()?;
     let npub = npub.ok_or_else(|| Stop::Usage(format!("{name} of which exit? Its npub is missing")))?;
+    // A report is made here, and the exit is never asked.
+    #[cfg(feature = "find")]
+    if name == "report" {
+        return report::report(&npub.trim().to_ascii_lowercase(), &asked, around);
+    }
     let exit = reach(&npub, &asked, around)?;
     let kept = Kept::at(asked.value("--state"), around.env);
     let run = Run {

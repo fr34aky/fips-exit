@@ -316,6 +316,11 @@ pub struct Summary {
     /// one of its own.
     pub packages_served: usize,
     pub packages_unserved: usize,
+    /// Those it did not serve, the newest first, of those a session named:
+    /// each one's name, and when it went unserved (its newest `unserved`,
+    /// or else when its newest session started). What a report of this
+    /// node's names.
+    pub unserved_packages: Vec<(String, u64)>,
     /// The package in use, not over yet: it is judged once it is.
     pub running: Option<InUse>,
 }
@@ -474,6 +479,10 @@ pub fn summary_weighed(
         unserved: not_served.iter().filter_map(|p| p.unserved).max(),
         packages_served: ended.len() - not_served.len(),
         packages_unserved: not_served.len(),
+        unserved_packages: not_served
+            .iter()
+            .filter_map(|p| Some((p.id?.to_string(), p.unserved.unwrap_or(p.newest))))
+            .collect(),
         running: packages.iter().find(|(_, over)| !over).map(|(p, _)| p.in_use),
     })
 }

@@ -227,6 +227,47 @@ pub fn sign(key: &SecretKey, blinded: &[u8]) -> Option<Vec<u8>> {
     key.blind_sign(blinded).ok().map(|signature| signature.0)
 }
 
+/// What an exit's certificates of a period say of its token keys
+/// (docs/reputation.md, *No tokens* and *One set of keys per period*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keys {
+    /// One key set.
+    Given,
+    /// No certificate, or none that names keys: a paid exit that gives no
+    /// tokens.
+    None,
+    /// Two key sets or more: one without keys followed once by keys is no
+    /// change, as a free exit that starts selling.
+    Changed,
+}
+
+impl Keys {
+    /// What `certificates`, the exit's own, say of `period`.
+    pub fn of(certificates: &[Certificate], period: u64) -> Keys {
+        let mut sets: Vec<String> = certificates
+            .iter()
+            .filter(|certificate| certificate.period == period && !certificate.keys.is_empty())
+            .map(Certificate::key_set)
+            .collect();
+        sets.sort_unstable();
+        sets.dedup();
+        match sets.len() {
+            0 => Keys::None,
+            1 => Keys::Given,
+            _ => Keys::Changed,
+        }
+    }
+
+    /// The word `find --json` writes.
+    pub fn word(self) -> &'static str {
+        match self {
+            Keys::Given => "given",
+            Keys::None => "none",
+            Keys::Changed => "changed",
+        }
+    }
+}
+
 /// A period's token keys, as the exit signs them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Certificate {
@@ -332,6 +373,30 @@ mod tests {
         let text = |v: &Value| v.as_str().expect("a tag is strings").to_string();
         let tag = |tag: &Value| tag.as_array().expect("a tag").iter().map(text).collect();
         value.as_array().expect("tags").iter().map(tag).collect()
+    }
+
+    #[test]
+    fn what_certificates_say_of_the_keys_is_what_the_vectors_say() {
+        let vectors = vectors();
+        for case in vectors["keys_of"].as_array().unwrap() {
+            let name = case["case"].as_str().unwrap();
+            let certificates: Vec<Certificate> = case["certificates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| Certificate {
+                    period: c["period"].as_u64().unwrap(),
+                    keys: c["keys"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|k| from_base64(k.as_str().unwrap()).unwrap())
+                        .collect(),
+                })
+                .collect();
+            let keys = Keys::of(&certificates, case["period"].as_u64().unwrap());
+            assert_eq!(keys.word(), case["keys"].as_str().unwrap(), "{name}");
+        }
     }
 
     fn keys_of(vectors: &Value) -> Vec<Vec<u8>> {

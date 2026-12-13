@@ -212,6 +212,105 @@ impl Report {
     }
 }
 
+/// How far back the reports a client shows go, from now: 30 days.
+pub const SHOWN: u64 = 30 * DAY;
+
+/// A report as read from its event: its author (the report key), date and
+/// id, for the newest of an author to replace the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Read {
+    pub author: [u8; 32],
+    pub created_at: u64,
+    pub id: [u8; 32],
+    pub report: Report,
+}
+
+/// What an exit's reports come to: those of the last [`SHOWN`], the newest
+/// of each report key (a later one replaces it, NIP-01: the later date, or
+/// the same and the lower id), that weigh anything, and carry no token that
+/// does not check against the key it names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub count: usize,
+    /// What they weigh together, in sat.
+    pub sat: u64,
+    /// How many say each problem, the most said first, then in
+    /// [`Problem::ALL`]'s order; a problem none says is not there.
+    pub by_problem: Vec<(Problem, usize)>,
+    /// The report keys of those counted, for the names put to them.
+    pub authors: Vec<[u8; 32]>,
+}
+
+impl Summary {
+    /// The summary of `reports` of `exit` at `now`, weighed against the
+    /// exit's `certificates` (of any period). Reports of another exit are
+    /// left out. Every report given was read from an event that holds, and
+    /// every certificate from one signed by the exit: the caller has
+    /// checked that.
+    pub fn of(exit: &[u8; 32], reports: &[Read], certificates: &[Certificate], now: u64) -> Summary {
+        let mut newest: Vec<&Read> = Vec::new();
+        for read in reports.iter().filter(|read| read.report.exit == *exit) {
+            match newest.iter_mut().find(|kept| kept.author == read.author) {
+                Some(kept) => {
+                    if (read.created_at, std::cmp::Reverse(read.id)) > (kept.created_at, std::cmp::Reverse(kept.id)) {
+                        *kept = read;
+                    }
+                }
+                None => newest.push(read),
+            }
+        }
+        // The keys read once, for every report: fake reports cost nothing to
+        // make, and a reader is not to read the same keys again for each.
+        let keys: Vec<([u8; 32], u64, tokens::PublicKey)> = certificates
+            .iter()
+            .flat_map(|certificate| DENOMINATIONS.iter().zip(&certificate.keys))
+            .filter_map(|(sat, der)| Some((tokens::key_id(der), *sat, tokens::read_key(der)?)))
+            .collect();
+        let mut summary = Summary::default();
+        let mut said = [0usize; 4];
+        for read in newest.into_iter().filter(|read| read.created_at.saturating_add(SHOWN) > now) {
+            let weight = read.report.shown_weight(&read.author, &keys);
+            if weight == 0 {
+                continue;
+            }
+            summary.count += 1;
+            summary.sat = summary.sat.saturating_add(weight);
+            summary.authors.push(read.author);
+            if let Some(at) = Problem::ALL.iter().position(|problem| *problem == read.report.problem) {
+                said[at] += 1;
+            }
+        }
+        summary.by_problem = Problem::ALL.into_iter().zip(said).filter(|(_, n)| *n > 0).collect();
+        summary.by_problem.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        summary
+    }
+}
+
+impl Report {
+    /// What it weighs as a reader shows it: as [`Report::weight`], against
+    /// `keys` read already (id, sat, key), but nothing at all where a token
+    /// of one of those keys does not check. A buyer's tokens all check: one
+    /// that does not is forged, and the report with it. So a fake report
+    /// costs a reader one check of a token, not fifty; a token of a key the
+    /// reader does not have costs none, and counts for nothing.
+    fn shown_weight(&self, author: &[u8; 32], keys: &[([u8; 32], u64, tokens::PublicKey)]) -> u64 {
+        let mut counted: Vec<([u8; 32], [u8; 32])> = Vec::new();
+        let mut weight = 0u64;
+        for token in &self.tokens {
+            if counted.contains(&(token.key, token.nonce)) {
+                continue;
+            }
+            let Some((_, sat, key)) = keys.iter().find(|(id, _, _)| *id == token.key) else { continue };
+            if !tokens::verify(key, &token.signature, &tokens::message(&self.exit, author, &token.nonce)) {
+                return 0;
+            }
+            counted.push((token.key, token.nonce));
+            weight = weight.saturating_add(*sat);
+        }
+        weight
+    }
+}
+
 /// A report's expiration, of its date: [`LIFETIME`] later.
 pub fn expiration(created_at: u64) -> Option<u64> {
     created_at.checked_add(LIFETIME)

@@ -29,6 +29,14 @@ its version, and that section becomes the release's notes
   the operator's word. `fips-exit-proto` 0.10.0 reads them, as optional
   (`Advert::uplink_mbit`, `Advert::up_permille`), and passes over one out
   of bounds rather than the advert; its vectors have the cases.
+- `fips-exit-proto` 0.10.0, behind the feature `tokens`, reads what
+  clients are to show of an exit (phases 3c and 4b): `report::Summary`
+  counts its reports and what they weigh, `tokens::Keys` says whether its
+  certificates give tokens or changed their keys in a period, and the
+  module `stamp` reads the proofs of the certificates' stamps, checks a
+  block's header and counts the exit's age. New vectors,
+  `vectors/stamps.json`, which the relay on the mesh and the script are
+  held to as well.
 - The relay on the mesh (`relay/`) takes the proofs of the certificates'
   stamps (kind 1040, by the certificate's author, one path to one Bitcoin
   attestation), and certificates of any period from 693 on. Its daily

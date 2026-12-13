@@ -61,6 +61,8 @@ with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "tokens.json")) a
     TOKEN_VECTORS = json.load(_file)
 with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "reports.json")) as _file:
     REPORT_VECTORS = json.load(_file)
+with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "stamps.json")) as _file:
+    STAMP_VECTORS = json.load(_file)
 sys.path.insert(0, HERE)
 import reports_signed as signed  # noqa: E402  (beside this file)
 KEY = bytes(31) + b"\x03"
@@ -2369,6 +2371,26 @@ class StampForm(unittest.TestCase):
                     b"\x01" + x.OTS_MAGIC[1:] + b"\x01\x08" + digest + pending):
             with self.assertRaises(ValueError):
                 x.ots_file_read(bad)
+
+    def test_headers_are_checked_as_the_vectors_say(self):
+        # As payd/proto checks them, and so the clients.
+        for case in STAMP_VECTORS["headers"]:
+            with self.subTest(case["case"]):
+                header = bytes.fromhex(case["header"])
+                self.assertEqual(x.block_hash(header), case["hash"])
+                self.assertEqual(int.from_bytes(header[68:72], "little"), case["time"])
+                with unittest.mock.patch.object(x, "MOST_TARGET", int(case["most_target"], 16)):
+                    self.assertEqual(x.proof_of_work(header), case["work"])
+        self.assertIn(hex(x.MOST_TARGET)[2:].rjust(64, "0"), [case["most_target"] for case in STAMP_VECTORS["headers"]])
+        # And a proof read as the relay and the clients read one: kept by the
+        # script as it keeps its own, its message the one they find.
+        for case in [case for case in STAMP_VECTORS["read"] if case["attested"]]:
+            with self.subTest(case["case"]):
+                digest = bytes.fromhex(case["attested"]["digest"])
+                stamp = x.ots_file_read(base64.b64decode(case["ots"]))
+                self.assertEqual(stamp.msg, digest)
+                (height, node, _), = stamp.bitcoin()
+                self.assertEqual((height, node.msg.hex()), (case["attested"]["height"], case["attested"]["message"]))
 
     def test_a_block_header_its_hash_and_its_work(self):
         self.assertEqual(x.block_hash(self.HEADER), "000000000000000003e892881a8cdcdc117c06d444057c98b6f04a9ee75a2319")

@@ -1009,6 +1009,16 @@ weight is the report's.
   relay on the mesh, which would learn which fips node that npub is.
   With `--json`: `reports` (`sat`, `count`, `by_problem`, `named`) and
   `tokens` (`given`, `none` or `changed`).
+- *As built* (fips-exit-proto 0.10.0): `report::Summary::of` counts an
+  exit's reports (the newest of each report key, of the last 30 days, that
+  weigh anything), and `tokens::Keys::of` says what its certificates of a
+  period say of its keys. A report with a token that names one of the
+  exit's keys and does not check weighs nothing there, and its other
+  tokens are not checked: a buyer's tokens all check, and fake reports,
+  which cost nothing, cost a reader one check each, not fifty. The relay
+  on the mesh and the carriers still take a report where one token checks.
+  Held to the `summary` cases of `vectors/reports.json` and the `keys_of`
+  cases of `vectors/tokens.json`.
 - **`gives no tokens`** for an exit that sells and whose certificate of the
   current period names no keys, or that has none: an exit on a release
   before phase 3 is shown so too. **`changed its token keys in this
@@ -1268,8 +1278,15 @@ else.
   agree, each header's hash within its target; kept for good, since a
   header does not change. A user's own node may come later. Where the
   headers cannot be had, the age is not shown, rather than shown unchecked.
-- Shown: the day of the first block that counts, and how many periods
-  since have a certificate that counts (*Age* above).
+- Shown: the day of the earliest block that proves a certificate that
+  counts, and how many periods since the first that has one have one, the
+  current period among them (*Age* above).
+- *As built* (fips-exit-proto 0.10.0, `stamp`): `Proof::read` reads a
+  proof's event as the relay on the mesh takes one, `block_hash`,
+  `proof_of_work` (no target easier than 2^180) and `holds` check a header
+  against it, and `age` counts the certificates that count, given the
+  headers. Held to `vectors/stamps.json`, as the relay's reading of a
+  proof and the script's checks of a header are.
 
 ### What changes where, in phase 4
 

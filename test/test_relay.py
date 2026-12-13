@@ -43,6 +43,8 @@ import reports_signed as signed  # noqa: E402  (beside this file)
 
 with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "reports.json")) as _file:
     REPORT_VECTORS = json.load(_file)
+with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "stamps.json")) as _file:
+    STAMP_VECTORS = json.load(_file)
 
 # strfry, as far as `scan` and `delete` go: its events in a JSON file, matched
 # as NIP-01 matches a filter. With SCAN_FAILS, a scan by `t` fails.
@@ -483,6 +485,17 @@ class Reports(Policy):
             self.assertEqual(self.decide(self.proof(certificate=third, by=self.secret(2)))[0], "accept")
             self.assertEqual(self.decide(self.proof(certificate=third, by=self.secret(1)))[0], "reject")
             self.assertEqual(len(asked), 3)
+
+    def test_an_ots_file_is_read_as_the_vectors_say(self):
+        # As payd/proto reads it, and so the clients: what the relay takes
+        # is what they count.
+        self.assertGreaterEqual(len(STAMP_VECTORS["read"]), 25)
+        for case in STAMP_VECTORS["read"]:
+            with self.subTest(case["case"]):
+                read = policy.stamp_read(base64.b64decode(case["ots"]))
+                attested = case["attested"]
+                self.assertEqual(read, None if attested is None
+                                 else (bytes.fromhex(attested["digest"]), attested["height"]))
 
     def test_three_proofs_of_one_certificate_at_most(self):
         proofs = [self.proof(path=[(x.OTS_APPEND, bytes([n])), (x.OTS_SHA256, b"")]) for n in range(1, 5)]

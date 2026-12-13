@@ -1011,11 +1011,9 @@ weight is the report's.
 
 ### Reports on the relay on the mesh
 
-*As built so far:* certificates, from 3a, as below, and pruned past four
-periods by the job that prunes operators' lists. Reports and names come
-with 3b, where `fips-exit-pay` makes them and fips-exit-proto pins their
-form with vectors, which the policy is then held to: no report exists
-before that release.
+*As built:* certificates from 3a, as below, and pruned past four periods
+by the job that prunes operators' lists; reports and names from 3b, part
+5, as below and in the notes after it.
 
 Its write policy takes three more kinds of event, from any key, each of
 the shape above: certificates (at most 8 tags, 4 KiB, no expiration),
@@ -1037,6 +1035,54 @@ those that check and that the relay on the mesh lacks, at most 500 a run,
 as it carries its operator's list. A carrier cannot change a report or
 make one. *To be tried:* that this fits in a run's 8 minutes beside the
 advert's other work.
+
+- *As built* (3b, part 5), the relay's policy (`relay/write-policy.py`):
+  it reads reports and names as fips-exit-proto does, held to
+  `vectors/reports.json` and `tokens.json`, and checks a token with
+  RSASSA-PSS (SHA-384, MGF1-SHA-384, a salt of 48 bytes) and a proof with
+  BIP-340, in Python of its own. What the relay holds it asks strfry
+  (`strfry scan`, in its container; `RELAY_STRFRY` names another command),
+  which is what strfry has whatever brought it, sync and import among
+  them: the keys of every certificate of the last four periods, read every
+  ten minutes, and again where none of a report's tokens is of a key it
+  knows, but at most every 30 seconds; and, for a name, its report. The
+  certificates and reports it took itself it remembers as well, as strfry
+  writes what it takes a moment later, and asks the policy about the next
+  event from the same thread (its Writer): a report sent right after its
+  certificate, or a name after its report, checks without a scan. At most
+  120 scans a minute: past that, a report or name that needs one is
+  refused as *cannot look up … now: try again later*. Besides the shape,
+  a name dated more than ten minutes ahead is refused, as other events
+  are. Two bounds, counted in memory since the policy started, as the
+  certificates' three key sets: 1000 report keys' reports of one exit a
+  day (only the exit can make tokens of its own keys without paying, and
+  could otherwise fill the relay with reports of itself), and three names
+  to one report (a report key can sign a proof for any number of
+  reporters). The prune job deletes reports past their expiration, which
+  strfry 1.1.3 still held 150 seconds after (it was seen to), and names
+  whose report the relay no longer has.
+- *As built* (3b, part 5), the carrier (`fips-exit advert`, after the
+  certificates): only where `ADVERT_RELAYS` names a relay on the mesh and
+  a public one. It asks each public relay for the reports of the last 30
+  days, up to 2000, paging with `until`; the certificates of their exits,
+  by author; and the names of the same 30 days (`"#t":
+  ["fips-exit-named"]`: a name is signed after its report's date, never
+  before, so one query finds those of all of them). It checks each event's
+  id and signature, reads it as the relay does, keeps of one report key's
+  reports of an exit the newest, and keeps the reports one of whose tokens
+  checks against a certificate of the last four periods, the names whose
+  proof holds and whose report it keeps, and the certificates those need.
+  Then for each relay on the mesh, with one connection for each step: which
+  of the reports it has (by id, 100 a request), the certificates it lacks
+  of the reports it lacks (the newest 500 of those), those reports, and the
+  names it lacks of the reports it has now. Each batch goes at once and its
+  answers are counted; a refusal is said with its reason. What it found
+  and gave each relay is kept in the advert's state, as `reports`. BIP-340
+  in `fips-exit` was moved to Jacobian coordinates for this: a check took
+  some 90 ms in Python, now some 2 ms, held to BIP-340's own test vectors.
+  *To be tried:* how much a run asks of the public relays once reports
+  are many: every run asks for all of the last 30 days, as nothing in a
+  filter says what was published since.
 
 ### What changes where, in order
 

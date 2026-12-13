@@ -32,7 +32,7 @@ They are all in `/opt/fips-relay`, and the steps below expect them there:
 | `start` | runs strfry in Docker, at port 80 of the node's fips address |
 | `strfry.conf` | strfry's settings: the relay's name, and the write policy |
 | `write-policy.py` | what the relay takes, and what it refuses |
-| `prune-operator-lists` | the daily clean-up of operators' lists |
+| `prune-operator-lists` | the daily clean-up: operators' lists, old certificates, expired reports |
 | `fips-relay.service`, `fips-relay-prune.service`, `fips-relay-prune.timer` | the systemd units for those |
 | `fips-relay.nft` | the rule that lets the mesh in on port 80 |
 
@@ -117,8 +117,26 @@ event as a client reads it, and refuses the rest with its reason:
   keys or none, dated by their period, no expiration, at most 8 tags and
   4 KiB, of one of the last four periods or the next, and at most three
   of a period from one key (counted since the relay started). The prune
-  job deletes older ones once a day. Buyers' reports, and the names put
-  to them, are taken from the release that makes them (phase 3b).
+  job deletes older ones once a day.
+- **Buyers' reports of exits:** kind 30078, `d` =
+  `fips-exit-report:<exit>`, exactly as `fips-exit-pay report` signs them
+  ([Reputation](reputation.md), *The report*): one to 50 tokens, an
+  expiration 90 days after the report's date, at most 56 tags and 32 KiB,
+  and at least one token that checks against a certificate of that exit
+  the relay keeps. Buyers send reports to public relays; exits carry them
+  here (`fips-exit advert`). At most 1000 report keys' reports of one exit
+  a day (counted since the relay started). The prune job deletes those
+  past their expiration, which strfry keeps a while.
+- **Names put to reports:** kind 30078, `d` = `fips-exit-named:<report
+  key>`, as *A name to a report* has them, with a proof that holds, and
+  only while the report is here; at most three to a report (counted since
+  the relay started). The prune job deletes those whose report has gone.
+
+The policy asks strfry which certificates and reports it holds, with
+`strfry scan` in strfry's container: `/app/strfry`, with strfry's own
+config (`/etc/strfry.conf`, or `./strfry.conf` beside it). Where strfry
+is elsewhere, `RELAY_STRFRY` in the container's environment names the
+command, as `/app/strfry --config=/app/strfry.conf`.
 
 To have it take everything from keys of your own as well, put them in
 `/opt/fips-relay/authors`, in hex, one a line. It is read again when it
@@ -159,6 +177,11 @@ pruned lists' record and `authors` stay as they are.
 
 - *address already in use:* something else listens on port 80 of the fips
   address.
+- *this relay cannot look up its certificates now* (or *the report*), in
+  what it answers a report or a name: the policy could not run `strfry
+  scan` (`write policy: strfry scan: …` in the log says why), or asked it
+  120 times in the last minute. Where strfry is not `/app/strfry` with its
+  config found by default, set `RELAY_STRFRY` (*What it takes*).
 - Another node's `curl` waits and gives up: the firewall (step 2).
 - What strfry holds is in `/opt/fips-relay/db`. To start it empty:
   `sudo systemctl stop fips-relay`, `sudo rm -r /opt/fips-relay/db`,

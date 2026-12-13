@@ -1,5 +1,5 @@
 [Unit]
-Description=Prune the operators' lists no exit names from the relay on the fips mesh
+Description=Prune the relay on the fips mesh: lists no exit names, old certificates, expired reports
 Documentation=https://github.com/fr34aky/fips-exit/blob/main/docs/relay-on-the-mesh.md
 After=fips-relay.service
 

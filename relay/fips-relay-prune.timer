@@ -1,5 +1,5 @@
 [Unit]
-Description=Prune the relay on the fips mesh's operators' lists once a day
+Description=Prune the relay on the fips mesh once a day
 
 [Timer]
 OnCalendar=daily

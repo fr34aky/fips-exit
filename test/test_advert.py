@@ -49,6 +49,10 @@ with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "operator.json"))
     OPERATOR_VECTORS = json.load(_file)
 with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "tokens.json")) as _file:
     TOKEN_VECTORS = json.load(_file)
+with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "reports.json")) as _file:
+    REPORT_VECTORS = json.load(_file)
+sys.path.insert(0, HERE)
+import reports_signed as signed  # noqa: E402  (beside this file)
 KEY = bytes(31) + b"\x03"
 # An organization's key, which signs its list of exits.
 OPERATOR_KEY = bytes(31) + b"\x07"
@@ -95,6 +99,45 @@ class Schnorr(unittest.TestCase):
             made = x.schnorr_sign(message, seckey, bytes.fromhex(aux))
             self.assertEqual(made.hex().upper(), sig)
             self.assertTrue(x.schnorr_verify(message, bytes.fromhex(pub), made))
+
+    def test_the_bips_verification_vectors(self):
+        """BIP-340's test vectors 0 to 14 (bip-0340/test-vectors.csv), those
+        of a 32-byte message: public key, message, signature, valid."""
+        vectors = [
+            ("F9308A019258C31049344F85F89D5229B531C845836F99B08601F113BCE036F9", "00" * 32,
+             "E907831F80848D1069A5371B402410364BDF1C5F8307B0084C55F1CE2DCA821525F66A4A85EA8B71E482A74F382D2CE5EBEEE8FDB2172F477DF4900D310536C0", True),
+            ("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+             "6896BD60EEAE296DB48A229FF71DFE071BDE413E6D43F917DC8DCF8C78DE33418906D11AC976ABCCB20B091292BFF4EA897EFCB639EA871CFA95F6DE339E4B0A", True),
+            ("DD308AFEC5777E13121FA72B9CC1B7CC0139715309B086C960E18FD969774EB8", "7E2D58D8B3BCDF1ABADEC7829054F90DDA9805AAB56C77333024B9D0A508B75C",
+             "5831AAEED7B44BB74E5EAB94BA9D4294C49BCF2A60728D8B4C200F50DD313C1BAB745879A5AD954A72C45A91C3A51D3C7ADEA98D82F8481E0E1E03674A6F3FB7", True),
+            ("25D1DFF95105F5253C4022F628A996AD3A0D95FBF21D468A1B33F8C160D8F517", "FF" * 32,
+             "7EB0509757E246F19449885651611CB965ECC1A187DD51B64FDA1EDC9637D5EC97582B9CB13DB3933705B32BA982AF5AF25FD78881EBB32771FC5922EFC66EA3", True),
+            ("D69C3509BB99E412E68B0FE8544E72837DFA30746D8BE2AA65975F29D22DC7B9", "4DF3C3F68FCC83B27E9D42C90431A72499F17875C81A599B566C9889B9696703",
+             "00000000000000000000003B78CE563F89A0ED9414F5AA28AD0D96D6795F9C6376AFB1548AF603B3EB45C9F8207DEE1060CB71C04E80F593060B07D28308D7F4", True),
+            ("EEFDEA4CDB677750A420FEE807EACF21EB9898AE79B9768766E4FAA04A2D4A34", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+             "6CFF5C3BA86C69EA4B7376F31A9BCB4F74C1976089B2D9963DA2E5543E17776969E89B4C5564D00349106B8497785DD7D1D713A8AE82B32FA79D5F7FC407D39B", False),
+            ("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+             "FFF97BD5755EEEA420453A14355235D382F6472F8568A18B2F057A14602975563CC27944640AC607CD107AE10923D9EF7A73C643E166BE5EBEAFA34B1AC553E2", False),
+            ("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+             "1FA62E331EDBC21C394792D2AB1100A7B432B013DF3F6FF4F99FCB33E0E1515F28890B3EDB6E7189B630448B515CE4F8622A954CFE545735AAEA5134FCCDB2BD", False),
+            ("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+             "6CFF5C3BA86C69EA4B7376F31A9BCB4F74C1976089B2D9963DA2E5543E177769961764B3AA9B2FFCB6EF947B6887A226E8D7C93E00C5ED0C1834FF0D0C2E6DA6", False),
+            ("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+             "0000000000000000000000000000000000000000000000000000000000000000123DDA8328AF9C23A94C1FEECFD123BA4FB73476F0D594DCB65C6425BD186051", False),
+            ("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+             "00000000000000000000000000000000000000000000000000000000000000017615FBAF5AE28864013C099742DEADB4DBA87F11AC6754F93780D5A1837CF197", False),
+            ("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+             "4A298DACAE57395A15D0795DDBFD1DCB564DA82B0F269BC70A74F8220429BA1D69E89B4C5564D00349106B8497785DD7D1D713A8AE82B32FA79D5F7FC407D39B", False),
+            ("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+             "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F69E89B4C5564D00349106B8497785DD7D1D713A8AE82B32FA79D5F7FC407D39B", False),
+            ("DFF1D77F2A671C5F36183726DB2341BE58FEAE1DA2DECED843240F7B502BA659", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+             "6CFF5C3BA86C69EA4B7376F31A9BCB4F74C1976089B2D9963DA2E5543E177769FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141", False),
+            ("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC30", "243F6A8885A308D313198A2E03707344A4093822299F31D0082EFA98EC4E6C89",
+             "6CFF5C3BA86C69EA4B7376F31A9BCB4F74C1976089B2D9963DA2E5543E17776969E89B4C5564D00349106B8497785DD7D1D713A8AE82B32FA79D5F7FC407D39B", False),
+        ]
+        for index, (pub, message, sig, valid) in enumerate(vectors):
+            self.assertEqual(x.schnorr_verify(bytes.fromhex(message), bytes.fromhex(pub), bytes.fromhex(sig)), valid,
+                             index)
 
     def test_a_changed_message_key_or_signature_does_not_verify(self):
         message = hashlib.sha256(b"advert").digest()
@@ -1333,14 +1376,27 @@ class Command(AdvertCommand):
         self.assertIn(f"{relay.url}: accepted", out)
 
 
-class StoreRelay:
-    """A Nostr relay that keeps what it is sent, as far as a list goes: it
-    answers REQ with what it holds of the filter's authors, kinds and `d`,
-    takes EVENT and keeps the newest of each author and `d` (NIP-01), on
-    loopback, for one test. `sent` is every event it was sent."""
+def matches(event, question):
+    """Does `event` match the filter `question`, as NIP-01 has it?"""
+    if any(name in question and event.get(field) not in question[name]
+           for name, field in (("ids", "id"), ("authors", "pubkey"), ("kinds", "kind"))):
+        return False
+    if event.get("created_at", 0) < question.get("since", 0) or event.get("created_at", 0) > question.get("until", 2**63):
+        return False
+    return all(any(tag[:1] == [name[1:]] and len(tag) > 1 and tag[1] in values for tag in event.get("tags", []))
+               for name, values in question.items() if name.startswith("#"))
 
-    def __init__(self, held=()):
-        self.held, self.sent = list(held), []
+
+class StoreRelay:
+    """A Nostr relay that keeps what it is sent: it answers REQ with what it
+    holds of the filter (NIP-01), the newest first and as many as its
+    `limit`, takes EVENT and keeps the newest of each author and `d`, on
+    loopback, for one test. `sent` is every event it was sent, `asked`
+    every filter; `refuse`, given an event, says why it is refused, or
+    None."""
+
+    def __init__(self, held=(), refuse=None):
+        self.held, self.sent, self.asked, self.refuse = list(held), [], [], refuse or (lambda event: None)
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.url = "ws://127.0.0.1:%d/" % self.listener.getsockname()[1]
         threading.Thread(target=self.serve, daemon=True).start()
@@ -1371,17 +1427,19 @@ class StoreRelay:
             message = json.loads(x._receive_message(peer, time.monotonic() + 5))
             if message[0] == "REQ":
                 question = message[2]
-                for event in self.held:
-                    d = next((tag[1] for tag in event.get("tags", []) if tag[:1] == ["d"]), None)
-                    t = [tag[1] for tag in event.get("tags", []) if tag[:1] == ["t"]][:1] or [None]
-                    if (event.get("pubkey") in question.get("authors", [event.get("pubkey")])
-                            and event.get("kind") in question["kinds"] and d in question.get("#d", [d])
-                            and t[0] in question.get("#t", t)):
-                        peer.sendall(frame(0x1, json.dumps(["EVENT", message[1], event]).encode()))
+                self.asked.append(question)
+                found = sorted((event for event in self.held if matches(event, question)),
+                               key=lambda event: -event.get("created_at", 0))
+                for event in found[:question.get("limit", len(found))]:
+                    peer.sendall(frame(0x1, json.dumps(["EVENT", message[1], event]).encode()))
                 peer.sendall(frame(0x1, json.dumps(["EOSE", message[1]]).encode()))
             elif message[0] == "EVENT":
                 event = message[1]
                 self.sent.append(event)
+                why = self.refuse(event)
+                if why is not None:
+                    peer.sendall(frame(0x1, json.dumps(["OK", event["id"], False, why]).encode()))
+                    continue
                 d = lambda e: next((tag[1] for tag in e["tags"] if tag[:1] == ["d"]), None)
                 same = [e for e in self.held if e["pubkey"] == event["pubkey"] and d(e) == d(event)]
                 if all(x.newer((event["created_at"], event["id"]), (e["created_at"], e["id"])) for e in same):
@@ -1842,3 +1900,185 @@ class Certificates(AdvertCommand):
         self.assertEqual(status, 0)
         self.assertIn("no certificate signed", said)
         self.assertEqual(self.certificates(self.relay), [])
+
+
+class ReportForm(unittest.TestCase):
+    """Reports and names read, and their tokens and proofs checked, as
+    payd/proto/vectors/reports.json says."""
+
+    KEYS = [base64.b64decode(key["der"]) for key in TOKEN_VECTORS["keys"]]
+
+    def test_reports_are_read_as_the_vectors_say(self):
+        for case in REPORT_VECTORS["read"] + REPORT_VECTORS["write"]:
+            if case.get("tags") is None:
+                continue
+            read = x.report_read(case["tags"], case["created_at"], REPORT_VECTORS["now"])
+            want = case.get("report", True)
+            if want is None:
+                self.assertIsNone(read, case["case"])
+            else:
+                self.assertIsNotNone(read, case["case"])
+                if isinstance(want, dict):
+                    self.assertEqual((read["exit"], read["problem"]), (want["exit"], want["problem"]), case["case"])
+                    self.assertEqual([(key, nonce, base64.b64encode(sig).decode()) for key, nonce, sig in read["tokens"]],
+                                     [(t["key"], t["nonce"], t["signature"]) for t in want["tokens"]], case["case"])
+
+    def test_a_report_weighs_what_the_vectors_say(self):
+        keys = x.certificate_keys(self.KEYS)
+        for case in REPORT_VECTORS["weight"]:
+            expires = int(next(tag[1] for tag in case["tags"] if tag[0] == "expiration"))
+            read = x.report_read(case["tags"], expires - REPORT_VECTORS["lifetime"], REPORT_VECTORS["now"])
+            weight, used = x.report_weight(read, case["author"], keys if case["certified"] else {})
+            self.assertEqual(weight, case["weight"], case["case"])
+            self.assertEqual(bool(used), bool(weight), case["case"])
+
+    def test_tokens_check_as_the_vectors_say(self):
+        keys = x.certificate_keys(self.KEYS)
+        for case in TOKEN_VECTORS["tokens"]:
+            der = self.KEYS[x.TOKEN_DENOMINATIONS.index(case["sat"])]
+            n = keys[hashlib.sha256(der).hexdigest()][1]
+            self.assertEqual(x.token_checks(n, base64.b64decode(case["token"]), bytes.fromhex(case["message"])),
+                             case["valid"], case["case"])
+        message = TOKEN_VECTORS["message"]
+        self.assertEqual(x.token_message(message["exit"], message["report"], message["nonce"]).hex(), message["message"])
+
+    def test_names_and_their_proofs_are_read_as_the_vectors_say(self):
+        names = REPORT_VECTORS["names"]
+        for case in names["read"]:
+            want = case["name"]
+            self.assertEqual(x.name_read(case["tags"]),
+                             None if want is None else {key: want[key] for key in ("report", "exit", "proof")},
+                             case["case"])
+        for case in names["proofs"]:
+            name = {"report": case["report"], "exit": case["exit"], "proof": case["proof"]}
+            self.assertEqual(x.name_proof_checks(name, case["reporter"]), case["valid"], case["case"])
+
+
+class Carry(unittest.TestCase):
+    """Buyers' reports carried by `fips-exit advert` from the public relays
+    to a relay on the mesh: those whose tokens check, with the certificates
+    they need first and their names last, and nothing it has."""
+
+    EXIT = x.schnorr_pubkey(KEY).hex()
+    OTHER_EXIT = bytes(31) + b"\x0b"
+
+    def setUp(self):
+        self.now = int(time.time())
+        self.day = self.now - self.now % 86400
+        self.period = self.now // x.TOKEN_PERIOD
+        self.public, self.mesh = StoreRelay(), StoreRelay()
+        self.addCleanup(self.public.close)
+        self.addCleanup(self.mesh.close)
+        self.certificate = signed.certificate(x, KEY, self.period)
+
+    def secret(self, n):
+        return bytes(30) + bytes([1, n])
+
+    def carry(self, public=None, mesh=None):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            found = x.carry([self.public.url] if public is None else public,
+                            [self.mesh.url] if mesh is None else mesh, self.now, time.monotonic())
+        return found, said.getvalue()
+
+    def sent(self):
+        return [event["id"] for event in self.mesh.sent]
+
+    def test_reports_whose_tokens_check_go_with_their_certificate_first_and_names_last(self):
+        report = signed.report(x, self.secret(1), self.EXIT, self.day)
+        name = signed.name(x, self.secret(2), self.secret(1), self.EXIT, self.now - 60)
+        old_key = signed.token_key(2)
+        old = signed.certificate(x, KEY, self.period - x.CERTIFICATES_SENT, signed.certificate_keys(old_key))
+        other_exit = x.schnorr_pubkey(self.OTHER_EXIT).hex()
+        refused = [
+            signed.report(x, self.secret(3), self.EXIT, self.day, signed_for="ab" * 32),   # another report key's
+            signed.report(x, self.secret(4), other_exit, self.day),                         # no certificate of its exit
+            signed.report(x, self.secret(5), self.EXIT, self.day, key=old_key),            # of a period not kept
+            signed.report(x, self.secret(6), self.EXIT, self.day - 31 * 86400),             # older than 30 days
+            signed.name(x, self.secret(7), self.secret(1), self.EXIT, self.now, proof_exit=other_exit),
+            signed.name(x, self.secret(8), self.secret(3), self.EXIT, self.now),            # to a report not carried
+        ]
+        unsigned = dict(signed.report(x, self.secret(9), self.EXIT, self.day), sig="00" * 64)
+        self.public.held = [self.certificate, old, report, name, unsigned] + refused
+        found, said = self.carry()
+        self.assertEqual(self.sent(), [self.certificate["id"], report["id"], name["id"]])
+        self.assertEqual(found["found"], {"reports": 1, "names": 1})
+        self.assertEqual(found["relays"][self.mesh.url], {"reports": 1, "names": 1, "certificates": 1, "refused": 0})
+        self.assertIsNone(found["why"])
+        self.assertIn("carried 1 report(s), 1 name(s) and 1 certificate(s)", said)
+
+    def test_nothing_it_has_is_sent_again_and_a_report_replaced_goes(self):
+        report = signed.report(x, self.secret(1), self.EXIT, self.day - 86400)
+        name = signed.name(x, self.secret(2), self.secret(1), self.EXIT, self.now - 60)
+        self.public.held = [self.certificate, report, name]
+        self.carry()
+        self.mesh.sent.clear()
+        found, said = self.carry()
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(found["relays"][self.mesh.url], {"reports": 0, "names": 0, "certificates": 0, "refused": 0})
+        self.assertEqual(said, "")
+        # Replaced by its report key: the newer goes, alone; the older,
+        # which a public relay still has, does not.
+        newer = signed.report(x, self.secret(1), self.EXIT, self.day, problem="broken")
+        self.public.held.append(newer)
+        other = StoreRelay([report])
+        self.addCleanup(other.close)
+        self.carry(public=[self.public.url, other.url])
+        self.assertEqual(self.sent(), [newer["id"]])
+
+    def test_the_newest_go_first_and_no_more_than_a_runs_worth(self):
+        reports = [signed.report(x, self.secret(n), self.EXIT, self.day - n * 86400) for n in range(1, 4)]
+        self.public.held = [self.certificate] + reports
+        with unittest.mock.patch.object(x, "CARRY_MOST", 2):
+            self.carry()
+            self.assertEqual(self.sent(), [self.certificate["id"], reports[0]["id"], reports[1]["id"]])
+            self.mesh.sent.clear()
+            self.carry()
+        self.assertEqual(self.sent(), [reports[2]["id"]])
+
+    def test_what_the_relay_on_the_mesh_refuses_is_said_and_its_names_wait(self):
+        report = signed.report(x, self.secret(1), self.EXIT, self.day)
+        name = signed.name(x, self.secret(2), self.secret(1), self.EXIT, self.now - 60)
+        self.public.held = [self.certificate, report, name]
+        self.mesh.refuse = lambda event: "blocked: not now" if event["id"] == report["id"] else None
+        found, said = self.carry()
+        self.assertEqual(self.sent(), [self.certificate["id"], report["id"]])
+        self.assertEqual(found["relays"][self.mesh.url], {"reports": 0, "names": 0, "certificates": 1, "refused": 1})
+        self.assertIn("1 of 1 reports refused, the first as: blocked: not now", said)
+
+    def test_a_relay_that_cannot_be_asked_or_given_stops_nothing(self):
+        report = signed.report(x, self.secret(1), self.EXIT, self.day)
+        self.public.held = [self.certificate, report]
+        gone = socket.create_server(("127.0.0.1", 0))
+        nowhere = "ws://127.0.0.1:%d/" % gone.getsockname()[1]
+        gone.close()
+        found, said = self.carry(public=[nowhere, self.public.url], mesh=[nowhere, self.mesh.url])
+        self.assertEqual(self.sent(), [self.certificate["id"], report["id"]])
+        self.assertTrue(found["asked"][nowhere].startswith("not asked: "))
+        self.assertEqual(found["asked"][self.public.url], "asked")
+        self.assertTrue(found["relays"][nowhere].startswith("not carried: "))
+        self.assertIn(f"{nowhere}: no report carried", said)
+
+    def test_a_relay_that_sends_more_than_it_is_asked_for_at_once_is_asked_again_until(self):
+        reports = [signed.report(x, self.secret(n), self.EXIT, self.day - n * 86400) for n in range(1, 4)]
+        self.public.held = [self.certificate] + reports
+        real = x.fetch
+        with unittest.mock.patch.object(x, "fetch", lambda question, url, most=20: real(question, url, most=min(most, 2))):
+            found, _ = self.carry()
+        self.assertEqual(found["found"]["reports"], 3)
+        self.assertEqual(sorted(self.sent()[1:]), sorted(report["id"] for report in reports))
+        untils = [question.get("until") for question in self.public.asked if question.get("#t") == ["fips-exit-report"]]
+        self.assertEqual(untils[:2], [None, self.day - 2 * 86400])
+
+    def test_an_advert_run_carries_only_between_relays_on_the_mesh_and_public_ones(self):
+        state = {"reports": None}
+        calls = []
+        with unittest.mock.patch.object(x, "carry", lambda *args: calls.append(args) or {"why": None}):
+            x.carry_reports(["wss://relay.example", "wss://other.example"], self.now, time.monotonic(), state)
+            self.assertEqual((calls, state["reports"]), ([], None))
+            mesh = "ws://" + bech32("npub", x.schnorr_pubkey(OPERATOR_KEY)) + ".fips"
+            x.carry_reports([mesh], self.now, time.monotonic(), state)
+            self.assertEqual(calls, [])
+            x.carry_reports([mesh, "wss://relay.example"], self.now, time.monotonic(), state)
+        self.assertEqual([call[:2] for call in calls], [(["wss://relay.example"], [mesh])])
+        self.assertEqual(state["reports"], {"why": None})

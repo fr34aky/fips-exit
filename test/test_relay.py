@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RELAY = os.path.join(HERE, "..", "relay")
@@ -27,10 +28,43 @@ with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "tokens.json")) a
 KEYS = [base64.b64decode(key["der"]) for key in TOKEN_VECTORS["keys"]]
 SPARE = base64.b64decode(TOKEN_VECTORS["spare_key"])
 PERIOD, AHEAD = 2_592_000, 7 * 86400
+PERIODS_KEPT = 4
 
 _loader = importlib.machinery.SourceFileLoader("write_policy", POLICY)
 policy = importlib.util.module_from_spec(importlib.util.spec_from_loader("write_policy", _loader))
 _loader.exec_module(policy)
+# The fips-exit script, for real signatures: reports and names are checked
+# against their keys.
+_loader = importlib.machinery.SourceFileLoader("fips_exit", os.path.join(HERE, "..", "fips-exit"))
+x = importlib.util.module_from_spec(importlib.util.spec_from_loader("fips_exit", _loader))
+_loader.exec_module(x)
+sys.path.insert(0, HERE)
+import reports_signed as signed  # noqa: E402  (beside this file)
+
+with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "reports.json")) as _file:
+    REPORT_VECTORS = json.load(_file)
+
+# strfry, as far as `scan` and `delete` go: its events in a JSON file, matched
+# as NIP-01 matches a filter. With SCAN_FAILS, a scan by `t` fails.
+STAND_IN = r'''
+import json, os, sys
+db = sys.argv[1]
+events = json.load(open(db))
+def matches(e, want):
+    if any(k in want and e.get(f) not in want[k] for k, f in (("ids", "id"), ("authors", "pubkey"), ("kinds", "kind"))):
+        return False
+    return all(any(t[:1] == [k[1:]] and len(t) > 1 and t[1] in v for t in e["tags"]) for k, v in want.items() if k[0] == "#")
+if sys.argv[2] == "scan":
+    want = json.loads(sys.argv[3])
+    if "#t" in want and os.environ.get("SCAN_FAILS"):
+        sys.exit("strfry: not now")
+    for e in events:
+        if matches(e, want):
+            print(json.dumps(e))
+elif sys.argv[2] == "delete":
+    ids = json.loads(sys.argv[3].split("=", 1)[1])["ids"]
+    json.dump([e for e in events if e["id"] not in ids], open(db, "w"))
+'''
 
 
 def certificate(period=None, keys=KEYS, pubkey=EXIT, more=(), created_at=None, **kw):
@@ -73,22 +107,30 @@ class Policy(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.pruned = os.path.join(self.dir.name, "operator-lists-pruned")
+        self.strfry = os.path.join(self.dir.name, "strfry.py")
+        with open(self.strfry, "w") as file:
+            file.write(STAND_IN)
 
     def tearDown(self):
         self.dir.cleanup()
 
-    def answers(self, *requests, authors=None):
+    def answers(self, *requests, authors=None, held=(), strfry=None):
         """What the policy answers for `requests` (events, or whole requests),
-        with the keys `authors` in its file of them."""
+        with the keys `authors` in its file of them, and strfry holding
+        `held` (or run as `strfry`)."""
         with open(os.path.join(self.dir.name, "authors"), "w") as file:
             file.write("# the host's own\n" + "".join(f"{key}  # one of them\n" for key in authors or []))
+        db = os.path.join(self.dir.name, "db.json")
+        with open(db, "w") as file:
+            json.dump(list(held), file)
         lines = [json.dumps(r if "type" in r else {"type": "new", "event": r, "receivedAt": 0,
                                                    "sourceType": "IP4", "sourceInfo": "192.0.2.1"})
                  for r in requests]
         done = subprocess.run([sys.executable, "-I", POLICY], input="\n".join(lines) + "\n", text=True,
                               capture_output=True, timeout=20, check=True,
                               env={**os.environ, "OPERATOR_LISTS_PRUNED": self.pruned,
-                                   "RELAY_AUTHORS": os.path.join(self.dir.name, "authors")})
+                                   "RELAY_AUTHORS": os.path.join(self.dir.name, "authors"),
+                                   "RELAY_STRFRY": strfry or f"{sys.executable} -I {self.strfry} {db}"})
         return [json.loads(line) for line in done.stdout.splitlines()]
 
     def verdicts(self, *events, **kw):
@@ -237,26 +279,144 @@ class Policy(unittest.TestCase):
         self.assertEqual([a["action"] for a in answers], ["reject", "reject", "accept"])
 
 
+class Reports(Policy):
+    """Buyers' reports, and the names put to them: taken where a token checks
+    against a certificate of the exit the relay keeps, and where the report
+    named is there."""
+
+    EXIT_SECRET = bytes(31) + b"\x03"
+    EXIT = x.schnorr_pubkey(EXIT_SECRET).hex()
+
+    def setUp(self):
+        super().setUp()
+        self.now = int(time.time())
+        self.day = self.now - self.now % 86400
+        self.period = self.now // PERIOD
+        self.certificate = signed.certificate(x, self.EXIT_SECRET, self.period)
+        for table in (policy._keys, policy._taken, policy._reporters, policy._reports, policy._names, policy._scans):
+            table.clear()
+        policy._keys_read, policy._keys_ever = None, False
+
+    def secret(self, n):
+        return bytes(30) + bytes([2, n])
+
+    def report(self, n, **kw):
+        return signed.report(x, self.secret(n), self.EXIT, self.day, **kw)
+
+    def test_reports_names_tokens_and_proofs_are_read_as_the_vectors_say(self):
+        now = REPORT_VECTORS["now"]
+        for case in REPORT_VECTORS["read"]:
+            read = policy.report_read(case["tags"], case["created_at"], now)
+            self.assertEqual(read is None, case["report"] is None, case["case"])
+        keys = policy.certificate_keys(KEYS)
+        for case in REPORT_VECTORS["weight"]:
+            expires = int(next(tag[1] for tag in case["tags"] if tag[0] == "expiration"))
+            read = policy.report_read(case["tags"], expires - REPORT_VECTORS["lifetime"], now)
+            checks = any(key in keys and case["certified"] and policy.token_checks(
+                keys[key][1], signature, policy.token_message(read["exit"], case["author"], nonce))
+                for key, nonce, signature in read["tokens"])
+            self.assertEqual(checks, case["weight"] > 0, case["case"])
+        for case in REPORT_VECTORS["names"]["read"]:
+            want = case["name"]
+            self.assertEqual(policy.name_read(case["tags"]),
+                             None if want is None else {key: want[key] for key in ("report", "exit", "proof")},
+                             case["case"])
+        for case in REPORT_VECTORS["names"]["proofs"]:
+            name = {"report": case["report"], "exit": case["exit"], "proof": case["proof"]}
+            self.assertEqual(policy.name_proof_checks(name, case["reporter"]), case["valid"], case["case"])
+
+    def test_a_report_is_taken_where_a_token_checks_against_a_certificate_the_relay_keeps(self):
+        old_key = signed.token_key(2)
+        old = signed.certificate(x, self.EXIT_SECRET, self.period - PERIODS_KEPT, signed.certificate_keys(old_key))
+        other = x.schnorr_pubkey(bytes(31) + b"\x0b").hex()
+        good, two = self.report(1), self.report(2, tokens=2)
+        refused = [
+            self.report(3, signed_for="ab" * 32),                         # another report key's tokens
+            signed.report(x, self.secret(4), other, self.day),            # an exit it has no certificate of
+            self.report(5, key=old_key),                                  # a certificate of a period it keeps no more
+            dict(self.report(6), content="hello"),
+            self.report(7, more=[["name", "x"]]),                         # a tag a report has not
+        ]
+        answers = self.answers(good, two, *refused, held=[self.certificate, old])
+        self.assertEqual([a["action"] for a in answers], ["accept", "accept"] + ["reject"] * len(refused))
+        self.assertTrue(all(a["msg"].startswith("blocked: ") for a in answers[2:]), answers)
+        self.assertIn("none of whose tokens checks", answers[2]["msg"])
+        self.assertIn("none of whose tokens checks", answers[4]["msg"])
+
+    def test_a_certificate_taken_checks_the_report_that_follows_it(self):
+        self.assertEqual(self.verdicts(self.report(1))[0], "reject")
+        self.assertEqual(self.verdicts(self.certificate, self.report(1)), ["accept", "accept"])
+
+    def test_a_name_is_taken_to_a_report_the_relay_has(self):
+        report = self.report(1)
+        name = signed.name(x, self.secret(9), self.secret(1), self.EXIT, self.now - 60)
+        other = x.schnorr_pubkey(bytes(31) + b"\x0b").hex()
+        moved = signed.name(x, self.secret(10), self.secret(1), self.EXIT, self.now - 60, proof_exit=other)
+        alone = signed.name(x, self.secret(11), self.secret(2), self.EXIT, self.now - 60)
+        ahead = signed.name(x, self.secret(12), self.secret(1), self.EXIT, self.now + 3600)
+        answers = self.answers(name, moved, alone, ahead, held=[self.certificate, report])
+        self.assertEqual([a["action"] for a in answers], ["accept", "reject", "reject", "reject"])
+        self.assertIn("proof", answers[1]["msg"])
+        self.assertIn("a report this relay does not have", answers[2]["msg"])
+        # A report taken by this policy, which strfry may not have written
+        # yet: its name follows it.
+        self.assertEqual(self.verdicts(self.certificate, report, name), ["accept"] * 3)
+
+    def test_strfry_not_saying_refuses_and_says_why(self):
+        name = signed.name(x, self.secret(9), self.secret(1), self.EXIT, self.now - 60)
+        answers = self.answers(self.report(1), name, strfry="false")
+        self.assertEqual([a["action"] for a in answers], ["reject", "reject"])
+        self.assertIn("cannot look up its certificates now", answers[0]["msg"])
+        self.assertIn("cannot look up the report now", answers[1]["msg"])
+
+    def decide(self, event, now=None):
+        return policy.decide({"type": "new", "event": event, "sourceType": "IP6"}, now or self.now)
+
+    def test_report_keys_of_one_exit_a_day_and_names_to_one_report_are_bounded(self):
+        held = lambda question: [self.certificate] if question.get("#t") else []
+        with unittest.mock.patch.object(policy, "held", held), unittest.mock.patch.object(policy, "REPORTERS_A_DAY", 2), \
+                unittest.mock.patch.object(policy, "NAMES_A_REPORT", 2):
+            verdicts = [self.decide(self.report(n))[0] for n in (1, 2, 3)]
+            self.assertEqual(verdicts, ["accept", "accept", "reject"])
+            self.assertIn("2 report keys' reports of one exit a day at most", self.decide(self.report(3))[1])
+            # A report key taken already: its report replaced; the next day,
+            # another.
+            self.assertEqual(self.decide(signed.report(x, self.secret(1), self.EXIT, self.day + 1))[0], "accept")
+            self.assertEqual(self.decide(self.report(3), self.now + 86400)[0], "accept")
+            names = [signed.name(x, self.secret(20 + n), self.secret(1), self.EXIT, self.now) for n in range(3)]
+            self.assertEqual([self.decide(name)[0] for name in names], ["accept", "accept", "reject"])
+            self.assertEqual(self.decide(names[0])[0], "accept")
+
+    def test_the_certificates_keys_are_read_from_strfry_only_now_and_then(self):
+        asked = []
+        held = lambda question: asked.append(question) or [self.certificate]
+        clock = [1000.0]
+        with unittest.mock.patch.object(policy.time, "monotonic", lambda: clock[0]), \
+                unittest.mock.patch.object(policy, "held", held):
+            self.assertEqual(self.decide(self.report(1))[0], "accept")
+            self.assertEqual(self.decide(self.report(2))[0], "accept")
+            self.assertEqual(len(asked), 1)
+            # A key it does not know: asked again, but not twice in KEYS_SOONEST.
+            stranger = self.report(3, key=signed.token_key(2))
+            clock[0] += policy.KEYS_SOONEST
+            self.assertEqual(self.decide(stranger)[0], "reject")
+            self.assertEqual(self.decide(stranger)[0], "reject")
+            self.assertEqual(len(asked), 2)
+            clock[0] += policy.KEYS_AGAIN
+            self.assertEqual(self.decide(self.report(4))[0], "accept")
+            self.assertEqual(len(asked), 3)
+
+    def test_strfry_is_asked_so_many_times_a_minute_at_most(self):
+        with unittest.mock.patch.object(policy, "SCANS_A_MINUTE", 2), \
+                unittest.mock.patch.object(policy, "STRFRY", [sys.executable, "-c", "print('{}')"]):
+            self.assertEqual([policy.held({}), policy.held({}), policy.held({})], [[{}], [{}], None])
+
+
 class Prune(unittest.TestCase):
     """The job against a stand-in for strfry: a program that keeps its events
-    in a JSON file, scans them by kind and `d`, and deletes by id."""
+    in a JSON file, scans them by a filter, and deletes by id."""
 
-    STAND_IN = r'''
-import json, os, sys
-db = sys.argv[1]
-events = json.load(open(db))
-if sys.argv[2] == "scan":
-    want = json.loads(sys.argv[3])
-    if "#t" in want and os.environ.get("SCAN_FAILS"):
-        sys.exit("strfry: not now")
-    for e in events:
-        name, values = ("d", want["#d"]) if "#d" in want else ("t", want["#t"])
-        if e["kind"] in want["kinds"] and any(t[0] == name and t[1] in values for t in e["tags"]):
-            print(json.dumps(e))
-elif sys.argv[2] == "delete":
-    ids = json.loads(sys.argv[3].split("=", 1)[1])["ids"]
-    json.dump([e for e in events if e["id"] not in ids], open(db, "w"))
-'''
+    STAND_IN = STAND_IN
 
     def test_lists_no_current_advert_names_go_and_are_noted(self):
         now = int(time.time())
@@ -317,6 +477,21 @@ elif sys.argv[2] == "delete":
         periods = sorted(int(e["tags"][2][1]) for e in left if e["tags"][0][1].startswith("fips-exit-tokens:"))
         self.assertEqual(periods, [current - 3, current - 3, current, current])
         self.assertEqual(len(left), 6, "the advert and the host's own stay")
+
+    def test_expired_reports_and_names_to_no_report_go(self):
+        now = int(time.time())
+        day = now - now % 86400
+        exit = x.schnorr_pubkey(bytes(31) + b"\x03").hex()
+        secret = lambda n: bytes(30) + bytes([3, n])
+        held = signed.report(x, secret(1), exit, day)
+        expired = signed.report(x, secret(2), exit, day - 91 * 86400)
+        names = [signed.name(x, secret(10 + n), secret(n), exit, now) for n in (1, 2, 3)]
+        own = event(OPERATOR, [["d", "something else"], ["t", "fips-exit-report"], ["expiration", "1"]])
+        said, ended, left, noted = self.prune([held, expired, own] + names)
+        self.assertEqual(ended, 0, said)
+        self.assertIn("pruned 1 expired report(s) and 2 name(s) to no report", said)
+        self.assertEqual({e["id"] for e in left}, {held["id"], own["id"], names[0]["id"]})
+        self.assertEqual(noted, [])
 
     def test_one_step_failing_leaves_the_other_to_be_done(self):
         events = [certificate(int(time.time()) // PERIOD - 9), operator_list()]

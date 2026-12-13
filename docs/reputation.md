@@ -1012,17 +1012,22 @@ weight is the report's.
   of 3b).
 - *As built* (fips-exit-pay, `seen`): asked of the relays that answered
   the adverts, once the exits to list are known, on a connection of its
-  own to each: the certificates and proofs of those listed, by author; the
-  reports of the paid ones, by `p`, since 30 days ago; the names of up to
-  1000 of their report keys, by `d`, 100 at a time. Each question is asked
-  500 at a time, older and older, up to 2000 from one relay; one cut short
-  there is said. *Gives no tokens* and *changed* only where a relay that
-  carries the exit's advert answered all it was asked of the certificates.
-  A name counts where its proof is the report key's, for its author and
-  the exit, and the report is counted: of each report, one name shown,
-  one the user follows first. The follow list is read only where a report
-  is named, the newest three of each public relay asked, and the newest
-  that holds taken.
+  own to each: the certificates and proofs of those listed, by author, and
+  the reports of the paid ones, by `p`, since 30 days ago. Each question
+  is asked 100 at a time (no more than relays give at a time), older and
+  older, up to 2000 from one relay; where that may not be all, it is asked
+  again of each exit on its own, those with the fewest first, so that one
+  exit's flood (fake reports cost nothing) leaves only that exit unknown;
+  a relay cut short is said. Then, on the same connections, the names of
+  the reports that count, checked and weighed, by `d`, 100 report keys at
+  a time and 1000 at most: a report that does not count is asked no name.
+  *Gives no tokens* and *changed* only where a relay that carries the
+  exit's advert answered all it was asked of that exit's certificates. A
+  name counts where its proof is the report key's, for its author and the
+  exit: of each report, one name shown, one the user follows first. The
+  follow list is read only where a report is named, the newest three of
+  each public relay asked (a message up to 1 MiB), the newest that holds
+  taken; one not had is said.
 - *As built* (fips-exit-proto 0.10.0): `report::Summary::of` counts an
   exit's reports (the newest of each report key, of the last 30 days, that
   weigh anything), and `tokens::Keys::of` says what its certificates of a

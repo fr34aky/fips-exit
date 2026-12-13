@@ -504,6 +504,16 @@ pub(crate) type Socket = tungstenite::WebSocket<Stream>;
 /// A WebSocket to `relay`, at the first of `at` that answers: from then on
 /// it has [`WAIT`] for everything ([`until`]).
 pub(crate) fn connect(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::ClientConfig>) -> Result<Socket, String> {
+    connect_sized(relay, at, tls, MAX_MESSAGE)
+}
+
+/// The same, a message at most `most` bytes.
+pub(crate) fn connect_sized(
+    relay: &Relay,
+    at: &[SocketAddr],
+    tls: &Arc<rustls::ClientConfig>,
+    most: usize,
+) -> Result<Socket, String> {
     let mut last = String::from("no address");
     let tcp = at
         .iter()
@@ -517,9 +527,8 @@ pub(crate) fn connect(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::Client
     } else {
         Stream::Plain(timed)
     };
-    let config = tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(MAX_MESSAGE))
-        .max_frame_size(Some(MAX_MESSAGE));
+    let config =
+        tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(most)).max_frame_size(Some(most));
     let (socket, _) =
         tungstenite::client::client_with_config(relay.url.as_str(), stream, Some(config)).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(e) => e.to_string(),
@@ -959,9 +968,12 @@ pub(crate) fn others_of(
         .iter()
         .map(|exit| {
             let Some(key) = identity::npub_key(&exit.npub) else { return Seen::default() };
-            let heard = carried
-                .get(&key)
-                .is_some_and(|urls| urls.iter().any(|url| gathered.certificates_from.iter().any(|from| from == url)));
+            let heard = carried.get(&key).is_some_and(|urls| {
+                let whole = |url: &&str| {
+                    gathered.certificates_from.iter().any(|(from, whole)| from == url && whole.contains(&key))
+                };
+                urls.iter().any(whole)
+            });
             seen::seen(&key, exit.advert.access == Access::Paid, heard, &gathered, &header, &unknown, at)
         })
         .collect();
@@ -969,7 +981,17 @@ pub(crate) fn others_of(
     let user =
         named.then(|| client_setting(around.client_config, "NOSTR_NPUB")).flatten().filter(|npub| !npub.is_empty());
     let follows = match user.as_deref().map(|npub| (npub, identity::npub_key(npub))) {
-        Some((_, Some(user))) => seen::follows(reachable, tls, &user),
+        Some((_, Some(user))) => {
+            let follows = seen::follows(reachable, tls, &user);
+            if follows.is_none() {
+                note!(
+                    around,
+                    "fips-exit-pay: your follow list (NOSTR_NPUB) was not had from a public relay: whom you follow \
+                     is not said"
+                );
+            }
+            follows
+        }
         Some((npub, None)) => {
             note!(around, "fips-exit-pay: NOSTR_NPUB in client.conf is not an npub: {}", plain(npub, 80));
             None

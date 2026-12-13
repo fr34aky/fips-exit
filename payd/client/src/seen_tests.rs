@@ -44,6 +44,16 @@ fn matches(filter: &Value, event: &Value) -> bool {
 /// after the other, on 127.0.0.1. Each question it was asked: its name and
 /// filter.
 fn keeping(kept: Vec<Value>, connections: usize) -> (SocketAddr, std::thread::JoinHandle<Vec<(String, Value)>>) {
+    keeping_capped(kept, connections, usize::MAX)
+}
+
+/// The same, giving no more than `cap` for a question, however many are
+/// asked for.
+fn keeping_capped(
+    kept: Vec<Value>,
+    connections: usize,
+    cap: usize,
+) -> (SocketAddr, std::thread::JoinHandle<Vec<(String, Value)>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
     let served = std::thread::spawn(move || {
@@ -60,7 +70,7 @@ fn keeping(kept: Vec<Value>, connections: usize) -> (SocketAddr, std::thread::Jo
                     continue;
                 }
                 let (name, filter) = (message[1].as_str().unwrap().to_string(), message[2].clone());
-                let limit = filter["limit"].as_u64().unwrap_or(u64::MAX) as usize;
+                let limit = (filter["limit"].as_u64().unwrap_or(u64::MAX) as usize).min(cap);
                 for event in kept.iter().filter(|event| matches(&filter, event)).take(limit) {
                     let _ = socket.send(Message::text(json!(["EVENT", name, event]).to_string()));
                 }
@@ -351,9 +361,9 @@ fn what_others_can_see_of_the_exits_listed_is_asked_again_and_read() {
     assert_eq!(asked[2].1["since"], json!(now - report::SHOWN));
     let mut named = asked[3].1["#d"].as_array().unwrap().clone();
     named.sort_by_key(|d| d.as_str().unwrap().to_string());
-    let mut expected: Vec<Value> = [41, 42, 43].iter().map(|r| json!(Name::d_tag(&key_of(*r)))).collect();
+    let mut expected: Vec<Value> = [41, 42].iter().map(|r| json!(Name::d_tag(&key_of(*r)))).collect();
     expected.sort_by_key(|d| d.as_str().unwrap().to_string());
-    assert_eq!(named, expected, "the report keys of the last 30 days, each once");
+    assert_eq!(named, expected, "the keys of the reports that count, each once: not 43's forged one");
 
     // Each block asked for once; only one a day old is kept.
     let mut asked_for = asked_for.into_inner().unwrap();
@@ -424,13 +434,18 @@ fn keys_are_said_only_where_a_relay_that_carries_the_advert_answered() {
     let asking = vec![(&relay, vec![at])];
     let gathered = gather(&asking, &tls(), &[paid], &[paid], now);
     served.join().unwrap();
-    assert_eq!(gathered.certificates_from, vec![relay.url.clone()]);
+    let whole: HashSet<[u8; 32]> = [paid].into_iter().collect();
+    assert_eq!(gathered.certificates_from, vec![(relay.url.clone(), whole.clone())]);
     let none = |_: u32| None;
     let unknown = HashMap::new();
     assert_eq!(seen(&paid, true, true, &gathered, &none, &unknown, now).keys, Some(Keys::Given));
     assert_eq!(seen(&paid, true, false, &gathered, &none, &unknown, now).keys, None);
     // An exit that sells and has no certificate there: it gives no tokens.
-    let bare = Gathered { certificates_from: vec![relay.url.clone()], reports: true, ..Gathered::default() };
+    let bare = Gathered {
+        certificates_from: vec![(relay.url.clone(), whole.clone())],
+        reports_for: whole,
+        ..Gathered::default()
+    };
     let seen_bare = seen(&paid, true, true, &bare, &none, &unknown, now);
     assert_eq!(seen_bare.keys, Some(Keys::None));
     assert_eq!(seen_bare.reports.map(|summary| summary.count), Some(0));
@@ -438,7 +453,7 @@ fn keys_are_said_only_where_a_relay_that_carries_the_advert_answered() {
 
 #[test]
 fn a_question_is_asked_a_page_at_a_time_each_page_of_its_own_name() {
-    // 1,100 events, each of its own second: three pages, the end of each
+    // 1,100 events, each of its own second: twelve pages, the end of each
     // not read as the end of the next.
     let events: Vec<Value> =
         (0..1100u64).map(|n| json!({ "kind": 1, "created_at": 1_000_000 + n, "pubkey": "x", "tags": [] })).collect();
@@ -451,9 +466,10 @@ fn a_question_is_asked_a_page_at_a_time_each_page_of_its_own_name() {
     seconds.sort_unstable();
     seconds.dedup();
     assert_eq!((seconds.len(), stopped, full), (1100, None, false));
-    assert_eq!(asked.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["q-0", "q-1", "q-2"]);
+    let names: Vec<String> = (0..12).map(|page| format!("q-{page}")).collect();
+    assert_eq!(asked.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), names);
     assert_eq!(asked[0].1.get("until"), None);
-    assert_eq!(asked[1].1["until"], json!(1_000_600));
+    assert_eq!(asked[1].1["until"], json!(1_001_000));
     // More than the most: as many as that, and it may have more.
     let events: Vec<Value> =
         (0..2600u64).map(|n| json!({ "kind": 1, "created_at": 1_000_000 + n, "pubkey": "x", "tags": [] })).collect();
@@ -466,34 +482,122 @@ fn a_question_is_asked_a_page_at_a_time_each_page_of_its_own_name() {
     assert_eq!((stopped, full), (None, true));
     // A page one short of full is the last.
     let events: Vec<Value> =
-        (0..998u64).map(|n| json!({ "kind": 1, "created_at": 1_000_000 + n, "pubkey": "x", "tags": [] })).collect();
+        (0..396u64).map(|n| json!({ "kind": 1, "created_at": 1_000_000 + n, "pubkey": "x", "tags": [] })).collect();
     let (at, served) = keeping(events, 1);
     let mut socket = find::connect(&relay(), &[at], &tls()).unwrap();
     let (given, stopped, full) = pages(&mut socket, "q", &json!({ "kinds": [1] }), MOST);
     find::leave(socket);
-    assert_eq!((given.len(), stopped, full), (999, None, false), "one twice, at the edge of two pages");
-    assert_eq!(served.join().unwrap().len(), 2);
+    assert_eq!((given.len(), stopped, full), (399, None, false), "one twice at each edge of two pages");
+    assert_eq!(served.join().unwrap().len(), 4);
 }
 
 #[test]
-fn a_relay_that_may_have_more_certificates_is_not_taken_as_having_given_all() {
+fn a_relay_that_gives_no_more_than_a_page_at_a_time_is_paged_through() {
+    // It gives 100 at a time, however many are asked for: all 250 are had.
+    let events: Vec<Value> =
+        (0..250u64).map(|n| json!({ "kind": 1, "created_at": 1_000_000 + n, "pubkey": "x", "tags": [] })).collect();
+    let (at, served) = keeping_capped(events, 1, 100);
+    let mut socket = find::connect(&relay(), &[at], &tls()).unwrap();
+    let (given, stopped, full) = pages(&mut socket, "q", &json!({ "kinds": [1] }), MOST);
+    find::leave(socket);
+    served.join().unwrap();
+    let mut seconds: Vec<u64> = given.iter().map(|event| event["created_at"].as_u64().unwrap()).collect();
+    seconds.sort_unstable();
+    seconds.dedup();
+    assert_eq!((seconds.len(), stopped, full), (250, None, false));
+    // 150 of one second, 100 at a time: the same again, and it may have
+    // more.
+    let events: Vec<Value> = (0..150u64)
+        .map(|n| json!({ "kind": 1, "created_at": 1_000_000, "pubkey": format!("{n}"), "tags": [] }))
+        .collect();
+    let (at, served) = keeping_capped(events, 1, 100);
+    let mut socket = find::connect(&relay(), &[at], &tls()).unwrap();
+    let (_, stopped, full) = pages(&mut socket, "q", &json!({ "kinds": [1] }), MOST);
+    find::leave(socket);
+    served.join().unwrap();
+    assert_eq!((stopped, full), (None, true));
+}
+
+#[test]
+fn one_exits_flood_of_certificates_leaves_the_others_whole() {
     let now = crate::now();
-    let paid = key_of(PAID);
-    // More events under the certificates' tag than are taken: none holds,
-    // and what the relay has is not all there is.
-    let events: Vec<Value> = (0..MOST as u64 + 100)
+    let (paid, open) = (key_of(PAID), key_of(OPEN));
+    // More events by the paid exit under the certificates' tag than are
+    // taken (none of them holds), newer than the open exit's certificate.
+    let mut events: Vec<Value> = (0..MOST as u64 + 100)
         .map(|n| {
             json!({ "kind": KIND, "created_at": now - n, "pubkey": find::hex(&paid),
                     "tags": [["t", tokens::T_TAG]], "id": "", "sig": "", "content": "" })
         })
         .collect();
+    events.push(certificate_event(OPEN, tokens::period_of(now)));
+    let (at, served) = keeping(events, 2);
+    let relay = relay();
+    let gathered = gather(&[(&relay, vec![at])], &tls(), &[paid, open], &[paid], now);
+    // The open exit's answer is whole, asked on its own first; the paid
+    // one's may not be.
+    let whole: HashSet<[u8; 32]> = [open].into_iter().collect();
+    assert_eq!(gathered.certificates_from, vec![(relay.url.clone(), whole)]);
+    assert_eq!(certificates_of(&gathered.events, &open).len(), 1);
+    assert!(gathered.failed[0].1.contains("may have more"), "{:?}", gathered.failed);
+    // As find shows it: of the paid exit, nothing of its keys, rather than
+    // that it gives no tokens.
+    let carried: HashMap<[u8; 32], Vec<&str>> =
+        [(paid, vec![relay.url.as_str()]), (open, vec![relay.url.as_str()])].into_iter().collect();
+    let found = vec![found(PAID, paid_tags(now), now)];
+    let dir = scratch("flood");
+    let state = Kept::at(dir.to_str(), &|_| None);
+    let none = |_: u32| -> Result<Option<[u8; 80]>, String> { Ok(None) };
+    let (mut out, mut err, mut input) = (Vec::new(), Vec::new(), std::io::empty());
+    let mut around = around_with(&mut out, &mut err, &mut input, "/nonexistent/client.conf", &none);
+    let asking = vec![(&relay, vec![at])];
+    let (others, _) = find::others_of(&found, (&asking, &asking), &carried, &tls(), &state, &mut around, now);
+    assert_eq!(others[0].keys, None);
+    let asked = served.join().unwrap();
+    let first_of_each = asked.iter().find(|(name, _)| name == "fips-exit-find-certificates-of-0-0").unwrap();
+    assert_eq!(first_of_each.1["authors"], json!([find::hex(&open)]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_exits_flood_of_reports_leaves_the_others_counted() {
+    let now = crate::now();
+    let period = tokens::period_of(now);
+    let (paid, other) = (key_of(PAID), key_of(9));
+    // Fake reports of the paid exit, more than are taken, newer than the
+    // other exit's one real report.
+    let mut events: Vec<Value> = (0..MOST as u64 + 100)
+        .map(|n| {
+            json!({ "kind": KIND, "created_at": now - n, "pubkey": format!("{n:064x}"),
+                    "tags": [["p", find::hex(&paid)], ["t", report::REPORT_T]], "id": "", "sig": "", "content": "" })
+        })
+        .collect();
+    events.extend([
+        certificate_event(PAID, period),
+        certificate_event(9, period),
+        report(&other, 46, Problem::NotServed, vec![token(&other, 46, 2, 7)], now - DAY),
+        name(21, 46, 46, &other, now - 3600),
+    ]);
     let (at, served) = keeping(events, 1);
     let relay = relay();
-    let gathered = gather(&[(&relay, vec![at])], &tls(), &[paid], &[paid], now);
-    served.join().unwrap();
-    assert_eq!(gathered.certificates_from, Vec::<String>::new());
-    assert_eq!(gathered.events, vec![]);
-    assert!(gathered.failed[0].1.contains("may have more"), "{:?}", gathered.failed);
+    let gathered = gather(&[(&relay, vec![at])], &tls(), &[paid, other], &[paid, other], now);
+    let asked = served.join().unwrap();
+    assert_eq!(gathered.reports_for, [other].into_iter().collect::<HashSet<_>>());
+    let none = |_: u32| None;
+    let (unknown, now_) = (HashMap::new(), now);
+    let seen_other = seen(&other, true, true, &gathered, &none, &unknown, now_);
+    assert_eq!(seen_other.reports.map(|summary| (summary.count, summary.sat)), Some((1, 100)));
+    assert_eq!(seen_other.named, vec![(key_of(46), vec![key_of(21)])]);
+    assert_eq!(seen(&paid, true, true, &gathered, &none, &unknown, now_).reports, None);
+    // Asked of each on its own, the one with the fewest in the first answer
+    // first.
+    let first_of_each = asked.iter().find(|(name, _)| name == "fips-exit-find-reports-of-0-0").unwrap();
+    assert_eq!(first_of_each.1["#p"], json!([find::hex(&other)]));
+    // The fake reports were asked no names: only the one that counts.
+    let names: Vec<&Value> =
+        asked.iter().filter(|(name, _)| name.starts_with("fips-exit-find-names")).map(|(_, filter)| filter).collect();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0]["#d"], json!([Name::d_tag(&key_of(46))]));
 }
 
 #[test]
@@ -521,6 +625,51 @@ fn the_blocks_of_each_exit_are_asked_in_turn() {
     let heights = heights(&got, &[key_of(PAID), key_of(OPEN)], now);
     assert_eq!(heights.len(), 21);
     assert_eq!(&heights[..3], &[1, 900_000, 2]);
+}
+
+#[test]
+fn a_long_follow_list_is_read() {
+    // Two thousand keys, each with a relay: larger than an advert may be.
+    let tags: Vec<Value> =
+        (0..2000u32).map(|n| json!(["p", format!("{n:064x}"), "wss://relay.example.org/"])).collect();
+    let list = signed_as(50, 1_000, 3, &json!(tags), "");
+    assert!(list.to_string().len() > 128 * 1024);
+    let (at, served) = keeping(vec![list], 1);
+    let followed = follows_from(&[(&relay(), vec![at])], &tls(), &key_of(50));
+    served.join().unwrap();
+    assert_eq!(followed.map(|followed| followed.len()), Some(2000));
+}
+
+#[test]
+fn an_npub_whose_follow_list_is_not_had_is_said() {
+    let now = crate::now();
+    let paid = key_of(PAID);
+    let (kept, headers) = kept_at(now);
+    let relay = relay();
+    let carried: HashMap<[u8; 32], Vec<&str>> = [(paid, vec![relay.url.as_str()])].into_iter().collect();
+    let found = vec![found(PAID, paid_tags(now), now)];
+    let dir = scratch("npub");
+    let state = Kept::at(dir.to_str(), &|_| None);
+    let given = |height: u32| -> Result<Option<[u8; 80]>, String> { Ok(headers.get(&height).copied()) };
+    let config = dir.join("client.conf");
+    for (npub, said) in [
+        (npub_of(&key_of(50)), "your follow list (NOSTR_NPUB) was not had from a public relay"),
+        ("npub1nope".to_string(), "NOSTR_NPUB in client.conf is not an npub: npub1nope"),
+    ] {
+        std::fs::write(&config, format!("NOSTR_NPUB={npub}\n")).unwrap();
+        // Only a relay on the mesh: none to ask whom the user follows.
+        let (at, served) = keeping(kept.clone(), 1);
+        let asking = vec![(&relay, vec![at])];
+        let (mut out, mut err, mut input) = (Vec::new(), Vec::new(), std::io::empty());
+        let mut around = around_with(&mut out, &mut err, &mut input, config.to_str().unwrap(), &given);
+        let (others, follows) = find::others_of(&found, (&asking, &asking), &carried, &tls(), &state, &mut around, now);
+        served.join().unwrap();
+        assert!(!others[0].named.is_empty());
+        assert_eq!(follows, None);
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains(said), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

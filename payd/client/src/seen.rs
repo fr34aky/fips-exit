@@ -23,15 +23,18 @@ use serde_json::{Value, json};
 use crate::find::{self, Event, Relay};
 
 /// Events asked for at a time, and the most taken of each question from
-/// one relay.
-const PAGE: usize = 500;
+/// one relay. A page is no larger than relays give at a time (strfry's 500,
+/// and most others' more): a page smaller than asked for is the last.
+const PAGE: usize = 100;
 const MOST: usize = 2000;
 /// Report keys whose names are asked at a time, and the most asked of one
 /// relay.
 const NAMES_ASKED: usize = 100;
 const MOST_NAMES: usize = 1000;
-/// The user's follow lists asked of each relay, the newest first.
+/// The user's follow lists asked of each relay, the newest first, and the
+/// most one may be: one of thousands of keys is larger than any advert.
 const FOLLOW_LISTS: usize = 3;
+const FOLLOW_MOST: usize = 1 << 20;
 
 /// An event that holds, and its content.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,23 +47,37 @@ pub struct Got {
 #[derive(Debug, Default, PartialEq)]
 pub struct Gathered {
     pub events: Vec<Got>,
-    /// The relays (URLs) that answered all they were asked of the
-    /// certificates: what an exit whose advert one of them carries has
-    /// there is all it has there.
-    pub certificates_from: Vec<String>,
-    /// Whether a relay answered all it was asked of the reports.
-    pub reports: bool,
+    /// Of each relay (URL), the exits whose certificates it gave all of:
+    /// what an exit whose advert it carries has there is all it has there.
+    pub certificates_from: Vec<(String, HashSet<[u8; 32]>)>,
+    /// The paid exits whose reports a relay gave all of.
+    pub reports_for: HashSet<[u8; 32]>,
+    /// The reports of each paid exit, counted against its certificates from
+    /// every relay.
+    pub summaries: HashMap<[u8; 32], Summary>,
     /// The relays that gave nothing, or stopped short, and why; and those
     /// that gave as many as were asked for, and may have more.
     pub failed: Vec<(String, String)>,
 }
 
-/// What one relay gave.
+/// What one relay gave of a question asked of many keys.
+#[derive(Debug, Default)]
+struct Answer {
+    events: Vec<Value>,
+    /// The keys (hex) whose answer was all the relay has.
+    whole: HashSet<String>,
+    full: bool,
+    stopped: Option<String>,
+}
+
+/// What one relay gave of all it was asked.
 #[derive(Debug, Default)]
 struct Gave {
     events: Vec<Value>,
-    certificates: bool,
-    reports: bool,
+    /// The keys (hex) whose answer was all the relay has: of the
+    /// certificates' question, and of the reports'.
+    certificates: HashSet<String>,
+    reports: HashSet<String>,
     full: bool,
     stopped: Option<String>,
 }
@@ -97,62 +114,133 @@ fn pages(socket: &mut find::Socket, name: &str, filter: &Value, most: usize) -> 
     }
 }
 
-/// Ask one relay, on one connection within [`find::WAIT`], for what others
-/// can see of `exits` (keys, hex): their certificates and proofs; the
-/// reports of the `paid` among them dated `since` or later; and the names
-/// put to those.
-fn ask(
-    relay: &Relay,
-    at: &[SocketAddr],
-    tls: &Arc<rustls::ClientConfig>,
-    exits: &[String],
-    paid: &[String],
-    since: u64,
-) -> Result<Gave, String> {
-    let mut socket = find::connect(relay, at, tls)?;
-    let mut gave = Gave::default();
-    let certificates = json!({ "kinds": [KIND], "#t": [tokens::T_TAG], "authors": exits });
-    let (events, stopped, full) = pages(&mut socket, "fips-exit-find-certificates", &certificates, MOST);
-    (gave.certificates, gave.full, gave.stopped) = (stopped.is_none() && !full, full, stopped);
-    gave.events.extend(events);
+/// The keys (hex) an event is of, as `field` asks for them: its author, or
+/// the keys its `p` tags name.
+fn keys_of_event<'e>(event: &'e Value, field: &str) -> Vec<&'e str> {
+    if field == "authors" {
+        return event["pubkey"].as_str().into_iter().collect();
+    }
+    let tags = event["tags"].as_array().map_or(&[][..], Vec::as_slice);
+    tags.iter().filter(|tag| tag[0] == "p").filter_map(|tag| tag[1].as_str()).collect()
+}
+
+/// Ask `filter` of `keys`, put in its `field` (`authors`, or `#p`): of all
+/// at once and, where that answer may not be all (one key's flood, say), of
+/// each on its own, those with the fewest events in it first, so that one
+/// key's flood leaves the others' answers whole. The events, the keys whose
+/// answer is all the relay has, whether it may have more, and why it
+/// stopped short.
+fn of_each(socket: &mut find::Socket, name: &str, filter: &Value, field: &str, keys: &[String]) -> Answer {
+    let mut all = filter.clone();
+    all[field] = json!(keys);
+    let (events, stopped, full) = pages(socket, name, &all, MOST);
+    let mut answer = Answer { events, stopped, ..Answer::default() };
+    if answer.stopped.is_some() {
+        return answer;
+    }
+    if !full {
+        answer.whole = keys.iter().cloned().collect();
+        return answer;
+    }
+    let mut counted: HashMap<&str, usize> = HashMap::new();
+    for key in answer.events.iter().flat_map(|event| keys_of_event(event, field)) {
+        *counted.entry(key).or_default() += 1;
+    }
+    let mut order: Vec<&String> = keys.iter().collect();
+    order.sort_by_key(|key| counted.get(key.as_str()).copied().unwrap_or(0));
+    let mut whole = HashSet::new();
+    let mut more = Vec::new();
+    for (n, key) in order.into_iter().enumerate() {
+        let mut one = filter.clone();
+        one[field] = json!([key]);
+        let (events, stopped, full) = pages(socket, &format!("{name}-of-{n}"), &one, MOST);
+        more.extend(events);
+        if stopped.is_some() {
+            answer.stopped = stopped;
+            break;
+        }
+        if full {
+            answer.full = true;
+        } else {
+            whole.insert(key.clone());
+        }
+    }
+    answer.events.extend(more);
+    answer.whole = whole;
+    answer
+}
+
+/// Ask one relay, on `socket`, for what others can see of `exits` (keys,
+/// hex): their certificates and proofs, and the reports of the `paid` among
+/// them dated `since` or later.
+fn ask(socket: &mut find::Socket, exits: &[String], paid: &[String], since: u64) -> Gave {
+    let certificates = json!({ "kinds": [KIND], "#t": [tokens::T_TAG] });
+    let asked = of_each(socket, "fips-exit-find-certificates", &certificates, "authors", exits);
+    let mut gave = Gave {
+        events: asked.events,
+        certificates: asked.whole,
+        full: asked.full,
+        stopped: asked.stopped,
+        ..Gave::default()
+    };
     if gave.stopped.is_none() {
-        let proofs = json!({ "kinds": [stamp::KIND], "#k": [KIND.to_string()], "authors": exits });
-        let (events, stopped, full) = pages(&mut socket, "fips-exit-find-proofs", &proofs, MOST);
-        (gave.full, gave.stopped) = (gave.full || full, stopped);
-        gave.events.extend(events);
+        let proofs = json!({ "kinds": [stamp::KIND], "#k": [KIND.to_string()] });
+        let asked = of_each(socket, "fips-exit-find-proofs", &proofs, "authors", exits);
+        gave.events.extend(asked.events);
+        (gave.full, gave.stopped) = (gave.full || asked.full, asked.stopped);
     }
     if gave.stopped.is_none() && !paid.is_empty() {
-        let reports = json!({ "kinds": [KIND], "#t": [report::REPORT_T], "#p": paid, "since": since });
-        let (events, stopped, full) = pages(&mut socket, "fips-exit-find-reports", &reports, MOST);
-        (gave.reports, gave.full, gave.stopped) = (stopped.is_none() && !full, gave.full || full, stopped);
-        // The names of their report keys, each asked once.
-        let mut keys: Vec<&str> = Vec::new();
-        for key in events.iter().filter_map(|event| event["pubkey"].as_str()) {
-            if keys.len() < MOST_NAMES && !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-        let named: Vec<String> = keys.iter().map(|key| format!("{}:{key}", report::NAMED_T)).collect();
-        gave.events.extend(events);
-        for (n, asked) in named.chunks(NAMES_ASKED).enumerate() {
-            if gave.stopped.is_some() {
-                break;
-            }
-            let names = json!({ "kinds": [KIND], "#d": asked });
-            let (events, stopped, full) = pages(&mut socket, &format!("fips-exit-find-names-{n}"), &names, MOST);
-            (gave.full, gave.stopped) = (gave.full || full, stopped);
-            gave.events.extend(events);
+        let reports = json!({ "kinds": [KIND], "#t": [report::REPORT_T], "since": since });
+        let asked = of_each(socket, "fips-exit-find-reports", &reports, "#p", paid);
+        gave.events.extend(asked.events);
+        (gave.reports, gave.full, gave.stopped) = (asked.whole, gave.full || asked.full, asked.stopped);
+    }
+    gave
+}
+
+/// What a relay gave of the names asked, whether it may have more, and why
+/// it stopped short.
+type Named = (Vec<Value>, bool, Option<String>);
+
+/// Ask one relay, on `socket`, for the names put to the reports of the
+/// report keys `keys` (hex), so many at a time.
+fn names(socket: &mut find::Socket, keys: &[String]) -> Named {
+    let (mut given, mut full) = (Vec::new(), false);
+    for (n, asked) in keys.chunks(NAMES_ASKED).enumerate() {
+        let named: Vec<String> = asked.iter().map(|key| format!("{}:{key}", report::NAMED_T)).collect();
+        let filter = json!({ "kinds": [KIND], "#d": named });
+        let (events, stopped, more) = pages(socket, &format!("fips-exit-find-names-{n}"), &filter, MOST);
+        given.extend(events);
+        full |= more;
+        if stopped.is_some() {
+            return (given, full, stopped);
         }
     }
-    find::leave(socket);
-    match &gave.stopped {
-        Some(why) if gave.events.is_empty() => Err(why.clone()),
-        _ => Ok(gave),
-    }
+    (given, full, None)
+}
+
+/// The reports of `exit` among `events` at `now`, counted against its
+/// certificates among them.
+fn summary_of(events: &[Got], exit: &[u8; 32], now: u64) -> Summary {
+    let certificates: Vec<Certificate> =
+        certificates_of(events, exit).into_iter().map(|(_, certificate)| certificate).collect();
+    let reads: Vec<Read> = events
+        .iter()
+        .filter(|got| got.event.kind == u64::from(KIND) && got.content.is_empty())
+        .filter_map(|got| {
+            let report = Report::read(&got.event.tags, got.event.created_at, now)?;
+            Some(Read { author: got.event.pubkey, created_at: got.event.created_at, id: got.event.id, report })
+        })
+        .collect();
+    Summary::of(exit, &reads, &certificates, now)
 }
 
 /// Ask every relay of `asking` at once, at `now`, for what others can see
-/// of `exits`, and of the `paid` among them their reports too.
+/// of `exits`, and of the `paid` among them their reports too; then, on the
+/// same connections, for the names put to the reports that count. A report
+/// that does not count is anyone's to make, for nothing: it is asked no
+/// name, so that many of them cannot keep the names of those that count
+/// from being asked.
 pub fn gather(
     asking: &[(&Relay, Vec<SocketAddr>)],
     tls: &Arc<rustls::ClientConfig>,
@@ -164,15 +252,23 @@ pub fn gather(
     if exits.is_empty() || asking.is_empty() {
         return gathered;
     }
-    let exits: Vec<String> = exits.iter().map(|key| find::hex(key)).collect();
-    let paid: Vec<String> = paid.iter().map(|key| find::hex(key)).collect();
+    let hexes = |keys: &[[u8; 32]]| -> Vec<String> { keys.iter().map(|key| find::hex(key)).collect() };
+    let (exits_hex, paid_hex) = (hexes(exits), hexes(paid));
     let since = now.saturating_sub(report::SHOWN);
-    let answers: Vec<(&Relay, Result<Gave, String>)> = std::thread::scope(|scope| {
+    type First = Result<(Gave, find::Socket), String>;
+    let first: Vec<(&Relay, First)> = std::thread::scope(|scope| {
         let asked: Vec<_> = asking
             .iter()
             .map(|(relay, at)| {
-                let (exits, paid) = (&exits, &paid);
-                (*relay, scope.spawn(move || ask(relay, at, tls, exits, paid, since)))
+                let (exits, paid) = (&exits_hex, &paid_hex);
+                (
+                    *relay,
+                    scope.spawn(move || {
+                        let mut socket = find::connect(relay, at, tls)?;
+                        let gave = ask(&mut socket, exits, paid, since);
+                        Ok((gave, socket))
+                    }),
+                )
             })
             .collect();
         asked
@@ -182,31 +278,85 @@ pub fn gather(
     });
     let secp = secp256k1::Secp256k1::verification_only();
     let mut ids: HashSet<[u8; 32]> = HashSet::new();
-    for (relay, answer) in answers {
-        let gave = match answer {
-            Ok(gave) => gave,
-            Err(why) => {
-                gathered.failed.push((relay.url.clone(), why));
-                continue;
-            }
-        };
-        if gave.certificates {
-            gathered.certificates_from.push(relay.url.clone());
-        }
-        gathered.reports |= gave.reports;
-        if let Some(why) = gave.stopped {
-            gathered.failed.push((relay.url.clone(), why));
-        } else if gave.full {
-            gathered
-                .failed
-                .push((relay.url.clone(), format!("it gave as many as were asked for ({MOST}), and may have more")));
-        }
-        for value in &gave.events {
+    let mut take = |gathered: &mut Gathered, values: &[Value]| {
+        for value in values {
             let Some(event) = find::verified(&secp, value) else { continue };
             if ids.insert(event.id) {
                 let content = value["content"].as_str().unwrap_or_default().to_string();
                 gathered.events.push(Got { event, content });
             }
+        }
+    };
+    let key_set = |hexes: &HashSet<String>| -> HashSet<[u8; 32]> {
+        hexes.iter().filter_map(|key| crate::operators::key_of(key)).collect()
+    };
+    let more = format!("it gave as many as were asked for ({MOST}), and may have more");
+    let mut open = Vec::new();
+    for (relay, answer) in first {
+        let (gave, socket) = match answer {
+            Ok(answer) => answer,
+            Err(why) => {
+                gathered.failed.push((relay.url.clone(), why));
+                continue;
+            }
+        };
+        take(&mut gathered, &gave.events);
+        gathered.certificates_from.push((relay.url.clone(), key_set(&gave.certificates)));
+        gathered.reports_for.extend(key_set(&gave.reports));
+        match gave.stopped {
+            Some(why) => {
+                gathered.failed.push((relay.url.clone(), why));
+                find::leave(socket);
+            }
+            None => {
+                if gave.full {
+                    gathered.failed.push((relay.url.clone(), more.clone()));
+                }
+                open.push((relay, socket, gave.full));
+            }
+        }
+    }
+    for exit in paid {
+        gathered.summaries.insert(*exit, summary_of(&gathered.events, exit, now));
+    }
+    let mut keys: Vec<String> = Vec::new();
+    for key in paid.iter().filter_map(|exit| gathered.summaries.get(exit)).flat_map(|summary| &summary.authors) {
+        let key = find::hex(key);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let cut = keys.len() > MOST_NAMES;
+    keys.truncate(MOST_NAMES);
+    let named: Vec<(&Relay, bool, Named)> = std::thread::scope(|scope| {
+        let asked: Vec<_> = open
+            .into_iter()
+            .map(|(relay, mut socket, noted)| {
+                let keys = &keys;
+                (
+                    relay,
+                    noted,
+                    scope.spawn(move || {
+                        let answer = if keys.is_empty() { (Vec::new(), false, None) } else { names(&mut socket, keys) };
+                        find::leave(socket);
+                        answer
+                    }),
+                )
+            })
+            .collect();
+        asked
+            .into_iter()
+            .map(|(relay, noted, thread)| {
+                (relay, noted, thread.join().unwrap_or_else(|_| (Vec::new(), false, Some("failed".into()))))
+            })
+            .collect()
+    });
+    for (relay, noted, (events, full, stopped)) in named {
+        take(&mut gathered, &events);
+        match stopped {
+            Some(why) => gathered.failed.push((relay.url.clone(), why)),
+            None if (full || cut) && !noted => gathered.failed.push((relay.url.clone(), more.clone())),
+            None => {}
         }
     }
     gathered
@@ -266,7 +416,6 @@ pub fn heights(events: &[Got], exits: &[[u8; 32]], now: u64) -> Vec<u32> {
             let proofs = proofs_of(events, exit, &certificates_of(events, exit), now);
             let mut heights: Vec<u32> = proofs.iter().map(|proof| proof.attested.height).collect();
             heights.sort_unstable();
-            heights.dedup();
             heights
         })
         .collect();
@@ -326,16 +475,8 @@ pub fn seen(
     if certificates_heard {
         seen.keys = Some(Keys::of(&only, tokens::period_of(now)));
     }
-    if gathered.reports {
-        let reads: Vec<Read> = events
-            .iter()
-            .filter(|got| got.event.kind == u64::from(KIND) && got.content.is_empty())
-            .filter_map(|got| {
-                let report = Report::read(&got.event.tags, got.event.created_at, now)?;
-                Some(Read { author: got.event.pubkey, created_at: got.event.created_at, id: got.event.id, report })
-            })
-            .collect();
-        let summary = Summary::of(exit, &reads, &only, now);
+    if gathered.reports_for.contains(exit) {
+        let summary = gathered.summaries.get(exit).cloned().unwrap_or_else(|| summary_of(events, exit, now));
         let secp = secp256k1::Secp256k1::verification_only();
         let mut names: Vec<(&Got, [u8; 32])> =
             events.iter().filter_map(|got| Some((got, named_report(&secp, got, exit)?))).collect();
@@ -387,7 +528,7 @@ fn follows_from(
             .map(|(relay, at)| {
                 let filter = filter.clone();
                 scope.spawn(move || {
-                    let mut socket = find::connect(relay, at, tls).ok()?;
+                    let mut socket = find::connect_sized(relay, at, tls, FOLLOW_MOST).ok()?;
                     let (events, _) = find::question(&mut socket, "fips-exit-find-follows", filter, FOLLOW_LISTS);
                     find::leave(socket);
                     Some(events)

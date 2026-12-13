@@ -192,7 +192,8 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   ```
 
   Every report is checked, its tokens against the exit's certificates,
-  and weighs the sat they are worth; *gives no tokens* (an exit that sells
+  and weighs the sat they are worth; one exit's flood of reports, which
+  cost nothing to make, leaves only that exit's line unsaid; *gives no tokens* (an exit that sells
   and names no token keys in this period) and *changed its token keys in
   this period* only where a relay that carries the exit's advert answered.
   *You follow them* only where `NOSTR_NPUB=` in

@@ -54,6 +54,10 @@ if [ "${1:-}" = client ]; then
   sudo install -m 755 "$pay" /usr/local/bin/fips-exit-pay
   sudo install -m 755 "$client" /usr/local/bin/fips-exit-client
   sudo install -m 644 fips-exit-client.service /etc/systemd/system/fips-exit-client.service
+  # Reports of exits go out from a timer of the user's own: they are kept
+  # in the user's state directory.
+  sudo install -d -m 755 /etc/systemd/user
+  sudo install -m 644 fips-exit-pay-report.service fips-exit-pay-report.timer /etc/systemd/user/
   sudo install -d -m 755 /etc/fips-exit
   # A config of one's own is kept: the example only where there is none.
   [ -e /etc/fips-exit/client.conf ] || sudo install -m 644 client.conf.example /etc/fips-exit/client.conf
@@ -67,6 +71,8 @@ if [ "${1:-}" = client ]; then
   echo "Or the whole machine: MODE=machine in /etc/fips-exit/client.conf; or, on a router, a network"
   echo "behind it: MODE=network and NETWORK_IF= (https://github.com/fr34aky/fips-exit/blob/main/docs/using-an-exit.md)"
   echo "What an exit costs: fips-exit-pay terms <the exit's npub>"
+  echo "Reports of exits you make (fips-exit-pay report) go out from a timer of your own:"
+  echo "  systemctl --user enable --now fips-exit-pay-report.timer"
   [ -z "$features" ] || echo "Paying by channel: fips-exit-pay channel <the exit's npub> open --token-file <file>"
   exit 0
 fi

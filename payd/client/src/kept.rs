@@ -217,6 +217,20 @@ impl Kept {
         Kept { dir }
     }
 
+    /// The exits there is a file of: their npubs, in order.
+    pub fn exits(&self) -> Vec<String> {
+        let Some(entries) = self.dir.as_ref().and_then(|dir| std::fs::read_dir(dir).ok()) else { return Vec::new() };
+        let mut npubs: Vec<String> = entries
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().into_string().ok()?;
+                let npub = name.strip_suffix(".json")?;
+                crate::identity::npub_key(npub).is_some().then(|| npub.to_string())
+            })
+            .collect();
+        npubs.sort();
+        npubs
+    }
+
     /// The file of the exit `npub`, which is an npub: letters and digits.
     pub fn file(&self, npub: &str) -> Option<PathBuf> {
         self.dir.as_ref().map(|dir| dir.join(format!("{npub}.json")))
@@ -566,9 +580,20 @@ impl Kept {
             let mut reports: Vec<Value> = kept["reports"].as_array().cloned().unwrap_or_default();
             given = Some(change(&mut reports));
             let since = now.saturating_sub(REPORTS_KEPT);
-            reports.retain(|kept| kept["at"].as_u64().is_some_and(|at| at >= since));
-            let from = reports.len().saturating_sub(REPORTS);
-            kept["reports"] = Value::Array(reports.split_off(from));
+            // A report still to go out is kept until it has gone, or until
+            // it expires: a report lasts as long as its purchase is kept,
+            // from its own date.
+            let going = |kept: &Value| {
+                kept["due"].is_u64()
+                    && kept["reported"]["created_at"].as_u64().is_some_and(|at| at.saturating_add(REPORTS_KEPT) > now)
+            };
+            reports.retain(|kept| kept["at"].as_u64().is_some_and(|at| at >= since) || going(kept));
+            // The oldest first, of those with nothing to go.
+            while reports.len() > REPORTS {
+                let oldest = reports.iter().position(|kept| !going(kept)).unwrap_or(0);
+                reports.remove(oldest);
+            }
+            kept["reports"] = Value::Array(reports);
         })?;
         given.ok_or_else(|| "nothing was changed".into())
     }

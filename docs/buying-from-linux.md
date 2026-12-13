@@ -182,6 +182,55 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   list](being-found.md#the-organizations-list)).
 - Not in it: the tunnel itself, which is `fips-exit-client`'s.
 
+### Reporting a problem with an exit
+
+Where an exit signs tokens, a purchase from it (and a channel's payments)
+is given some, which are kept here beside its order: blind-signed by the
+exit, so that the exit cannot tell whose they are when they come back. They
+are what lets a buyer report a problem, and what a report weighs: the sat
+they are worth, paid to the exit it is about ([Reputation of
+exits](reputation.md), *Reports*). `find` says *gave no tokens* of an exit
+whose purchases had none, and, where this node's own history judged a
+package not served, the command that reports it.
+
+```sh
+fips-exit-pay report npub1…                         # what was bought there and kept, and what was reported
+fips-exit-pay report npub1… not-served              # report a problem, with the newest purchase's tokens
+fips-exit-pay report npub1… unreachable --order o…  # with that purchase's (or a channel's), on that day:
+          --day 2026-12-10 --sat 10                 #   tokens worth that much, of what was paid
+fips-exit-pay report npub1… --name npub1me…         # the event that puts your Nostr name to it, to be signed
+fips-exit-pay report npub1… --publish-name signed.json   # the signed one: it goes with the report
+systemctl --user enable --now fips-exit-pay-report.timer # sends what is due, every hour
+```
+
+- **The problem** is one of `unreachable` (it took the payment and could not
+  be reached), `not-served` (it stopped carrying while the package had bytes
+  and time left), `broken` (reached, but nothing went through, or names were
+  not answered) and `advert-wrong` (what it says of itself is not so).
+  Nothing more goes in it: no time but the day, nothing measured, nothing of
+  this node's.
+- **One report for each purchase**, signed with a key of that purchase's
+  own, never with this node's fips key: a later one replaces it, so `report`
+  again changes what it says. By default it carries tokens worth the
+  largest power of ten in the price (100 of a purchase of 350 sat), so that
+  it looks like other buyers' reports; `--sat` puts in less.
+- **It goes out later**, at a time drawn between 2 and 26 hours after it is
+  made, and only by `fips-exit-pay report --send`, which talks to no exit
+  and which the user timer runs every hour (`./install.sh client` installs
+  it; a user timer runs while you are logged in, or always after `loginctl
+  enable-linger`). It goes to the public relays, never to the relay on the
+  mesh, which knows this node's npub, and not while the whole machine goes
+  through the exit it is about (`MODE=machine`), which would see it go. The
+  relays see this node's IP address, as any Nostr client's.
+- **A name** is your own Nostr key's, never the node's: `--name` prints the
+  event, with the report key's proof in it, for any Nostr signer (nak, a
+  NIP-46 bunker, Amber), and `--publish-name` takes it back signed. It tells
+  everyone that this npub bought from that exit; readers who follow you see
+  it. `fips-exit-pay` holds no Nostr key of yours.
+- **How anonymous:** the exit knows who bought what, and when. A report
+  narrows it down to the buyers of at least its weight there; at an exit
+  with few buyers, to few.
+
 ### Paying by channel
 
 At an exit that takes payment channels ([Paying as it goes](channels.md)) a

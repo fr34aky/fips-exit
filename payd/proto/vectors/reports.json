@@ -3400,6 +3400,197 @@
     }
    },
    {
+    "case": "one token that does not check, and the report weighs nothing",
+    "reports": [
+     {
+      "author": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+      "created_at": 1797033600,
+      "id": "28307d532787b449ea09df1e31bb78dc6f91ee133d5b0cf73c02632e79e3b3ab",
+      "tags": [
+       [
+        "d",
+        "fips-exit-report:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+       ],
+       [
+        "p",
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+       ],
+       [
+        "t",
+        "fips-exit-report"
+       ],
+       [
+        "problem",
+        "broken"
+       ],
+       [
+        "token",
+        "5fbd51f6f837dce732d7e7f6d55efbbcc3ebdefe784e73c3c79313bcda0e0873",
+        "a11db340383462f53fb641a25737091730aa3b359546c65cdbc4e3834ab13a37",
+        "dZqIWgM24FnCoedOfib2SSY7twVwaW6wBYXJHXLR1mEvMJB5vqXRaw6qT28JC3puf0SmhO7ZydDAB1TZ+pUE+uUu/jHn7SwUEjRTcwEqvoklAB6lGN2sIzIp/Wm0ouX/QS6+8ITssDxj+zkaeU+7FGDNDhT5PfrGN7K2dMm/Xzm0Q2I7LJ6EM3AKtKLbrMMQ/6TYEjEhywXwaDoGrRZVksmbQHMwhs0E/X79M+1i++2bhTudh6HFOQYtAXHTGhQ5F3meXPnWCQl5hJeBAlO/zeSgYv02Zutvljd/joH2AiAQEqYdTBwSj1gQSLlRSDsJD2h0qhTIiLAdXXtQYM9ASQ=="
+       ],
+       [
+        "token",
+        "5fbd51f6f837dce732d7e7f6d55efbbcc3ebdefe784e73c3c79313bcda0e0873",
+        "d1cfe4aab1a0690fe5c4d8496859a3a943d33511dcc12c69ac00bc9216873148",
+        "FzrmH6c4uMN90Ki+DaLftGjlSdkvflnvvCn8QHWrwk4mg1asaM7Oo3I2j49WMBM7imvVS2oJUWIW5G9UJaVTNvq1FLMOYjMT10SXBFFs9aTtxB23nz9haMdhDnFv2lvQHl6rZEKPpXFFOx5ZYeDIhaG9JHtgjGtxJJunax2iyVF9nb4ioaJMhv/kt4AtrD/fMr/ny6skOC4ZhTtS5cww4C2Cs5WRpcdelRgaoMWvzvezgrOKgbJKyvWp37Ttt+c9Mj5r1v1C0OpOLKCGhPZfJaiYb/53uoOE9dxU9cn/wf6uiad2SSj0aGQWt6EL374YiolgqzguHjdDlanfM+Rz6Q=="
+       ],
+       [
+        "token",
+        "5fbd51f6f837dce732d7e7f6d55efbbcc3ebdefe784e73c3c79313bcda0e0873",
+        "25940251538f6897cfd26b49bcb60d8fd9ac0c544d18c71d7e5b53fdb77518d4",
+        "jClUkE1VbIh+CiIUfpP4htB8tyMvaQOTCvrE5EWX2gzCCQt5FatSDUQH+v0ABiU5+c6UrFZSUh9Q+Tz4IoDm1kxDfJI4pngS7chpo8+dX1i99WJeWd2kupf++Lphblp2iHiJUe08v847n8gSJstYbb28FUBI2H2NLv7+o0MeR6SF3/ZNIQnCm0ysXnNfRXHN04U44CVSGSeQkvQrUv4DWJ3UpDAjMpyDG2YMNRmXVF++1i74brLcNe3c+VMpJ8agZgH/GWDA5HQwo54BbtAfZ2+WrYyMcGcBJakNXOe/e9O/ZUC7Saf2xlbtPJqk6fdHkSogkldRLWBjav46uPqO8w=="
+       ],
+       [
+        "expiration",
+        "1804809600"
+       ]
+      ]
+     },
+     {
+      "author": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "created_at": 1797033600,
+      "id": "7f57396f6d126ba858957fcd58fbce2f34c523977cbebf7350841af170c8b4d3",
+      "tags": [
+       [
+        "d",
+        "fips-exit-report:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+       ],
+       [
+        "p",
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+       ],
+       [
+        "t",
+        "fips-exit-report"
+       ],
+       [
+        "problem",
+        "unreachable"
+       ],
+       [
+        "token",
+        "5fbd51f6f837dce732d7e7f6d55efbbcc3ebdefe784e73c3c79313bcda0e0873",
+        "6e7c62e1761c10c4ca41574ef26ac0014c3f4b63fa38c5cb4eef85fcb052c643",
+        "Bsvgnij8PjpovVIaqgbFUOn4hTt8ArdhAncb2MVYiUvneQMH9NISOKyweOzs/Iv5e2CZ+hjxDKji+AF/FR95Sa+3FXZKwb4HcibgQy4wc2+b6StjGQ7GR8A4xYytgio/ix1h7aNa2HdnXS+/6yajWXD+csd8v8W/dgdIr5mn4J9kb2UYVdGdUXLxB8fg/6qDfesQjv8caFd5/Y03ff4DsoMVg9UDKUp2MYBe9pnmqto/Xw08wqt2yN80ybt2ltSoTC99SeFJkPixr8lW7XkC9EZT2fC3llwQizuXTrau1FNKYkI3U7N3t1GGbR1WCPH735Ni/Aq1g9yGIjXMePCSZw=="
+       ],
+       [
+        "expiration",
+        "1804809600"
+       ]
+      ]
+     }
+    ],
+    "summary": {
+     "count": 1,
+     "sat": 100,
+     "by_problem": [
+      [
+       "unreachable",
+       1
+      ]
+     ],
+     "authors": [
+      "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+     ]
+    }
+   },
+   {
+    "case": "a token of a key the certificates do not name counts for nothing, and costs the rest nothing",
+    "reports": [
+     {
+      "author": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+      "created_at": 1797033600,
+      "id": "89325e649c38be8b140e47875243fc99217d18c12c7404335470d7d00bf6410f",
+      "tags": [
+       [
+        "d",
+        "fips-exit-report:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+       ],
+       [
+        "p",
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+       ],
+       [
+        "t",
+        "fips-exit-report"
+       ],
+       [
+        "problem",
+        "broken"
+       ],
+       [
+        "token",
+        "5fbd51f6f837dce732d7e7f6d55efbbcc3ebdefe784e73c3c79313bcda0e0873",
+        "a11db340383462f53fb641a25737091730aa3b359546c65cdbc4e3834ab13a37",
+        "dZqIWgM24FnCoedOfib2SSY7twVwaW6wBYXJHXLR1mEvMJB5vqXRaw6qT28JC3puf0SmhO7ZydDAB1TZ+pUE+uUu/jHn7SwUEjRTcwEqvoklAB6lGN2sIzIp/Wm0ouX/QS6+8ITssDxj+zkaeU+7FGDNDhT5PfrGN7K2dMm/Xzm0Q2I7LJ6EM3AKtKLbrMMQ/6TYEjEhywXwaDoGrRZVksmbQHMwhs0E/X79M+1i++2bhTudh6HFOQYtAXHTGhQ5F3meXPnWCQl5hJeBAlO/zeSgYv02Zutvljd/joH2AiAQEqYdTBwSj1gQSLlRSDsJD2h0qhTIiLAdXXtQYM9ASQ=="
+       ],
+       [
+        "token",
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "d1cfe4aab1a0690fe5c4d8496859a3a943d33511dcc12c69ac00bc9216873148",
+        "FzrmH6c4uMN90Ki+DaLftGjlSdkvflnvvCn8QHWrwk4mg1asaM7Oo3I2j49WMBM7imvVS2oJUWIW5G9UJaVTNvq1FLMOYjMT10SXBFFs9aTtxB23nz9haMdhDnFv2lvQHl6rZEKPpXFFOx5ZYeDIhaG9JHtgjGtxJJunax2iyVF9nb4ioaJMhv/kt4AtrD/fMr/ny6skOC4ZhTtS5cww4C2Cs5WRpcdelRgaoMWvzvezgrOKgbJKyvWp37Ttt+c9Mj5r1v1C0OpOLKCGhPZfJaiYb/53uoOE9dxU9cn/wf6uiad2SSj0aGQWt6EL374YiolgqzguHjdDlanfM+Rz6A=="
+       ],
+       [
+        "expiration",
+        "1804809600"
+       ]
+      ]
+     },
+     {
+      "author": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "created_at": 1797033600,
+      "id": "7f57396f6d126ba858957fcd58fbce2f34c523977cbebf7350841af170c8b4d3",
+      "tags": [
+       [
+        "d",
+        "fips-exit-report:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+       ],
+       [
+        "p",
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+       ],
+       [
+        "t",
+        "fips-exit-report"
+       ],
+       [
+        "problem",
+        "unreachable"
+       ],
+       [
+        "token",
+        "5fbd51f6f837dce732d7e7f6d55efbbcc3ebdefe784e73c3c79313bcda0e0873",
+        "6e7c62e1761c10c4ca41574ef26ac0014c3f4b63fa38c5cb4eef85fcb052c643",
+        "Bsvgnij8PjpovVIaqgbFUOn4hTt8ArdhAncb2MVYiUvneQMH9NISOKyweOzs/Iv5e2CZ+hjxDKji+AF/FR95Sa+3FXZKwb4HcibgQy4wc2+b6StjGQ7GR8A4xYytgio/ix1h7aNa2HdnXS+/6yajWXD+csd8v8W/dgdIr5mn4J9kb2UYVdGdUXLxB8fg/6qDfesQjv8caFd5/Y03ff4DsoMVg9UDKUp2MYBe9pnmqto/Xw08wqt2yN80ybt2ltSoTC99SeFJkPixr8lW7XkC9EZT2fC3llwQizuXTrau1FNKYkI3U7N3t1GGbR1WCPH735Ni/Aq1g9yGIjXMePCSZw=="
+       ],
+       [
+        "expiration",
+        "1804809600"
+       ]
+      ]
+     }
+    ],
+    "summary": {
+     "count": 2,
+     "sat": 200,
+     "by_problem": [
+      [
+       "unreachable",
+       1
+      ],
+      [
+       "broken",
+       1
+      ]
+     ],
+     "authors": [
+      "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+      "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+     ]
+    }
+   },
+   {
     "case": "a report of another exit is left out",
     "reports": [
      {

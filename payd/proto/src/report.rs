@@ -227,7 +227,8 @@ pub struct Read {
 
 /// What an exit's reports come to: those of the last [`SHOWN`], the newest
 /// of each report key (a later one replaces it, NIP-01: the later date, or
-/// the same and the lower id), that weigh anything.
+/// the same and the lower id), that weigh anything, and carry no token that
+/// does not check against the key it names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
     pub count: usize,
@@ -258,10 +259,17 @@ impl Summary {
                 None => newest.push(read),
             }
         }
+        // The keys read once, for every report: fake reports cost nothing to
+        // make, and a reader is not to read the same keys again for each.
+        let keys: Vec<([u8; 32], u64, tokens::PublicKey)> = certificates
+            .iter()
+            .flat_map(|certificate| DENOMINATIONS.iter().zip(&certificate.keys))
+            .filter_map(|(sat, der)| Some((tokens::key_id(der), *sat, tokens::read_key(der)?)))
+            .collect();
         let mut summary = Summary::default();
         let mut said = [0usize; 4];
         for read in newest.into_iter().filter(|read| read.created_at.saturating_add(SHOWN) > now) {
-            let weight = read.report.weight(&read.author, certificates);
+            let weight = read.report.shown_weight(&read.author, &keys);
             if weight == 0 {
                 continue;
             }
@@ -275,6 +283,31 @@ impl Summary {
         summary.by_problem = Problem::ALL.into_iter().zip(said).filter(|(_, n)| *n > 0).collect();
         summary.by_problem.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
         summary
+    }
+}
+
+impl Report {
+    /// What it weighs as a reader shows it: as [`Report::weight`], against
+    /// `keys` read already (id, sat, key), but nothing at all where a token
+    /// of one of those keys does not check. A buyer's tokens all check: one
+    /// that does not is forged, and the report with it. So a fake report
+    /// costs a reader one check of a token, not fifty; a token of a key the
+    /// reader does not have costs none, and counts for nothing.
+    fn shown_weight(&self, author: &[u8; 32], keys: &[([u8; 32], u64, tokens::PublicKey)]) -> u64 {
+        let mut counted: Vec<([u8; 32], [u8; 32])> = Vec::new();
+        let mut weight = 0u64;
+        for token in &self.tokens {
+            if counted.contains(&(token.key, token.nonce)) {
+                continue;
+            }
+            let Some((_, sat, key)) = keys.iter().find(|(id, _, _)| *id == token.key) else { continue };
+            if !tokens::verify(key, &token.signature, &tokens::message(&self.exit, author, &token.nonce)) {
+                return 0;
+            }
+            counted.push((token.key, token.nonce));
+            weight = weight.saturating_add(*sat);
+        }
+        weight
     }
 }
 

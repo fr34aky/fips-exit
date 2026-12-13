@@ -1012,8 +1012,13 @@ weight is the report's.
 - *As built* (fips-exit-proto 0.10.0): `report::Summary::of` counts an
   exit's reports (the newest of each report key, of the last 30 days, that
   weigh anything), and `tokens::Keys::of` says what its certificates of a
-  period say of its keys. Held to the `summary` cases of
-  `vectors/reports.json` and the `keys_of` cases of `vectors/tokens.json`.
+  period say of its keys. A report with a token that names one of the
+  exit's keys and does not check weighs nothing there, and its other
+  tokens are not checked: a buyer's tokens all check, and fake reports,
+  which cost nothing, cost a reader one check each, not fifty. The relay
+  on the mesh and the carriers still take a report where one token checks.
+  Held to the `summary` cases of `vectors/reports.json` and the `keys_of`
+  cases of `vectors/tokens.json`.
 - **`gives no tokens`** for an exit that sells and whose certificate of the
   current period names no keys, or that has none: an exit on a release
   before phase 3 is shown so too. **`changed its token keys in this

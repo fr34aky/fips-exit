@@ -195,3 +195,40 @@ fn reports_come_to_what_the_vectors_say() {
         assert_eq!(got.authors, authors, "{name}");
     }
 }
+
+#[test]
+fn a_flood_of_forged_reports_costs_a_check_each() {
+    // 200 report keys, each with tokens that name the certificate's keys
+    // and carry no signature of theirs: none counts, and fifty tokens a
+    // report cost about what one does, a check each, not fifty.
+    let vectors = vectors();
+    let certificate = &vectors["summary"]["certificates"][0];
+    let certificates = vec![Certificate {
+        period: number_of(&certificate["period"]),
+        keys: certificate["keys"].as_array().unwrap().iter().map(|key| from_base64(text(key)).unwrap()).collect(),
+    }];
+    let exit = bytes32(&vectors["exit"]);
+    let key = tokens::key_id(&certificates[0].keys[2]);
+    let flood = |each: u8| -> Vec<Read> {
+        (0..200u8)
+            .map(|n| Read {
+                author: [n; 32],
+                created_at: now() - DAY,
+                id: [n; 32],
+                report: Report {
+                    exit,
+                    problem: Problem::NotServed,
+                    tokens: (0..each).map(|t| Token { key, nonce: [t; 32], signature: vec![t; SIZE] }).collect(),
+                },
+            })
+            .collect()
+    };
+    let timed = |reports: &[Read]| {
+        let started = std::time::Instant::now();
+        assert_eq!(Summary::of(&exit, reports, &certificates, now()), Summary::default());
+        started.elapsed()
+    };
+    let (one, fifty) = (flood(1), flood(50));
+    let (one, fifty) = (timed(&one), timed(&fifty));
+    assert!(fifty < one * 5, "fifty tokens a report took {fifty:?}, one {one:?}");
+}

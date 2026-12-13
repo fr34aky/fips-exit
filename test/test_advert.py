@@ -43,6 +43,15 @@ x.AVAHI_SERVICE = os.path.join(_NO_AVAHI.name, "services", "fips-exit.service")
 # them.
 x.CERTIFICATES = os.path.join(_NO_AVAHI.name, "certificates")
 
+
+# Never the network beyond loopback: no OpenTimestamps calendar and no block
+# explorer. A test that stamps stands its own in (Calendars).
+def _no_network(url, data=None, accept=None, most=10_000, ends=None):
+    raise OSError(f"no network in the tests: {url}")
+
+
+x.http = _no_network
+
 with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "advert.json")) as _file:
     VECTORS = json.load(_file)
 with open(os.path.join(HERE, "..", "payd", "proto", "vectors", "operator.json")) as _file:
@@ -1441,7 +1450,9 @@ class StoreRelay:
                     peer.sendall(frame(0x1, json.dumps(["OK", event["id"], False, why]).encode()))
                     continue
                 d = lambda e: next((tag[1] for tag in e["tags"] if tag[:1] == ["d"]), None)
-                same = [e for e in self.held if e["pubkey"] == event["pubkey"] and d(e) == d(event)]
+                # Replaced by author and `d` only where it is addressable (NIP-01).
+                same = [e for e in self.held if e["pubkey"] == event["pubkey"] and (
+                    d(e) == d(event) if 30000 <= event["kind"] < 40000 else e["id"] == event["id"])]
                 if all(x.newer((event["created_at"], event["id"]), (e["created_at"], e["id"])) for e in same):
                     self.held = [e for e in self.held if e not in same] + [event]
                 peer.sendall(frame(0x1, json.dumps(["OK", event["id"], True, ""]).encode()))
@@ -1704,8 +1715,7 @@ class CertificateForm(unittest.TestCase):
 
 class Certificates(AdvertCommand):
     """`fips-exit advert` signs the certificates of the token keys, keeps
-    them, and sends those of the last four periods to its relays that lack
-    them."""
+    them, and sends them to its relays that lack them."""
 
     EXIT = x.schnorr_pubkey(KEY).hex()
     KEYS = [base64.b64decode(key["der"]) for key in TOKEN_VECTORS["keys"]]
@@ -1765,7 +1775,8 @@ class Certificates(AdvertCommand):
             self.assertEqual(json.load(file)["id"], event["id"])
         self.assertEqual(os.stat(x.CERTIFICATES).st_mode & 0o777, 0o755)
         self.assertEqual(self.advert_state()["certificates"],
-                         {"signed": [{"period": 700, "keys": "none"}], "why": None, "relays": {self.relay.url: "given 1 of 1"}})
+                         {"signed": [{"period": 700, "keys": "none"}], "why": None, "stamps": {"700-none": "not sent"},
+                          "relays": {self.relay.url: "given 1 of 1"}})
         # Signed once, and sent where it is not: not again.
         sent = len(self.relay.sent)
         status, out, _ = self.run_quietly()
@@ -1831,7 +1842,7 @@ class Certificates(AdvertCommand):
         self.assertNotIn("another key set", said)
         self.assertEqual(sorted(self.kept()), [(700, TOKEN_VECTORS["key_set"]), (700, "none")])
 
-    def test_kept_for_good_and_those_of_the_last_four_periods_sent(self):
+    def test_kept_for_good_and_every_one_sent(self):
         self.at(self.MID)
         os.makedirs(x.CERTIFICATES)
         for period in (695, 697):
@@ -1847,7 +1858,7 @@ class Certificates(AdvertCommand):
         self.configure(ADVERT_RELAYS=self.relay.url)
         self.run_quietly()
         self.assertEqual(sorted(self.kept()), [(695, "none"), (697, "none"), (700, "none")])
-        self.assertEqual([e["tags"][2][1] for e in self.certificates(self.relay)], ["697", "700"])
+        self.assertEqual([e["tags"][2][1] for e in self.certificates(self.relay)], ["695", "697", "700"])
 
     def test_the_advert_goes_out_first_and_whatever_the_certificates_meet_stops_nothing(self):
         self.at(self.MID)
@@ -1900,6 +1911,475 @@ class Certificates(AdvertCommand):
         self.assertEqual(status, 0)
         self.assertIn("no certificate signed", said)
         self.assertEqual(self.certificates(self.relay), [])
+
+
+# The calendars each aggregator's reply waits on, as OpenTimestamps's are named.
+CALENDARS = ("https://alice.btc.calendar.opentimestamps.org", "https://bob.btc.calendar.opentimestamps.org",
+             "https://finney.calendar.eternitywall.com", "https://btc.calendar.catallaxy.com")
+
+
+def mined_header(root, when, bits=0x207FFFFF):
+    """A block header with the merkle root `root`, dated `when`, within the
+    easiest target there is."""
+    for nonce in range(10_000):
+        header = struct.pack("<I", 0x20000000) + bytes(32) + root + struct.pack("<III", when, bits, nonce)
+        if int(x.block_hash(header), 16) <= 0x7FFFFF << 8 * (0x20 - 3):
+            return header
+    raise AssertionError("not mined")
+
+
+class Calendars:
+    """OpenTimestamps's aggregators and calendars, and the block explorers,
+    as x.http asks them. Each aggregator replies with a stamp that waits on
+    its calendar (`uris` names another, `replies` replaces a reply); after
+    `mine`, each calendar has a block of its own for each message waiting on
+    it, and the explorers have its header (`lies` gives one of them headers
+    of its own, and `swaps` one header for any hash). `asked` is every URL
+    asked, and a URL that starts with one in `down` is not reached."""
+
+    def __init__(self):
+        self.asked, self.down, self.uris, self.replies, self.lies, self.swaps = [], set(), {}, {}, {}, {}
+        self.waiting, self.proven, self.blocks, self.height, self.ends = {}, {}, {}, 900_000, []
+
+    def __call__(self, url, data=None, accept=None, most=10_000, ends=None):
+        self.asked.append(url)
+        self.ends.append(ends)
+        if any(url.startswith(down) for down in self.down):
+            raise OSError("not reached")
+        if data is not None:
+            i = x.OTS_AGGREGATORS.index(url[:-len("/digest")])
+            if i in self.replies:
+                return 200, self.replies[i]
+            stamp = x.Stamp(data)
+            salted = stamp.ops[(x.OTS_APPEND, b"aggregator %d" % i)] = x.Stamp(data + b"aggregator %d" % i)
+            waiting = salted.ops[(x.OTS_SHA256, b"")] = x.Stamp(hashlib.sha256(salted.msg).digest())
+            uri = self.uris.get(i, CALENDARS[i])
+            waiting.attested.add((x.OTS_PENDING, x._varbytes(uri.encode())))
+            self.waiting[waiting.msg] = uri
+            return 200, x.ots_write(stamp)
+        for source in x.BLOCK_SOURCES:
+            headers = {**self.blocks, **self.lies.get(source, {})}
+            if url.startswith(f"{source}/block-height/"):
+                header = headers.get(int(url.rsplit("/", 1)[1]))
+                return (200, x.block_hash(header).encode() + b"\n") if header else (404, b"")
+            if url.startswith(f"{source}/block/") and source in self.swaps:
+                return 200, self.swaps[source].hex().encode()
+            if url.startswith(f"{source}/block/"):
+                found = [h for h in headers.values() if x.block_hash(h) == url.split("/")[-2]]
+                return (200, found[0].hex().encode()) if found else (404, b"")
+        for msg, uri in self.waiting.items():
+            if url == f"{uri}/timestamp/{msg.hex()}":
+                return (200, self.proven[msg]) if msg in self.proven else (404, b"")
+        raise AssertionError(f"not a URL asked for a stamp: {url}")
+
+    def mine(self, when, holds=True):
+        """A block for each message waiting on a calendar, dated `when`;
+        with `holds` false, one whose merkle root is not what it says."""
+        for msg in sorted(self.waiting):
+            if msg in self.proven:
+                continue
+            self.height += 1
+            stamp = node = x.Stamp(msg)
+            for op in ((x.OTS_PREPEND, b"a transaction's start"), (x.OTS_APPEND, b"its end"),
+                       (x.OTS_SHA256, b""), (x.OTS_SHA256, b"")):
+                node.ops[op] = x.Stamp(x.ots_op(*op, node.msg))
+                node = node.ops[op]
+            node.attested.add((x.OTS_BITCOIN, x._varuint(self.height)))
+            self.blocks[self.height] = mined_header(node.msg if holds else bytes(32), when)
+            self.proven[msg] = x.ots_write(stamp)
+
+    def digests(self):
+        return [url for url in self.asked if url.endswith("/digest")]
+
+
+class Stamps(AdvertCommand):
+    """`fips-exit advert` stamps the certificates of the current period and
+    the next with OpenTimestamps, keeps the proof once a Bitcoin block holds
+    one, checked against the block's header as two explorers give it, and
+    sends it beside the certificate, as NIP-03 writes one."""
+
+    EXIT = x.schnorr_pubkey(KEY).hex()
+    MID = 700 * x.TOKEN_PERIOD + 10 * 86400
+    # A day after period 700: the last a block counts for its certificate.
+    LATE = 701 * x.TOKEN_PERIOD + x.STAMP_LATE
+
+    def setUp(self):
+        super().setUp()
+        self.relay = StoreRelay()
+        self.addCleanup(self.relay.close)
+        self.calendars = Calendars()
+        # Blocks mined here, at the easiest target there is.
+        for patch in (unittest.mock.patch.object(x, "http", self.calendars),
+                      unittest.mock.patch.object(x, "MOST_TARGET", 2**256)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.configure(ADVERT_RELAYS=self.relay.url)
+
+    def run_at(self, now):
+        said = io.StringIO()
+        with unittest.mock.patch.object(x.time, "time", return_value=float(now)), contextlib.redirect_stderr(said):
+            status, out = self.run_advert()
+        self.assertEqual(status, 0, said.getvalue())
+        return out, said.getvalue()
+
+    def stamps(self):
+        return self.advert_state()["certificates"]["stamps"]
+
+    def proofs(self):
+        return [event for event in self.relay.held if event["kind"] == x.STAMP_KIND]
+
+    def certificate(self, period=700):
+        return x.kept_certificates(self.EXIT)[(period, "none")]
+
+    def test_sent_to_be_stamped_then_proven_kept_and_sent(self):
+        out, _ = self.run_at(self.MID)
+        self.assertIn("certificate of period 700 sent to be stamped: 4 of 4 aggregators have it\n", out)
+        self.assertEqual(self.stamps(), {"700-none": "waiting"})
+        self.assertTrue(os.path.exists(os.path.join(x.CERTIFICATES, "700-none.pending")))
+        self.assertEqual(self.proofs(), [])
+        # Sent once: each later run asks the calendars alone.
+        asked = len(self.calendars.asked)
+        self.run_at(self.MID + 3600)
+        self.assertEqual(sorted(self.calendars.asked[asked:]), sorted(
+            f"{uri}/timestamp/{msg.hex()}" for msg, uri in self.calendars.waiting.items()))
+        self.assertEqual(self.stamps(), {"700-none": "waiting"})
+        # In a block: the proof of the lowest, kept and sent.
+        self.calendars.mine(self.MID + 7200)
+        out, said = self.run_at(self.MID + 3 * 3600)
+        self.assertIn("certificate of period 700 stamped: Bitcoin block 900001 of 2027-07-11\n", out)
+        self.assertEqual(self.stamps(), {"700-none": "stamped: block 900001"})
+        certificate = self.certificate()
+        (proof,) = self.proofs()
+        self.assertTrue(x.event_holds(proof))
+        self.assertEqual((proof["pubkey"], proof["kind"], proof["created_at"], proof["tags"]),
+                         (self.EXIT, 1040, self.MID + 7200, [["e", certificate["id"]], ["k", "30078"]]))
+        stamp = x.ots_file_read(base64.b64decode(proof["content"], validate=True))
+        self.assertEqual(stamp.msg.hex(), certificate["id"])
+        # One path, to one Bitcoin attestation, and nothing waiting.
+        nodes = list(stamp.nodes())
+        self.assertTrue(all(len(node.ops) <= 1 for node in nodes))
+        self.assertEqual([attestation for node in nodes for attestation in node.attested],
+                         [(x.OTS_BITCOIN, x._varuint(900001))])
+        ((height, node, _),) = stamp.bitcoin()
+        self.assertEqual(node.msg, self.calendars.blocks[height][36:68])
+        self.assertFalse(os.path.exists(os.path.join(x.CERTIFICATES, "700-none.pending")))
+        with open(os.path.join(x.CERTIFICATES, "700-none.stamp")) as file:
+            self.assertEqual(json.load(file), proof)
+        self.assertEqual(os.stat(os.path.join(x.CERTIFICATES, "700-none.stamp")).st_mode & 0o777, 0o644)
+        # Done: nothing is asked of anyone again, and the relay has both.
+        asked = len(self.calendars.asked)
+        self.run_at(self.MID + 4 * 3600)
+        self.assertEqual(self.calendars.asked[asked:], [])
+        self.assertEqual(self.stamps(), {})
+        self.assertEqual(self.advert_state()["certificates"]["relays"], {self.relay.url: "has them"})
+        # Lost from the relay, with its certificate: given again, the same
+        # events, the certificate first: a relay may take a proof only of
+        # one it has.
+        self.relay.held = [event for event in self.relay.held if event["id"] not in (proof["id"], certificate["id"])]
+        sent = len(self.relay.sent)
+        self.run_at(self.MID + 5 * 3600)
+        self.assertEqual(self.proofs(), [proof])
+        self.assertEqual([event["id"] for event in self.relay.sent[sent:] if event["kind"] == x.STAMP_KIND
+                          or event["id"] == certificate["id"]], [certificate["id"], proof["id"]])
+
+    def test_sent_again_to_the_others_until_two_aggregators_have_it(self):
+        self.calendars.down = set(x.OTS_AGGREGATORS[1:])
+        out, said = self.run_at(self.MID)
+        self.assertIn("sent to be stamped: 1 of 4 aggregators have it\n", out)
+        self.assertIn(f"fips-exit: {x.OTS_AGGREGATORS[1]}: not stamped: not reached\n", said)
+        self.calendars.down = set()
+        asked = len(self.calendars.asked)
+        out, _ = self.run_at(self.MID + 3600)
+        self.assertIn("sent to be stamped: 4 of 4 aggregators have it\n", out)
+        self.assertEqual(self.calendars.digests()[-3:], [f"{url}/digest" for url in x.OTS_AGGREGATORS[1:]])
+        # The same digest to each: one nonce, kept.
+        self.assertEqual(len({msg for msg in self.calendars.waiting}), 4)
+        asked = len(self.calendars.digests())
+        self.run_at(self.MID + 7200)
+        self.assertEqual(len(self.calendars.digests()), asked)
+
+    def test_no_aggregator_reached_is_tried_again_at_the_next_run(self):
+        self.calendars.down = set(x.OTS_AGGREGATORS)
+        out, said = self.run_at(self.MID)
+        self.assertIn("fips-exit: certificate of period 700 not stamped: no aggregator took it (the next run tries "
+                      "again)\n", said)
+        self.assertEqual(self.stamps(), {"700-none": "not sent"})
+        self.assertEqual(os.listdir(x.CERTIFICATES), ["700-none.json"])
+        self.calendars.down = set()
+        out, _ = self.run_at(self.MID + 3600)
+        self.assertIn("sent to be stamped: 4 of 4", out)
+
+    def test_the_block_is_checked_with_both_explorers_and_their_headers(self):
+        self.run_at(self.MID)
+        self.calendars.mine(self.MID + 600)
+        mempool, blockstream = x.BLOCK_SOURCES
+        self.calendars.down = {blockstream}
+        out, said = self.run_at(self.MID + 3600)
+        self.assertIn(f"fips-exit: certificate of period 700: Bitcoin block 900001 not checked: {blockstream}: "
+                      "not reached\n", said)
+        self.assertEqual((self.stamps(), self.proofs()), ({"700-none": "waiting"}, []))
+        self.calendars.down = set()
+        other = mined_header(self.calendars.blocks[900001][36:68], self.MID + 601)
+        self.calendars.lies = {blockstream: {900001: other}}
+        out, said = self.run_at(self.MID + 7200)
+        self.assertIn(f"Bitcoin block 900001 not checked: {mempool} and {blockstream} differ on block 900001\n", said)
+        # A header whose hash is not within the target it names.
+        bad = bytearray(self.calendars.blocks[900001])
+        bad[72:76] = struct.pack("<I", 0x1D00FFFF)  # a target its hash is not within
+        self.calendars.lies = {mempool: {900001: bytes(bad)}}
+        out, said = self.run_at(self.MID + 3 * 3600)
+        self.assertIn(f"not checked: {mempool}: not the header of block 900001\n", said)
+        # A header, of work enough, that is not of the hash named.
+        self.calendars.lies = {}
+        self.calendars.swaps = {blockstream: mined_header(bytes(32), self.MID)}
+        out, said = self.run_at(self.MID + 3 * 3600 + 60)
+        self.assertIn(f"not checked: {blockstream}: not the header of block 900001\n", said)
+        self.assertEqual(self.proofs(), [])
+        self.calendars.swaps = {}
+        out, _ = self.run_at(self.MID + 4 * 3600)
+        self.assertIn("stamped: Bitcoin block 900001", out)
+        self.assertEqual(len(self.proofs()), 1)
+
+    def test_a_block_that_does_not_hold_it_is_neither_kept_nor_asked_of_again(self):
+        self.calendars.down = set(x.OTS_AGGREGATORS[1:])
+        self.run_at(self.MID)
+        self.calendars.down = set(x.OTS_AGGREGATORS[2:])
+        self.calendars.mine(self.MID + 600, holds=False)
+        out, said = self.run_at(self.MID + 3600)
+        self.assertIn("fips-exit: certificate of period 700: a calendar says block 900001 holds it, and it does not\n",
+                      said)
+        self.assertEqual((self.stamps(), self.proofs()), ({"700-none": "waiting"}, []))
+        asked = len(self.calendars.asked)
+        out, said = self.run_at(self.MID + 7200)
+        self.assertNotIn("block 900001", said)
+        later = self.calendars.asked[asked:]
+        self.assertFalse(any("900001" in url or CALENDARS[0] in url for url in later), later)
+        # Another calendar's that holds is kept.
+        self.calendars.mine(self.MID + 9000)
+        out, said = self.run_at(self.MID + 3 * 3600)
+        self.assertIn("stamped: Bitcoin block 900002", out)
+
+    def test_only_this_and_the_next_period_are_stamped_and_one_waiting_too_long_is_given_up(self):
+        os.makedirs(x.CERTIFICATES)
+        old = x.build_event(KEY, x.certificate_tags(699, []), x.certificate_dated(699))
+        x.keep_certificate(old, "699-none.json")
+        self.calendars.down = set(x.OTS_AGGREGATORS[1:])
+        self.run_at(self.MID)
+        self.assertEqual(self.stamps(), {"700-none": "waiting"})
+        with open(os.path.join(x.CERTIFICATES, "700-none.pending")) as file:
+            self.assertEqual(json.load(file)["took"], [x.OTS_AGGREGATORS[0]])
+        # The next period's, once it is signed, with a nonce of its own.
+        self.run_at(701 * x.TOKEN_PERIOD - 86400)
+        self.assertEqual(self.stamps(), {"700-none": "waiting", "701-none": "waiting"})
+        nonces = [x.kept_pending(f"{period}-none", self.certificate(period)["id"])["nonce"] for period in (700, 701)]
+        self.assertEqual([len(nonce) for nonce in nonces], [16, 16])
+        self.assertNotEqual(*nonces)
+        # Past the day after its period, it is not sent again, where 701's
+        # is; and STAMP_GIVE_UP later it is given up.
+        self.calendars.down = set()
+        asked = len(self.calendars.digests())
+        self.run_at(self.LATE + 1)
+        self.assertEqual(len(self.calendars.digests()), asked + 3)
+        self.run_at(self.LATE + x.STAMP_GIVE_UP)
+        self.assertEqual(self.stamps(), {"700-none": "waiting", "701-none": "waiting"})
+        out, said = self.run_at(self.LATE + x.STAMP_GIVE_UP + 1)
+        self.assertIn("fips-exit: certificate of period 700 not stamped: no Bitcoin block of a day after its period "
+                      "holds it\n", said)
+        self.assertEqual(self.stamps(), {"700-none": "given up", "701-none": "waiting"})
+        self.assertFalse(os.path.exists(os.path.join(x.CERTIFICATES, "700-none.pending")))
+        self.run_at(self.LATE + x.STAMP_GIVE_UP + 3600)
+        self.assertEqual(self.stamps(), {"701-none": "waiting"})
+
+    def test_one_not_sent_in_its_period_is_sent_in_the_day_after_it_and_not_later(self):
+        self.calendars.down = set(x.OTS_AGGREGATORS)
+        self.run_at(701 * x.TOKEN_PERIOD - 3600)
+        self.calendars.down = set()
+        out, _ = self.run_at(self.LATE - 3600)
+        self.assertIn("certificate of period 700 sent to be stamped", out)
+        os.unlink(os.path.join(x.CERTIFICATES, "700-none.pending"))
+        out, _ = self.run_at(self.LATE + 1)
+        self.assertNotIn("certificate of period 700 sent", out)
+        self.assertNotIn("700-none", self.stamps())
+
+    def test_whatever_one_stamp_meets_stops_neither_the_others_nor_the_certificates(self):
+        self.run_at(701 * x.TOKEN_PERIOD - 86400)
+        self.calendars.mine(701 * x.TOKEN_PERIOD - 80000)
+        # 700's waiting is kept with a refusal not as the script writes one.
+        path = os.path.join(x.CERTIFICATES, "700-none.pending")
+        with open(path) as file:
+            pending = json.load(file)
+        with open(path, "w") as file:
+            json.dump(dict(pending, refused=[["ab" * 32, "5"], ["ab" * 32, 5]]), file)
+        self.assertEqual(x.kept_pending("700-none", self.certificate(700)["id"])["refused"], {(bytes.fromhex("ab" * 32), 5)})
+        real, broken = x.ots_upgrade, self.certificate(700)["id"]
+
+        def upgrade(root, ends, say):
+            if root.msg.hex() == broken:
+                raise RuntimeError("boom")
+            real(root, ends, say)
+
+        certificates = lambda: [event for event in self.relay.held if "fips-exit-tokens" in str(event)]
+        self.relay.held = [event for event in self.relay.held if event not in certificates()]
+        with unittest.mock.patch.object(x, "ots_upgrade", upgrade):
+            out, said = self.run_at(701 * x.TOKEN_PERIOD - 3600)
+        self.assertIn("fips-exit: certificate of period 700 not stamped: RuntimeError: boom\n", said)
+        self.assertEqual(self.stamps()["700-none"], "stopped: boom")
+        self.assertRegex(self.stamps()["701-none"], r"^stamped: block 90000[1-8]$")
+        self.assertEqual(len(certificates()), 2)
+        self.assertEqual(len(self.proofs()), 1)
+        # Every request it made had the run's end to keep to.
+        self.assertNotIn(None, self.calendars.ends)
+
+    def test_the_stamps_have_a_budget_of_their_own_after_everything_else(self):
+        with unittest.mock.patch.object(x, "STAMP_BUDGET", 0):
+            out, said = self.run_at(self.MID)
+        self.assertIn("fips-exit: no certificate stamped: the run took too long (the next one stamps them)\n", said)
+        self.assertEqual(self.calendars.asked, [])
+        self.assertEqual(self.advert_state()["certificates"]["relays"], {self.relay.url: "given 1 of 1"})
+
+    def test_a_block_later_than_a_day_after_the_period_is_kept_and_said_not_to_count(self):
+        self.run_at(self.LATE - 2 * 86400)
+        self.calendars.mine(self.LATE + 60)
+        out, _ = self.run_at(self.LATE + 3600)
+        # Its block's height is the nonces' to decide: 701's waits on the same calendars.
+        self.assertRegex(out, r"certificate of period 700 stamped: Bitcoin block 90000[1-8] of 2027-08-01, later "
+                              r"than a day after its period: it does not count\n")
+
+    def test_only_the_calendars_the_client_trusts_are_asked_and_only_what_they_write_is_read(self):
+        self.calendars.uris = {0: "https://calendar.example.org",
+                               1: "https://alice.btc.calendar.opentimestamps.org.example"}
+        # An operation the calendars do not write (RIPEMD-160).
+        self.calendars.replies = {2: b"\x03\x00" + x.OTS_PENDING + x._varbytes(x._varbytes(CALENDARS[2].encode()))}
+        out, said = self.run_at(self.MID)
+        self.assertIn(f"fips-exit: {x.OTS_AGGREGATORS[2]}: not stamped: an operation not read here (0x03)\n", said)
+        self.assertIn("3 of 4 aggregators have it", out)
+        self.run_at(self.MID + 3600)
+        self.assertFalse(any(url.startswith(("https://calendar.example.org", "https://alice.btc.calendar."
+                                             "opentimestamps.org.example")) for url in self.calendars.asked))
+
+    def test_a_reply_that_names_many_calendars_gets_no_more_of_the_run(self):
+        asked = []
+
+        def http(url, data=None, accept=None, most=10_000, ends=None):
+            if data is None:
+                asked.append(url)
+                return 404, b""
+            # Each aggregator's reply waits on twenty calendars it trusts.
+            stamp = x.Stamp(data)
+            for i in range(20):
+                node = stamp.ops[(x.OTS_APPEND, bytes([i + 1]))] = x.Stamp(data + bytes([i + 1]))
+                node.attested.add((x.OTS_PENDING, x._varbytes(f"https://c{i}.calendar.opentimestamps.org".encode())))
+            return 200, x.ots_write(stamp)
+
+        with unittest.mock.patch.object(x, "http", http):
+            self.run_at(self.MID)
+        self.assertEqual(len(asked), x.OTS_ASKED)
+
+    def test_an_exit_on_no_relay_stamps_nothing(self):
+        self.configure(ADVERT_MDNS="on")
+        os.makedirs(os.path.dirname(x.AVAHI_SERVICE))
+        self.run_at(self.MID)
+        self.assertEqual(self.calendars.asked, [])
+        self.assertEqual(self.advert_state()["certificates"]["stamps"], {})
+
+    def test_a_relay_that_refuses_the_certificates_is_given_the_proofs(self):
+        self.relay.refuse = lambda event: "blocked: not here" if event["kind"] == x.KIND and \
+            event["tags"][0][1].startswith("fips-exit-tokens:") else None
+        self.run_at(self.MID)
+        self.calendars.mine(self.MID + 600)
+        out, _ = self.run_at(self.MID + 3600)
+        self.assertIn(f"{self.relay.url}: 1 of 2 certificates and stamps given (refused as: blocked: not here)\n", out)
+        self.assertEqual(self.advert_state()["certificates"]["relays"],
+                         {self.relay.url: "given 1 of 2: refused as: blocked: not here"})
+        self.assertEqual(len(self.proofs()), 1)
+
+    def test_a_kept_proof_that_does_not_hold_is_not_sent(self):
+        self.run_at(self.MID)
+        self.calendars.mine(self.MID + 600)
+        self.run_at(self.MID + 3600)
+        path = os.path.join(x.CERTIFICATES, "700-none.stamp")
+        with open(path) as file:
+            proof = json.load(file)
+        for bad in (dict(proof, created_at=proof["created_at"] + 1),
+                    x.build_event(OPERATOR_KEY, proof["tags"], proof["created_at"], kind=1040,
+                                  content=proof["content"]),
+                    x.build_event(KEY, [["e", "00" * 32], ["k", "30078"]], proof["created_at"], kind=1040,
+                                  content=proof["content"]),
+                    x.build_event(KEY, proof["tags"], proof["created_at"], content=proof["content"])):
+            with open(path, "w") as file:
+                json.dump(bad, file)
+            self.assertIsNone(x.kept_proof("700-none", self.EXIT, self.certificate()["id"]))
+
+
+class StampForm(unittest.TestCase):
+    """OpenTimestamps's format, as the script reads and writes it, and
+    Bitcoin's block headers."""
+
+    # Block 358391's header, as mempool.space and blockstream.info give it.
+    HEADER = bytes.fromhex(
+        "02000000b96394585a281b7e5f438fd1c9ed492645a1fd61cb3802040000000000000000007ee445d23ad061af4a36b809"
+        "501fab1ac4f2d7e7a739817dd0cbb7ec661b8a1e376755f58616186272def6")
+
+    def test_numbers_as_opentimestamps_writes_them(self):
+        for n, written in ((0, "00"), (1, "01"), (127, "7f"), (128, "8001"), (300, "ac02"), (2**32 - 1, "ffffffff0f")):
+            self.assertEqual(x._varuint(n).hex(), written)
+            self.assertEqual(x._Bytes(bytes.fromhex(written)).varuint(), n)
+        with self.assertRaises(ValueError):
+            x._Bytes(b"\x80" * 9 + b"\x01").varuint()
+
+    def test_written_and_read_back(self):
+        root = x.Stamp(bytes(32))
+        a = root.ops[(x.OTS_APPEND, b"\x01")] = x.Stamp(bytes(32) + b"\x01")
+        b = a.ops[(x.OTS_SHA256, b"")] = x.Stamp(hashlib.sha256(a.msg).digest())
+        b.attested.add((x.OTS_PENDING, x._varbytes(CALENDARS[0].encode())))
+        b.attested.add((x.OTS_BITCOIN, x._varuint(800_000)))
+        c = root.ops[(x.OTS_PREPEND, b"\x02")] = x.Stamp(b"\x02" + bytes(32))
+        c.attested.add((bytes(8), b"anything"))
+        data = x.ots_file(root)
+        magic = bytes.fromhex("004f70656e54696d657374616d7073000050726f6f6600bf89e2e884e892940108")
+        self.assertTrue(data.startswith(magic + bytes(32)))
+        again = x.ots_file_read(data)
+        self.assertEqual(x.ots_file(again), data)
+        self.assertEqual([(h, n.msg) for h, n, _ in again.bitcoin()], [(800_000, b.msg)])
+        cut = x.ots_path(again, again.bitcoin()[0][1], again.bitcoin()[0][2])
+        self.assertEqual(x.ots_write(cut), bytes([x.OTS_APPEND]) + b"\x01\x01" + bytes([x.OTS_SHA256])
+                         + b"\x00" + x.OTS_BITCOIN + x._varbytes(x._varuint(800_000)))
+
+    def test_what_is_not_read(self):
+        digest = bytes(32)
+        pending = b"\x00" + x.OTS_PENDING + x._varbytes(x._varbytes(CALENDARS[0].encode()))
+        for bad in (b"\x03" + pending,                                   # RIPEMD-160
+                    b"\x67" + pending,                                   # Keccak-256
+                    b"\xf2" + pending,                                   # reverse
+                    b"\xf0\x00" + pending,                               # an empty argument
+                    b"\xf0" + x._varbytes(bytes(4065)) + pending,        # a message of more than 4096 bytes
+                    b"\xff\x08" + pending + b"\x08" + pending,           # one operation twice
+                    pending + b"\x00",                                   # more after its end
+                    pending[:-1],                                        # cut short
+                    b"\x00" + x.OTS_PENDING + x._varbytes(x._varbytes(b"https://a.example/?x")),
+                    b"\x00" + x.OTS_PENDING + x._varbytes(x._varbytes(b"https://a.example") + b"\x00"),
+                    b"\x00" + x.OTS_BITCOIN + x._varbytes(x._varuint(2**32)),
+                    b"\xf0\x01\x01" * 257 + pending):                    # nested more than 256 deep
+            with self.assertRaises(ValueError, msg=bad[:20].hex()):
+                x.ots_reply(bad, digest)
+        x.ots_reply(b"\xf0\x01\x01" * 256 + pending, digest)
+        for bad in (x.OTS_MAGIC + b"\x02\x08" + digest + pending, x.OTS_MAGIC + b"\x01\x02" + bytes(20) + pending,
+                    b"\x01" + x.OTS_MAGIC[1:] + b"\x01\x08" + digest + pending):
+            with self.assertRaises(ValueError):
+                x.ots_file_read(bad)
+
+    def test_a_block_header_its_hash_and_its_work(self):
+        self.assertEqual(x.block_hash(self.HEADER), "000000000000000003e892881a8cdcdc117c06d444057c98b6f04a9ee75a2319")
+        # A block of 2015, of a target easier than MOST_TARGET: it would not
+        # be taken now; and one of the easiest target, made up, neither.
+        self.assertFalse(x.proof_of_work(self.HEADER))
+        self.assertFalse(x.proof_of_work(mined_header(bytes(32), 0)))
+        with unittest.mock.patch.object(x, "MOST_TARGET", 2**256):
+            self.assertTrue(x.proof_of_work(self.HEADER))
+            self.assertFalse(x.proof_of_work(self.HEADER[:-1] + b"\x00"))
+            # A negative target, or none.
+            for bits in (0x1D80FFFF, 0x1D000000):
+                self.assertFalse(x.proof_of_work(self.HEADER[:72] + struct.pack("<I", bits) + self.HEADER[76:]))
 
 
 class ReportForm(unittest.TestCase):

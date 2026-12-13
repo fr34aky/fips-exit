@@ -7,7 +7,8 @@ fips2go 0.20.0; phases 3 and 4 designed, proposed (2026-12-11); how phase 3
 is to be built, decided with the user (2026-12-12); phase 3a, the exits'
 side, released in 0.15.0; 3b, the buyers' side, released in 0.16.0,
 fips2go's part built (fips2go #180 to #183, 2026-12-13), not released yet;
-3c, the reports shown, not built yet.**
+3c, the reports shown, not built yet; how phase 4 is to be built, decided
+with the user (2026-12-13), its stamps built, not released yet.**
 Decided with the user that day: what a client measures, states rather than a
 score, and no probing; for what is published, reports weighted by what was
 paid, anonymous unless the reporter puts their name to one, never the
@@ -1137,6 +1138,139 @@ Proposed here, and confirmed by the user on 2026-12-12:
   pasting a key into the app.
 - Certificates without keys signed from phase 3's release on, for phase 4.
 
+## Phase 4, as it is to be built
+
+**Status: decided with the user on 2026-12-13; built in the order of
+*What changes where* below. 4a, on the exits: the stamps are built, not
+released yet; the relay on the mesh's part and the exit's own figures are
+not built yet. 4b and 4c, what clients show, are not built yet.**
+*Age* and *What the exit says of itself* above say what phase 4 is for.
+This is how it is to be built.
+
+### Stamps
+
+`fips-exit advert` stamps each certificate of the current period and of
+the next, at its hourly run, on an exit with relays in `ADVERT_RELAYS`: one
+on no relay could not send the proofs anywhere. One whose period ended more
+than a day ago is not stamped, since it would not count. The stamps come
+last in the run, after the certificates are sent and the reports carried,
+with two minutes of their own: the hosts they wait on hold up nothing
+else.
+
+- **Sent.** The certificate's id, with a nonce of 16 random bytes after it,
+  hashed with SHA-256, goes to the aggregators the OpenTimestamps client
+  uses (`a.pool.opentimestamps.org`, `b.pool.opentimestamps.org`,
+  `a.pool.eternitywall.com`, `ots.btc.catallaxy.com`: `POST /digest`), the
+  same digest to each, at each run until two of them have it. The nonce
+  keeps the calendars from knowing which certificate it is until its proof
+  is published.
+- **Waiting.** Each run asks the calendars named in the replies for what
+  they have of the message waiting on them (`GET /timestamp/<hex>`, which
+  says 404 until a block holds it), only those the OpenTimestamps client
+  asks (`*.calendar.opentimestamps.org`, `*.calendar.eternitywall.com`,
+  `*.calendar.catallaxy.com`), whatever else a reply names. What is waiting
+  is kept beside the certificate, as `<period>-<key set>.pending`.
+- **Checked.** A Bitcoin attestation names a block's height. The run asks
+  mempool.space and blockstream.info for that block's hash and header: each
+  header has to have that hash, a hash within the target it names, a target
+  no easier than 2^180 (eight times Bitcoin's in December 2026, so that a
+  header made up costs about a block's work), and the two have to be the
+  same; and the message attested has to be the header's merkle root. An attestation that is not is refused, and its calendar not
+  asked of again; one whose block the explorers cannot say is checked at
+  the next run.
+- **Kept and sent.** The proof, cut down to the one path from the
+  certificate's id to the lowest block that holds it, as an `.ots` file of
+  at most 4096 bytes, in an event as NIP-03 writes one:
+
+  ```text
+  kind 1040, by the exit's key, created_at the block's time
+  ["e", <the certificate's id>]  ["k", "30078"]
+  content: the .ots file, in base64
+  ```
+
+  Kept as `<period>-<key set>.stamp`, readable by anyone, and sent with the
+  certificates to the relays in `ADVERT_RELAYS` that lack it, after them: a
+  relay may take a proof only of a certificate it has. The exit now sends
+  every certificate it keeps, not those of the last four periods: a client
+  counts the exit's age from the first.
+- **Read.** Only the operations the calendars write: SHA-256, append and
+  prepend. A reply with another is not taken (RIPEMD-160, which the first
+  proofs of 2015 used, among them).
+- **Given up.** A stamp still waiting seven days after the day after its
+  period. A block later than that day is kept, and said not to count.
+- **NIP-03 is marked `unrecommended`**, as "vulnerable to one specific
+  attack", which it does not name; the one discussed is that the proof
+  covers the event's id, not its signature. For age that does not matter:
+  the id holds the exit's key, so a proof shows that key existed by its
+  block, and a client counts a certificate, and a proof, only signed by
+  that key.
+
+### The relay on the mesh (4a, not built yet)
+
+- It takes a kind 1040 event by the author of a certificate it keeps,
+  whose `e` names that certificate, and whose content is an `.ots` file of
+  that certificate's id, of at most 4096 bytes, with one Bitcoin
+  attestation and no other. It cannot check the block: it has no internet.
+- It keeps an exit's certificates and proofs while it has a current advert
+  of that exit, as it keeps an operator's list, rather than those of the
+  last four periods.
+- Each exit carries its own certificates and proofs there, with the rest.
+
+### The exit's own figures (4a, not built yet)
+
+- `UPLINK_MBIT=` in the config, the operator's word: `["uplink",
+  "<Mbit/s>"]` in the advert.
+- *Up*, measured by the advert's own runs: the share of the last 720
+  hours in which a run found the exit running, an hour without a run
+  counted as down, kept by the script: `["up", "<per mille>"]`. Not said
+  before a week of runs.
+- Both read by fips-exit-proto as optional, and shown as the exit's word:
+  *it says: 100 Mbit/s, up 99.5% of 30 days*.
+
+### Reading the age (4b, with 3c)
+
+- `find` asks the relays for the exit's certificates and the proofs by its
+  key (kind 1040), as it will for 3c, which reads the same certificates for
+  *gives no tokens* and *changed its token keys*: 3c and 4b go together.
+- A proof counts where it holds and is by the exit's key, its `e` names a
+  certificate by that key that holds, its content is an `.ots` file of
+  that certificate's id, read as above, with a Bitcoin attestation whose
+  block's header has the message attested as its merkle root, and that
+  block's time is no later than a day after the certificate's period.
+- Block headers from mempool.space and blockstream.info, which have to
+  agree, each header's hash within its target; kept for good, since a
+  header does not change. A user's own node may come later. Where the
+  headers cannot be had, the age is not shown, rather than shown unchecked.
+- Shown: the day of the first block that counts, and how many periods
+  since have a certificate that counts (*Age* above).
+
+### What changes where, in phase 4
+
+| | What | Where |
+| --- | --- | --- |
+| 4a | Stamps (built, not released yet); the relay on the mesh takes and keeps proofs; the exit's figures in its advert | `fips-exit advert`, the relay, fips-exit-proto |
+| 4b | Age and the exit's figures in `find`, with 3c | fips-exit-pay, fips-exit-proto |
+| 4c | The same in fips2go's balloon; `UPLINK_MBIT` in fips2go's exit and fips-ui's exit page | fips2go, fips-ui |
+
+4a is to be released before 2027-01-01: period 693 ends on 2027-01-02, and
+its certificates count only where a block of 2027-01-03 or earlier holds
+them. Released later, every exit's age would start in February.
+
+### Decided with the user, for phase 4
+
+Proposed, and confirmed by the user on 2026-12-13:
+
+- The proofs in NIP-03's form, though it is marked `unrecommended`.
+- A proof counted only signed by the exit's own key.
+- Block headers from mempool.space and blockstream.info, which have to
+  agree, with each header's proof of work checked.
+- The relay on the mesh keeps an exit's certificates and proofs while it
+  has a current advert of that exit, rather than four periods.
+- The uplink as the operator's word; *up* measured by the exit's own
+  hourly runs.
+- 4a first, released before 2027-01-01; then 3c and 4b together; then
+  fips2go.
+
 ## Operators that want to be known (phase 5)
 
 A company that offers exits is chosen by its name, as a VPN provider is,
@@ -1363,7 +1497,7 @@ Public relays keep lists, or drop them, by their own rules, as any event.
 | 1c | *Served as paid* of a package, once it is over, weighed in sat; the sat paid kept per package (released in 0.14.0) | fips-exit, then fips2go |
 | 2 | The same in fips2go: its own history, the chip and the balloon (released in fips2go 0.20.0) | fips2go |
 | 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` (how, in steps 3a to 3c: *Phase 3, as it is to be built*; 3a released in 0.15.0, 3b in 0.16.0) | fips-exit, then fips2go |
-| 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word | fips-exit, then fips2go |
+| 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word (how, in steps 4a to 4c: *Phase 4, as it is to be built*; the stamps built, not released yet) | fips-exit, then fips2go |
 | 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; each exit carrying its operator's list; the relay on the mesh's policy and its daily pruning. It does not wait for 3 or 4 (released in fips-exit 0.11.0, and in place on the mesh relay's host) | fips-exit and the mesh relay's host, then fips2go and fips-ui |
 
 ## Open questions
@@ -1398,8 +1532,9 @@ Each has the answer this design assumes until someone says otherwise.
   trusted not to stamp what was never there. Assumed: none, until age is
   seen to be gamed.
 - **Block headers** (phase 4): checking an OpenTimestamps proof needs
-  Bitcoin's block headers. Assumed: from two public sources that have to
-  agree, or the user's own node where there is one.
+  Bitcoin's block headers. Settled: from mempool.space and blockstream.info,
+  which have to agree (decided 2026-12-13); the user's own node may come
+  later.
 - **Larger operators** (phase 5): a list holds 100 exits. Assumed: an
   operator with more waits until one does. More lists of one operator
   would need their own rule for which of them counts, a question that asks

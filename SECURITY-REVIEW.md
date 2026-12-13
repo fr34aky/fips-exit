@@ -717,6 +717,48 @@ IPv4 address derived from the client's fips address.
     config holds to a public address, sent to the exit on the tunnel's own
     raw sockets as any carried packet is; what comes back is carried or
     refused as any packet from the exit, and only counted.
+31. **What OpenTimestamps's aggregators and calendars, and two block
+    explorers, answer `fips-exit advert`** (docs/reputation.md, *Stamps*),
+    on an exit with relays in `ADVERT_RELAYS`. The script is the client,
+    over HTTPS (Python's `urllib`, its certificates checked as Python
+    checks any, no redirect followed, ten seconds for each step of a
+    connection). The stamps come last in a run, after the certificates are
+    sent and the reports carried, with two minutes of their own within the
+    run's eight, and no step of a request gets more than is left of them:
+    a host that does not answer holds up nothing else. It asks only
+    hosts it names itself: the four aggregators, mempool.space and
+    blockstream.info, and the calendars a reply names only where they are
+    those the OpenTimestamps client asks (`https://` and a name under
+    `calendar.opentimestamps.org`, `calendar.eternitywall.com` or
+    `calendar.catallaxy.com`, nothing after it), so a reply cannot make the
+    exit ask anything else. A calendar's answer is read only as `200`, of
+    10 000 bytes at most, by a reader of its own: only SHA-256, append and
+    prepend, an argument of 1 to 4096 bytes, no message longer than 4096,
+    nesting at most 256 deep, the same operation not twice in one place,
+    an attestation's payload at most 8192 bytes, a calendar's URI at most
+    1000 characters of `[A-Za-z0-9._/:-]`, a block height that fits in 32
+    bits, numbers of at most nine bytes, and nothing after the end; one
+    that does not read is not taken, and neither is anything in it. A
+    calendar can withhold a proof, or say a block holds what it does not:
+    a block's header is asked of both explorers by height (a hash of 64
+    hex digits, a header of 160, nothing else), each header has to be of
+    the hash named and within the target it names, a target no easier than
+    2^180 (eight times Bitcoin's in December 2026, so that a header made up
+    costs about a block's work), the two have to be the same, and the
+    message attested has to be its merkle root. An
+    attestation that is not is refused and its calendar not asked of
+    again. Both explorers lying together could make the exit publish a
+    proof that does not hold; clients check proofs themselves (phase 4b),
+    so that would cost the exit that period, and gain nobody anything.
+    What the run writes is public: `<period>-<key set>.pending` and
+    `.stamp` beside the certificates (0644, written whole and renamed into
+    place), read back only as they were written (a proof that does not
+    hold, by the exit's key, of that certificate, is not sent); whatever
+    one certificate's stamp meets stops neither the others' nor the
+    certificates being sent. What the
+    hosts learn is the machine's address and that it stamps something: a
+    hash of the certificate's id with a nonce, which links to the
+    certificate only once the proof is published.
 
 ## Things that would be serious in this codebase
 

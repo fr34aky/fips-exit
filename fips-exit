@@ -16,8 +16,8 @@ NAT to the uplink, and the firewall.
   fips-exit status                         what is in place right now
   fips-exit accounts                       who else is carried, and for how much (ACCESS=paid)
   fips-exit advert [show]                  say on Nostr that this exit exists, sign the certificate of its
-                                           token keys, and carry buyers' reports to the relay on the mesh;
-                                           or show what would be said
+                                           token keys and stamp it, and carry buyers' reports to the relay
+                                           on the mesh; or show what would be said
 
 With ACCESS=paid and the payment service running (fips-exit-payd), packages
 are sold for Cashu tokens of the mints in MINTS, and for Lightning invoices
@@ -76,6 +76,8 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 
 DIR = os.environ.get("FIPS_EXIT_DIR", "/etc/fips-exit")
 CLIENTS = os.path.join(DIR, "clients")
@@ -1296,14 +1298,14 @@ def advert_tags(advert, now):
     return tags
 
 
-def build_event(seckey, tags, now, aux=None):
+def build_event(seckey, tags, now, aux=None, kind=KIND, content=""):
     """The signed event (NIP-01), as a dict ready for `["EVENT", …]`."""
     pub = schnorr_pubkey(seckey).hex()
-    body = json.dumps([0, pub, now, KIND, tags, ""], separators=(",", ":"), ensure_ascii=False)
+    body = json.dumps([0, pub, now, kind, tags, content], separators=(",", ":"), ensure_ascii=False)
     event_id = hashlib.sha256(body.encode()).digest()
     sig = schnorr_sign(event_id, seckey, os.urandom(32) if aux is None else aux)
-    return {"id": event_id.hex(), "pubkey": pub, "created_at": now, "kind": KIND,
-            "tags": tags, "content": "", "sig": sig.hex()}
+    return {"id": event_id.hex(), "pubkey": pub, "created_at": now, "kind": kind,
+            "tags": tags, "content": content, "sig": sig.hex()}
 
 
 def parse_relay(url):
@@ -1686,9 +1688,10 @@ def operators_list(operator, urls, exit_key, carry, say, started, budget=RUN_BUD
 # certificate*). payd/proto/src/tokens.rs specifies it, and
 # payd/proto/vectors/tokens.json holds this script to it. Each publishing
 # run signs those of the current period, and of the next once its keys are
-# made, that it has not signed yet, keeps every one in CERTIFICATES, and
-# sends those of the last CERTIFICATES_SENT periods to the advert's relays
-# that lack them, as it carries the operator's list. Dated by its period,
+# made, that it has not signed yet, keeps every one in CERTIFICATES, stamps
+# them (below), and sends every one, and the proofs of their stamps, to the
+# advert's relays that lack them, as it carries the operator's list: a
+# client counts the exit's age from the first. Dated by its period,
 # not by when it is signed: signed again, after CERTIFICATES is lost, it is
 # the same event, with the same id.
 #
@@ -1710,6 +1713,8 @@ TOKEN_PERIOD = 2_592_000
 TOKEN_AHEAD = 7 * 86_400
 TOKENS_T = "fips-exit-tokens"
 TOKEN_DENOMINATIONS = (1, 10, 100, 1000, 10000)
+# The periods whose certificates the relay on the mesh keeps, and those a
+# report's tokens are checked against when it is carried there.
 CERTIFICATES_SENT = 4
 # How long the payment service may take to name its keys: it makes them
 # first where they are due (it makes them itself when it starts, too).
@@ -1930,61 +1935,622 @@ def certify(config, key, now, say, found, wait=KEYS_WAIT):
 
 def certificates(config, key, urls, now, started, state):
     """The certificates' part of a publishing run, after the advert: signed,
-    kept, and sent to `urls`, within what is left of RUN_BUDGET since
-    `started`. Whatever goes wrong is said and kept in the state, and stops
-    nothing else."""
-    found = state["certificates"] = {"signed": [], "why": None, "relays": {}}
+    kept, and sent to `urls` with the proofs of their stamps kept so far,
+    within what is left of RUN_BUDGET since `started`. Whatever goes wrong
+    is said and kept in the state, and stops nothing else. The certificates
+    kept, {(period, key set id): event}, for the stamps."""
+    found = state["certificates"] = {"signed": [], "why": None, "stamps": {}, "relays": {}}
     try:
         left = RUN_BUDGET - (time.monotonic() - started)
         if left <= 0:
             found["why"] = "the run took too long"
             print("fips-exit: no certificate signed: the run took too long (the next one signs them)", file=sys.stderr)
-            return
+            return {}
         kept = certify(config, key, now, print, found, wait=max(5, min(KEYS_WAIT, left)))
-        found["relays"] = send_certificates(kept, urls, schnorr_pubkey(key).hex(), now, print, started)
+        pub = schnorr_pubkey(key).hex()
+        proofs = {event["id"]: proof for (period, key_set), event in kept.items()
+                  if (proof := kept_proof(f"{period}-{key_set}", pub, event["id"])) is not None}
+        found["relays"] = send_certificates(kept, proofs, urls, print, started)
+        return kept
     except Exception as error:  # the advert went out: the certificates wait for the next run
         found["why"] = f"stopped: {type(error).__name__}: {shown(error, 160)}"
         print(f"fips-exit: the certificates: {found['why']}", file=sys.stderr)
+        return {}
 
 
-def send_certificates(kept, urls, pub, now, say, started, budget=RUN_BUDGET):
-    """Send the certificates in `kept` of the last CERTIFICATES_SENT
-    periods to those of `urls` that do not have them. What each relay had,
-    or was given."""
-    recent = [event for (period, _), event in sorted(kept.items()) if period > now // TOKEN_PERIOD - CERTIFICATES_SENT]
+def stamps(key, kept, urls, now, started, state):
+    """The stamps' part of a publishing run, last: the certificates in
+    `kept` stamped as far as STAMP_BUDGET takes them, within what is left of
+    RUN_BUDGET since `started`, and the proofs this made sent to `urls`.
+    Only on an exit that says on Nostr that it is there: one that does not
+    could send the proofs nowhere. Whatever goes wrong is said and kept in
+    the state, and stops nothing else."""
+    found = state["certificates"]
+    if not urls or not kept or found is None:
+        return
+    try:
+        ends = min(time.monotonic() + STAMP_BUDGET, started + RUN_BUDGET)
+        if time.monotonic() >= ends:
+            print("fips-exit: no certificate stamped: the run took too long (the next one stamps them)",
+                  file=sys.stderr)
+            return
+        made = stamp_certificates(key, kept, now, print, ends, found["stamps"])
+        if made:
+            found["relays"] = send_certificates(kept, made, urls, print, started)
+    except Exception as error:  # the certificates went out: the stamps wait for the next run
+        found["why"] = f"stopped: {type(error).__name__}: {shown(error, 160)}"
+        print(f"fips-exit: the stamps: {found['why']}", file=sys.stderr)
+
+
+def send_certificates(kept, proofs, urls, say, started, budget=RUN_BUDGET):
+    """Give each of `urls` what it lacks of the certificates in `kept`, of
+    every period, and of the proofs of their stamps, `proofs`: the
+    certificates first, the newest first, and then the proofs, each on a
+    connection of their own. What each relay had, or was given."""
+    certificates = {event["id"]: event for event in kept.values()}
+    stamps = {event["id"]: event for event in proofs.values()}
+    newest = lambda events: sorted(events, key=lambda event: (-event["created_at"], event["id"]))
     states = {}
-    if not recent:
+    if not certificates:
         return states
-    question = {"kinds": [KIND], "authors": [pub], "#t": [TOKENS_T]}
+    ends = started + budget
     for url in urls:
-        if time.monotonic() - started > budget:
+        if time.monotonic() > ends:
             say(f"{url}: the certificates not asked for, the run took too long")
             states[url] = "not asked: the run took too long"
             continue
         try:
-            held = {event.get("id") for event in fetch(question, url, most=50)}
+            missing = lacking(set(certificates) | set(stamps), url, ends)
         except Exception as error:  # whatever one relay does, the next is still asked
             say(f"{url}: the certificates not asked for: {shown(error, 160)}")
             states[url] = f"not asked: {shown(error, 160)}"
             continue
-        missing = [event for event in recent if event["id"] not in held]
-        given, why = 0, None
-        for event in missing:
-            if time.monotonic() - started > budget:
-                why = "the run took too long"
-                break
-            try:
-                publish(event, url, what="certificate")
-                given += 1
-            except Exception as error:
-                why = shown(error, 160)
-                break
         if not missing:
             states[url] = "has them"
             continue
+        # What the relay refuses of the certificates does not keep the
+        # proofs from it; a relay that is not reached, or the run's end,
+        # does.
+        given, why, stopped = 0, None, False
+        for events in (newest(certificates[id_] for id_ in missing if id_ in certificates),
+                       newest(stamps[id_] for id_ in missing if id_ in stamps)):
+            if not events or stopped:
+                continue
+            if time.monotonic() > ends:
+                why, stopped = "the run took too long", True
+                continue
+            try:
+                said = exchange(events, url, most_time=max(RELAY_TIMEOUT, ends - time.monotonic()))
+            except Exception as error:
+                why, stopped = shown(error, 160), True
+                continue
+            given += sum(1 for event in events if event["id"] in said and said[event["id"]] is None)
+            refused = [said[event["id"]] for event in events if said.get(event["id"]) is not None]
+            if refused:
+                why = why or f"refused as: {refused[0]}"
+            elif len(said) < len(events):
+                why = why or "not answered in time"
         states[url] = f"given {given} of {len(missing)}" + (f": {why}" if why else "")
-        say(f"{url}: {given} of {len(missing)} certificates given" + (f" ({why})" if why else ""))
+        say(f"{url}: {given} of {len(missing)} certificates and stamps given" + (f" ({why})" if why else ""))
     return states
+
+
+# --- the certificates' stamps: OpenTimestamps ------------------------------------
+#
+# Each certificate of the current period or the next is stamped, so that a
+# client can tell how long the exit's key has signed them (docs/reputation.md,
+# *Stamps*). Its id, with a nonce, goes to OpenTimestamps's public
+# aggregators, which put what they are sent in a Bitcoin transaction within
+# hours, for nothing; each later run asks their calendars for what they have
+# of it, until a Bitcoin block holds it. The run then checks that block's
+# header, as each of BLOCK_SOURCES gives it, keeps the proof cut down to one
+# path to that block, and sends it with the certificates, as NIP-03 writes
+# one:
+#
+#     kind 1040, by the exit's key, created_at the block's time
+#     ["e", <the certificate's id>]  ["k", "30078"]
+#     content: an .ots file of the certificate's id, in base64
+#
+# A certificate counts only where a block no later than a day after its
+# period holds it: one of an earlier period is not stamped, and one still
+# waiting STAMP_GIVE_UP past that day is given up. Only the operations the
+# calendars write are read (SHA-256, append and prepend); a reply with any
+# other is not taken. What is waiting is kept beside the certificate, as
+# <period>-<key set id>.pending, and the proof, once there is one, as
+# <period>-<key set id>.stamp.
+
+STAMP_KIND = 1040
+OTS_MAGIC = b"\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94"
+OTS_SHA256, OTS_APPEND, OTS_PREPEND = 0x08, 0xF0, 0xF1
+OTS_PENDING = bytes.fromhex("83dfe30d2ef90c8e")
+OTS_BITCOIN = bytes.fromhex("0588960d73d71901")
+OTS_ACCEPT = "application/vnd.opentimestamps.v1"
+# Where a stamp is sent, as the OpenTimestamps client sends one, and how many
+# of them are to have it.
+OTS_AGGREGATORS = ("https://a.pool.opentimestamps.org", "https://b.pool.opentimestamps.org",
+                   "https://a.pool.eternitywall.com", "https://ots.btc.catallaxy.com")
+OTS_ANSWERED = 2
+# The calendars asked for what they have of a stamp: those the client asks
+# (its whitelist), whatever else a reply names.
+OTS_CALENDAR = re.compile(r"https://([a-z0-9-]+\.)+calendar\.(opentimestamps\.org|eternitywall\.com|catallaxy\.com)")
+# The most calendars asked for one stamp in one run: four aggregators name a
+# calendar each, and a reply that names more does not get more of the run.
+OTS_ASKED = 8
+# Bitcoin's block headers, from two block explorers that have to agree.
+BLOCK_SOURCES = ("https://mempool.space/api", "https://blockstream.info/api")
+HTTP_TIMEOUT = 10
+# How long after its period a block still counts for a certificate, how
+# long after that one waiting is given up, and the most a proof may be.
+STAMP_LATE = 86_400
+STAMP_GIVE_UP = 7 * 86_400
+STAMP_MOST = 4096
+# How long a run may spend on the stamps, after everything else.
+STAMP_BUDGET = 120
+# The easiest target a block's header may name: eight times Bitcoin's in
+# December 2026 (2^177), so that a header made up for a proof costs about
+# as much work as a block, and a block is stamped within days, never years
+# back, when the target was easier.
+MOST_TARGET = 2**180
+
+
+class Stamp:
+    """An OpenTimestamps timestamp of the message `msg`: what attests it,
+    {(tag, payload)}, and the operations that lead from it to other
+    messages, {(tag, argument): the Stamp of their result}."""
+
+    __slots__ = ("msg", "attested", "ops")
+
+    def __init__(self, msg):
+        self.msg, self.attested, self.ops = msg, set(), {}
+
+    def nodes(self):
+        """This stamp and every one below it."""
+        yield self
+        for below in self.ops.values():
+            yield from below.nodes()
+
+    def bitcoin(self):
+        """The Bitcoin attestations in it, (height, the stamp of the
+        message attested, the attestation), the lowest first."""
+        return sorted(((_Bytes(payload).varuint(), node, (tag, payload)) for node in self.nodes()
+                       for tag, payload in node.attested if tag == OTS_BITCOIN), key=lambda found: found[0])
+
+
+class _Bytes:
+    """Bytes read from the start, as OpenTimestamps writes them; ValueError
+    for anything else."""
+
+    def __init__(self, data):
+        self.data, self.at = data, 0
+
+    def take(self, n):
+        if self.at + n > len(self.data):
+            raise ValueError("cut short")
+        self.at += n
+        return self.data[self.at - n:self.at]
+
+    def byte(self):
+        return self.take(1)[0]
+
+    def varuint(self):
+        value = 0
+        for shift in range(0, 63, 7):
+            byte = self.byte()
+            value |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                return value
+        raise ValueError("a number of more than 9 bytes")
+
+    def varbytes(self, most, least=0):
+        n = self.varuint()
+        if not least <= n <= most:
+            raise ValueError(f"{n} bytes, not {least} to {most}")
+        return self.take(n)
+
+    def end(self):
+        if self.at != len(self.data):
+            raise ValueError("more after its end")
+
+
+def _varuint(n):
+    out = bytearray()
+    while True:
+        out.append(n & 0x7F | (0x80 if n > 0x7F else 0))
+        n >>= 7
+        if not n:
+            return bytes(out)
+
+
+def _varbytes(data):
+    return _varuint(len(data)) + data
+
+
+def ots_op(tag, arg, msg):
+    """The result of the operation `tag` with `arg` on `msg`; ValueError for
+    one the calendars do not write, or a result OpenTimestamps does not
+    take."""
+    if tag == OTS_SHA256:
+        result = hashlib.sha256(msg).digest()
+    elif tag == OTS_APPEND:
+        result = msg + arg
+    elif tag == OTS_PREPEND:
+        result = arg + msg
+    else:
+        raise ValueError(f"an operation not read here ({tag:#04x})")
+    if len(result) > 4096:
+        raise ValueError("a message of more than 4096 bytes")
+    return result
+
+
+def pending_uri(payload):
+    """The calendar a pending attestation names; ValueError where it is not
+    one as OpenTimestamps writes it."""
+    inner = _Bytes(payload)
+    uri = inner.varbytes(1000)
+    inner.end()
+    if not re.fullmatch(rb"[A-Za-z0-9._/:-]*", uri):
+        raise ValueError("not a calendar's URI")
+    return uri.decode()
+
+
+def ots_read(data, msg, depth=0):
+    """The Stamp of `msg` that `data` (_Bytes) holds next."""
+    if depth > 256:
+        raise ValueError("nested more than 256 deep")
+    stamp = Stamp(msg)
+
+    def one(tag):
+        if tag == 0x00:
+            attestation = (data.take(8), data.varbytes(8192))
+            if attestation[0] == OTS_PENDING:
+                pending_uri(attestation[1])
+            elif attestation[0] == OTS_BITCOIN:
+                inner = _Bytes(attestation[1])
+                if inner.varuint() > 2**32 - 1:
+                    raise ValueError("not a block's height")
+                inner.end()
+            stamp.attested.add(attestation)
+            return
+        arg = data.varbytes(4096, 1) if tag in (OTS_APPEND, OTS_PREPEND) else b""
+        result = ots_op(tag, arg, msg)
+        if (tag, arg) in stamp.ops:
+            raise ValueError("an operation twice")
+        stamp.ops[(tag, arg)] = ots_read(data, result, depth + 1)
+
+    tag = data.byte()
+    while tag == 0xFF:
+        one(data.byte())
+        tag = data.byte()
+    one(tag)
+    return stamp
+
+
+def ots_reply(body, msg):
+    """The Stamp of `msg` a calendar's reply holds, and nothing after it."""
+    data = _Bytes(body)
+    stamp = ots_read(data, msg)
+    data.end()
+    return stamp
+
+
+def ots_write(stamp):
+    """`stamp` as OpenTimestamps writes one: its attestations and then its
+    operations, each sorted, and each but the last after 0xff."""
+    items = [(b"\x00" + tag + _varbytes(payload), None) for tag, payload in sorted(stamp.attested)]
+    items += [(bytes([tag]) + (b"" if tag == OTS_SHA256 else _varbytes(arg)), below)
+              for (tag, arg), below in sorted(stamp.ops.items(), key=lambda item: item[0])]
+    if not items:
+        raise ValueError("a stamp of nothing")
+    out = bytearray()
+    for at, (head, below) in enumerate(items):
+        if at < len(items) - 1:
+            out.append(0xFF)
+        out += head
+        if below is not None:
+            out += ots_write(below)
+    return bytes(out)
+
+
+def ots_file(stamp):
+    """An .ots file of `stamp`, the stamp of a SHA-256 digest."""
+    return OTS_MAGIC + bytes([1, OTS_SHA256]) + stamp.msg + ots_write(stamp)
+
+
+def ots_file_read(data):
+    """The stamp in an .ots file of a SHA-256 digest; ValueError for
+    anything else."""
+    data = _Bytes(data)
+    if data.take(len(OTS_MAGIC)) != OTS_MAGIC or data.byte() != 1 or data.byte() != OTS_SHA256:
+        raise ValueError("not an .ots file of a SHA-256 digest")
+    stamp = ots_read(data, data.take(32))
+    data.end()
+    return stamp
+
+
+def ots_merge(into, other):
+    """Add what `other`, a Stamp of the same message, has to `into`."""
+    into.attested |= other.attested
+    for op, below in other.ops.items():
+        if op in into.ops:
+            ots_merge(into.ops[op], below)
+        else:
+            into.ops[op] = below
+
+
+def ots_path(stamp, node, attestation):
+    """`stamp` cut down to the operations that lead to `node`, and there to
+    `attestation` alone; None where `node` is not in it."""
+    if stamp is node:
+        cut = Stamp(stamp.msg)
+        cut.attested.add(attestation)
+        return cut
+    for op, below in stamp.ops.items():
+        found = ots_path(below, node, attestation)
+        if found is not None:
+            cut = Stamp(stamp.msg)
+            cut.ops[op] = found
+            return cut
+    return None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def http(url, data=None, accept=None, most=10_000, ends=None):
+    """(status, body) of one HTTPS request: a POST of `data`, or else a GET.
+    The body only of 200, of at most `most` bytes; a redirect is not
+    followed. Each step of it within HTTP_TIMEOUT, and none begun after
+    `ends` (time.monotonic) gets more than what is left before it, a second
+    at least."""
+    headers = {"User-Agent": "fips-exit"}
+    if accept is not None:
+        headers["Accept"] = accept
+    timeout = HTTP_TIMEOUT if ends is None else max(1.0, min(HTTP_TIMEOUT, ends - time.monotonic()))
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(
+                urllib.request.Request(url, data=data, headers=headers), timeout=timeout) as answer:
+            status, body = answer.status, answer.read(most + 1)
+    except urllib.error.HTTPError as error:
+        error.close()
+        return error.code, b""
+    if len(body) > most:
+        raise AdvertError(f"an answer of more than {most} bytes")
+    return status, body
+
+
+def block_hash(header):
+    """A block's hash, as block explorers write it."""
+    return hashlib.sha256(hashlib.sha256(header).digest()).digest()[::-1].hex()
+
+
+def proof_of_work(header):
+    """Is the block's hash within the target its header names, and that
+    target no easier than MOST_TARGET?"""
+    bits = int.from_bytes(header[72:76], "little")
+    exponent, mantissa = bits >> 24, bits & 0x7FFFFF
+    if bits & 0x800000 or not mantissa:
+        return False
+    target = mantissa << 8 * (exponent - 3) if exponent >= 3 else mantissa >> 8 * (3 - exponent)
+    return target <= MOST_TARGET and int(block_hash(header), 16) <= target
+
+
+def block_header(height, ends):
+    """(the header of Bitcoin's block at `height`, None), as each of
+    BLOCK_SOURCES gives it, its hash the one named and within its target;
+    (None, why) where one does not, or they differ."""
+    headers = set()
+    for source in BLOCK_SOURCES:
+        if time.monotonic() > ends:
+            return None, "the run took too long"
+        try:
+            status, body = http(f"{source}/block-height/{height}", most=100, ends=ends)
+            if status == 404:
+                return None, f"{source} has no block {height} yet"
+            hash_ = body.decode("ascii", "replace").strip()
+            if status != 200 or not re.fullmatch(r"[0-9a-f]{64}", hash_):
+                raise AdvertError(f"HTTP {status}" if status != 200 else "not a block's hash")
+            status, body = http(f"{source}/block/{hash_}/header", most=200, ends=ends)
+            text = body.decode("ascii", "replace").strip()
+            if status != 200 or not re.fullmatch(r"[0-9a-f]{160}", text):
+                raise AdvertError(f"HTTP {status}" if status != 200 else "not a block's header")
+        except Exception as error:  # whatever a source does: asked again at the next run
+            return None, f"{source}: {shown(error, 120)}"
+        header = bytes.fromhex(text)
+        if block_hash(header) != hash_ or not proof_of_work(header):
+            return None, f"{source}: not the header of block {height}"
+        headers.add(header)
+    if len(headers) != 1:
+        return None, f"{' and '.join(BLOCK_SOURCES)} differ on block {height}"
+    return headers.pop(), None
+
+
+def ots_submit(digest, aggregators, ends, say):
+    """What each of `aggregators` replies to `digest`, {aggregator: Stamp},
+    of those that took it."""
+    took = {}
+    for url in aggregators:
+        if time.monotonic() > ends:
+            break
+        try:
+            status, body = http(f"{url}/digest", data=digest, accept=OTS_ACCEPT, ends=ends)
+            if status != 200:
+                raise AdvertError(f"HTTP {status}")
+            took[url] = ots_reply(body, digest)
+        except Exception as error:  # whatever one does, the next is still asked
+            say(f"fips-exit: {url}: not stamped: {shown(error, 120)}")
+    return took
+
+
+def ots_upgrade(root, ends, say):
+    """Ask the calendars of each message in `root` that waits on one, and
+    has no Bitcoin attestation below it yet, for what they have of it, and
+    add that: OTS_ASKED of them at most."""
+    asked = 0
+    for node in list(root.nodes()):
+        if node.bitcoin():
+            continue
+        for tag, payload in sorted(node.attested):
+            uri = pending_uri(payload) if tag == OTS_PENDING else None
+            if uri is None or not OTS_CALENDAR.fullmatch(uri) or time.monotonic() > ends or asked >= OTS_ASKED:
+                continue
+            asked += 1
+            try:
+                status, body = http(f"{uri}/timestamp/{node.msg.hex()}", accept=OTS_ACCEPT, ends=ends)
+                if status == 404:
+                    continue  # not in a block yet
+                if status != 200:
+                    raise AdvertError(f"HTTP {status}")
+                ots_merge(node, ots_reply(body, node.msg))
+            except Exception as error:  # whatever one does, the next is still asked
+                say(f"fips-exit: {uri}: {shown(error, 120)}")
+
+
+def _stamp_path(name, suffix):
+    return os.path.join(CERTIFICATES, f"{name}.{suffix}")
+
+
+def kept_proof(name, pub, certificate):
+    """The proof kept of the certificate `name`, whose id is `certificate`,
+    by `pub`; None where there is none that holds."""
+    try:
+        with open(_stamp_path(name, "stamp")) as file:
+            event = json.load(file)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not (isinstance(event, dict) and event_holds(event) and event["pubkey"] == pub
+            and event["kind"] == STAMP_KIND and ["e", certificate] in event["tags"]):
+        return None
+    return event
+
+
+def kept_pending(name, certificate):
+    """What is waiting of the certificate `name`, whose id is `certificate`:
+    {"stamp": Stamp of its id, "nonce": bytes, "took": [aggregators],
+    "since": when it was first sent, "refused": {(message, height)} of the
+    Bitcoin attestations in it that did not hold}; None where nothing is,
+    or what is there does not read."""
+    try:
+        with open(_stamp_path(name, "pending")) as file:
+            kept = json.load(file)
+        stamp = ots_file_read(base64.b64decode(kept["ots"], validate=True))
+        nonce = bytes.fromhex(kept["nonce"])
+        took = [url for url in kept["took"] if url in OTS_AGGREGATORS]
+        since = kept["since"]
+        refused = {(bytes.fromhex(msg), height) for msg, height in kept.get("refused", [])
+                   if _whole(height, 0, 2**32 - 1)}
+    except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
+        return None
+    if stamp.msg.hex() != certificate or len(nonce) != 16 or not _whole(since, 0, 2**63):
+        return None
+    return {"stamp": stamp, "nonce": nonce, "took": took, "since": since, "refused": refused}
+
+
+def _keep_public(path, text):
+    """Write `text` to `path` in CERTIFICATES, for anyone to read: what it
+    holds is public, or will be."""
+    public_directory(CERTIFICATES)
+    part = f"{path}.{os.getpid()}.part"
+    with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), "w") as file:
+        file.write(text)
+    os.chmod(part, 0o644)
+    os.replace(part, path)
+
+
+def stamp_one(key, name, certificate, now, ends, say, complain):
+    """One certificate's stamp, as far as this run takes it: (the proof, as
+    an event, or None; what became of it, for the state: "stamped" where
+    it was before this run)."""
+    pub = schnorr_pubkey(key).hex()
+    proof = kept_proof(name, pub, certificate["id"])
+    if proof is not None:
+        return proof, "stamped"
+    period = int(name.split("-", 1)[0])
+    late = (period + 1) * TOKEN_PERIOD + STAMP_LATE
+    pending = kept_pending(name, certificate["id"])
+    if pending is None:
+        if now > late:
+            return None, "too late"
+        pending = {"stamp": Stamp(bytes.fromhex(certificate["id"])), "nonce": os.urandom(16), "took": [],
+                   "since": now, "refused": set()}
+    elif now > late + STAMP_GIVE_UP:
+        complain(f"certificate of period {period} not stamped: no Bitcoin block of a day after its period holds it")
+        os.unlink(_stamp_path(name, "pending"))
+        return None, "given up"
+    root, nonce = pending["stamp"], pending["nonce"]
+    # The certificate's id, with the nonce, and the hash of that, which is
+    # what the aggregators are sent.
+    joined = Stamp(root.msg + nonce)
+    committed = joined.ops[(OTS_SHA256, b"")] = Stamp(hashlib.sha256(joined.msg).digest())
+    if len(pending["took"]) < OTS_ANSWERED and now <= late:
+        took = ots_submit(committed.msg, [url for url in OTS_AGGREGATORS if url not in pending["took"]], ends, complain)
+        if not pending["took"] and not took:
+            complain(f"certificate of period {period} not stamped: no aggregator took it (the next run tries again)")
+            return None, "not sent"
+        if took:
+            for reply in took.values():
+                ots_merge(committed, reply)
+            holder = Stamp(root.msg)
+            holder.ops[(OTS_APPEND, nonce)] = joined
+            ots_merge(root, holder)
+            pending["took"] += sorted(took)
+            say(f"certificate of period {period} sent to be stamped: {len(pending['took'])} of "
+                f"{len(OTS_AGGREGATORS)} aggregators have it")
+    ots_upgrade(root, ends, complain)
+    for height, node, attestation in root.bitcoin():
+        if (node.msg, height) in pending["refused"]:
+            continue
+        header, why = block_header(height, ends)
+        if header is None:
+            complain(f"certificate of period {period}: Bitcoin block {height} not checked: {why}")
+            break
+        data = ots_file(ots_path(root, node, attestation))
+        if header[36:68] != node.msg:
+            # A calendar's mistake, or worse: neither checked nor asked of again.
+            complain(f"certificate of period {period}: a calendar says block {height} holds it, and it does not")
+        elif len(data) > STAMP_MOST:
+            complain(f"certificate of period {period}: the proof of block {height} is of {len(data)} bytes, "
+                     f"more than {STAMP_MOST}")
+        else:
+            when = int.from_bytes(header[68:72], "little")
+            proof = build_event(key, [["e", certificate["id"]], ["k", str(KIND)]], when, kind=STAMP_KIND,
+                                content=base64.b64encode(data).decode())
+            _keep_public(_stamp_path(name, "stamp"), json.dumps(proof, separators=(",", ":")))
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(_stamp_path(name, "pending"))
+            day = time.strftime("%Y-%m-%d", time.gmtime(when))
+            say(f"certificate of period {period} stamped: Bitcoin block {height} of {day}"
+                + ("" if when <= late else ", later than a day after its period: it does not count"))
+            return proof, f"stamped: block {height}"
+        pending["refused"].add((node.msg, height))
+    _keep_public(_stamp_path(name, "pending"), json.dumps(
+        {"ots": base64.b64encode(ots_file(root)).decode(), "nonce": nonce.hex(), "took": pending["took"],
+         "since": pending["since"], "refused": sorted([msg.hex(), height] for msg, height in pending["refused"])},
+        separators=(",", ":")))
+    return None, "waiting"
+
+
+def stamp_certificates(key, kept, now, say, ends, found):
+    """Stamp the certificates in `kept`, {(period, key set id): event}, as
+    far as this run takes them before `ends` (time.monotonic). The proofs
+    this made, {certificate id: event}; what became of each certificate
+    goes in `found`, {"<period>-<key set id>": a word}, where it was not
+    stamped before."""
+    made = {}
+    complain = lambda line: print(line if line.startswith("fips-exit: ") else f"fips-exit: {line}", file=sys.stderr)
+    for (period, key_set), certificate in sorted(kept.items()):
+        name = f"{period}-{key_set}"
+        try:
+            proof, state = stamp_one(key, name, certificate, now, ends, say, complain)
+        except Exception as error:  # one certificate's stamp, whatever it meets, is not the others'
+            complain(f"certificate of period {period} not stamped: {type(error).__name__}: {shown(error, 160)}")
+            proof, state = None, f"stopped: {shown(error, 120)}"
+        if proof is not None and state != "stamped":
+            made[certificate["id"]] = proof
+        if state not in ("stamped", "too late"):
+            found[name] = state
+    return made
 
 
 # --- buyers' reports, carried to the relay on the mesh ---------------------------
@@ -2751,9 +3317,12 @@ def advert(what, state):
     # The certificates of the token keys, once the advert is out: a payment
     # service slow to name its keys, or anything else in them, never holds
     # it up. Signed and kept whether or not the advert went anywhere.
-    certificates(config, key, urls, now, started, state)
+    kept = certificates(config, key, urls, now, started, state)
     # Buyers' reports, carried from the public relays to those on the mesh.
     carry_reports(urls, now, started, state)
+    # The certificates' stamps, last: the calendars and block explorers they
+    # wait on hold up nothing else.
+    stamps(key, kept, urls, now, started, state)
     if nowhere:
         die("the advert went nowhere")
     if urls and not accepted:

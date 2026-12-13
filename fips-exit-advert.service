@@ -9,8 +9,10 @@ Wants=network-online.target
 # local network too, through Avahi (its file in /etc/avahi/services, which
 # it takes away again when the setting is off or the exit is not running).
 # Signs the certificate of the token keys too, kept in
-# /var/lib/fips-exit/certificates and sent to the same relays. Does nothing
-# else, and succeeds, when neither is set or the exit is not running.
+# /var/lib/fips-exit/certificates and sent to the same relays, and stamps it
+# with OpenTimestamps (its aggregators and calendars, and mempool.space and
+# blockstream.info for the block, over HTTPS). Does nothing else, and
+# succeeds, when neither is set or the exit is not running.
 Type=oneshot
 ExecStart=/usr/local/sbin/fips-exit advert
 # Twelve relays at most, one after the other, each with ten seconds to be

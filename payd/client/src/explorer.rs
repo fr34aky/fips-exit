@@ -8,6 +8,9 @@
 //! learns which blocks are asked for, and this node's address; a header,
 //! once had and a day old, is kept for good
 //! ([`crate::kept::Kept::keep_headers`]), as it does not change then.
+//!
+//! With the `headers` feature alone, and not `find`, for a client of its
+//! own that reads the age (fips2go): the same checks, the same explorers.
 
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -28,6 +31,19 @@ pub type Header = Result<Option<[u8; 80]>, String>;
 pub type Fetch<'a> = dyn Fn(&str, &str) -> Result<(u16, Vec<u8>), String> + 'a;
 /// The headers had, and why each of the others is not.
 pub type Had = (Vec<(u32, [u8; 80])>, std::collections::HashMap<u32, String>);
+
+/// What TLS is made with, to the explorers and to the public relays `find`
+/// asks: ring, and the Mozilla roots built in (a router has no store of its
+/// own).
+pub fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(config))
+}
 
 /// One GET to `host`, over TLS, within `until`: its status and body.
 /// HTTP/1.0, so that the answer is not cut into chunks, and ends when the
@@ -294,7 +310,7 @@ mod tests {
     #[test]
     #[ignore = "asks mempool.space and blockstream.info"]
     fn the_explorers_give_block_900000_as_it_is() {
-        let tls = crate::find::tls_config().unwrap();
+        let tls = tls_config().unwrap();
         let until = Instant::now() + Duration::from_secs(20);
         assert_eq!(header(900_000, &tls, until), Ok(Some(header_bytes())));
         assert_eq!(header(99_999_999, &tls, until), Ok(None));

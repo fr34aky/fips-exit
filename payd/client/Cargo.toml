@@ -27,7 +27,11 @@ channels = ["dep:fips-exit-channel", "dep:cashu", "dep:ureq", "dep:serde"]
 # its npub, found on another device.
 # The same reads the certificate of an exit's token keys at a purchase, and
 # blinds the tokens it is given (docs/reputation.md, *At purchase*).
-find = ["dep:tungstenite", "dep:rustls", "dep:webpki-roots", "dep:secp256k1", "dep:mdns-sd", "fips-exit-proto/tokens"]
+find = ["headers", "dep:tungstenite", "dep:secp256k1", "dep:mdns-sd", "fips-exit-proto/tokens"]
+# Bitcoin's block headers from two explorers, which have to agree, each
+# checked (`explorer`; docs/reputation.md, *Reading the age*): TLS, and
+# nothing else of `find`, for a client of its own that reads the age.
+headers = ["dep:rustls", "dep:webpki-roots", "fips-exit-proto/tokens"]
 
 # Few, on purpose: this runs on a node that only wants to use an exit. No
 # wallet and no runtime. It talks plain HTTP over the mesh to an exit, where
@@ -45,8 +49,9 @@ qrcode = { version = "0.14", default-features = false }
 
 # Only with `find`. A relay is a WebSocket, one question at a time and no
 # runtime; a public one is reached over TLS (ring, and the Mozilla roots
-# built in: a router has no store of its own); an advert is listed only if
-# its author signed it (BIP-340, the C library Bitcoin's own nodes use).
+# built in: a router has no store of its own; these two with `headers`
+# too); an advert is listed only if its author signed it (BIP-340, the C
+# library Bitcoin's own nodes use).
 tungstenite = { version = "0.29", default-features = false, features = ["handshake"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }

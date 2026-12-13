@@ -1317,6 +1317,22 @@ else.
   against it, and `age` counts the certificates that count, given the
   headers. Held to `vectors/stamps.json`, as the relay's reading of a
   proof and the script's checks of a header are.
+- *As built* (fips-exit-pay's `headers` feature): `explorer` without the
+  rest of `find`, for fips2go, which asks its relays with a library of its
+  own but reads headers as `find` does: the same explorers, the same
+  checks, one place.
+
+### fips2go's part (4c)
+
+- An (i) after the name of a found exit, where there is anything of what
+  others can see or of what the exit says of itself, opens a balloon
+  (`InfoTips`, as Settings' do) with the same lines as `find`'s, and the
+  history chip and its balloon stay the phone's own.
+- *You follow them* where the user has given their npub in a field in
+  Settings, as `NOSTR_NPUB` in `client.conf`: empty, no follow list is
+  asked for.
+- The second round of questions is asked once the list is shown, so that
+  the list comes as fast as before and the balloons fill in after it.
 
 ### What changes where, in phase 4
 
@@ -1344,6 +1360,11 @@ Proposed, and confirmed by the user on 2026-12-13:
   hourly runs.
 - 4a first, released before 2027-01-01; then 3c and 4b together; then
   fips2go.
+
+And, for fips2go's part, on the same day: the balloon behind an (i) after
+the exit's name, rather than lines in the list or the chip's balloon; the
+user's npub from a field in Settings, rather than from the signer or not
+at all.
 
 ## Operators that want to be known (phase 5)
 

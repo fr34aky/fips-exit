@@ -44,6 +44,9 @@ its version, and that section becomes the release's notes
   and blockstream.info give and have to agree on, kept in `headers` in the
   state directory. With `--json`: `reports`, `token_keys`, `age`,
   `age_not_shown` and `says`.
+- `fips-exit-pay`'s feature `headers`: the block headers of the age
+  (`explorer`), without the rest of `find`, for fips2go, which reads the
+  age with the same explorers and checks.
 - `fips-exit-proto` 0.10.0, behind the feature `tokens`, reads what
   clients are to show of an exit (phases 3c and 4b): `report::Summary`
   counts its reports and what they weigh, `tokens::Keys` says whether its

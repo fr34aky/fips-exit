@@ -518,7 +518,7 @@ macro_rules! note {
 // Below the two macros, which they write with.
 #[cfg(feature = "channels")]
 mod channel;
-#[cfg(feature = "find")]
+#[cfg(feature = "headers")]
 pub mod explorer;
 #[cfg(feature = "find")]
 pub mod find;

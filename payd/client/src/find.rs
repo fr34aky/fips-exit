@@ -487,15 +487,7 @@ impl Write for Stream {
     }
 }
 
-pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
-    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(config))
-}
+pub(crate) use crate::explorer::tls_config;
 
 /// Ask `relay`, at one of `at`, for adverts: the events it gave, as given.
 /// What came before a relay stopped short counts.

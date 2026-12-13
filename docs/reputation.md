@@ -1242,7 +1242,11 @@ else.
   run that found it stopped. `["up", "<per mille>"]`, 0 to 1000, of the
   last 30 days, or of the time since the first run where that is shorter;
   not said before the first run is a week old. A run a minute late each
-  hour loses nothing.
+  hour loses nothing. A run is kept as soon as it has found whether the
+  exit is running, before the settings the advert needs are read: an hour
+  the exit ran was up, whatever kept its advert from being said. A clock
+  set back loses no run kept already; one that was ahead leaves runs that
+  count for nothing until it is that time.
 - Both read by fips-exit-proto as optional (`uplink_mbit`, `up_permille`):
   a value out of bounds, or not written as the advert writes a number,
   says nothing, and the exit is listed without it, as with an operator

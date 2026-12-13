@@ -3185,11 +3185,13 @@ def read_up_record():
 
 
 def up_runs(now, running):
-    """The runs kept, and this one, of the last UP_WINDOW (and the one
-    before them, from which the window's first stretch counts)."""
-    runs = [run for run in read_up_record() if run[0] < now] + [[now, 1 if running else 0]]
-    older = [run for run in runs if run[0] < now - UP_WINDOW]
-    return older[-1:] + [run for run in runs if run[0] >= now - UP_WINDOW]
+    """The runs kept, and this one in its place among them, of the last
+    UP_WINDOW and the UP_GAP before it, from which the window's first
+    stretch may reach into it. Those after `now` stay: a clock set back
+    (a machine with no clock of its own, before NTP) loses no run, and one
+    that was ahead leaves runs that count for nothing."""
+    runs = [run for run in read_up_record() if run[0] != now] + [[now, 1 if running else 0]]
+    return sorted(run for run in runs if run[0] >= now - UP_WINDOW - UP_GAP)
 
 
 def keep_up_record(now, running):
@@ -3217,8 +3219,8 @@ def up_permille(runs, now):
     start = max(now - UP_WINDOW, runs[0][0])
     up = 0
     for (was, running), (then, still) in zip(runs, runs[1:]):
-        if running and still and then - was <= UP_GAP and then > start:
-            up += min(then, now) - max(was, start)
+        if running and still and then - was <= UP_GAP:
+            up += max(0, min(then, now) - max(was, start))
     return min(1000, round(1000 * up / (now - start)))
 
 
@@ -3297,6 +3299,9 @@ def advert(what, state):
         state["why"] = "the exit is not running"
         keep_up_record(int(time.time()), False)
         return
+    # Kept before any setting is read: an hour the exit ran was up, whatever
+    # keeps its advert from being said. `show` keeps nothing.
+    runs = keep_up_record(int(time.time()), True) if what == "publish" else None
     key_path = config.get("FIPS_KEY") or "/etc/fips/fips.key"
     try:
         urls = parse_relays(relays) if what == "publish" and relays.strip() else []
@@ -3338,8 +3343,8 @@ def advert(what, state):
             "country": config.get("COUNTRY") or None,
             "operator": operator,
             "uplink_mbit": uplink,
-            # Kept only by a run that publishes: `show` says what it would.
-            "up_permille": up_permille(keep_up_record(now, True) if what == "publish" else up_runs(now, True), now),
+            # `show` says what a run would.
+            "up_permille": up_permille(up_runs(now, True) if runs is None else runs, now),
             "expires": now + ADVERT_TTL,
             "terms": terms,
         }, now)

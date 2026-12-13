@@ -2425,6 +2425,8 @@ class Figures(AdvertCommand):
             status, _, said = self.run_at(self.NOW + 60)
             self.assertNotEqual(status, 0, wrong)
             self.assertIn("UPLINK_MBIT is the uplink's speed in Mbit/s, 1 to 100000", str(status), wrong)
+        # A run stopped by a setting found the exit running all the same.
+        self.assertEqual(x.read_up_record(), [[self.NOW, 1], [self.NOW + 60, 1]])
         self.configure(ADVERT_RELAYS=self.relay.url)
         self.run_at(self.NOW + 120)
         self.assertNotIn("uplink", [tag[0] for tag in self.advert()["tags"]])
@@ -2481,12 +2483,39 @@ class Figures(AdvertCommand):
         self.assertIsNone(up(self.hourly(7)[1:] + [[self.NOW, 1]], self.NOW))
         self.assertIsNone(up([], self.NOW))
 
+    def test_a_clock_set_back_loses_no_run(self):
+        # Ten days of runs, one of which found the exit stopped.
+        kept = self.hourly(10)
+        kept[24][1] = 0
+        self.keep(kept)
+        # Two days back: its run among the others, which all stay, and those
+        # after it count for nothing.
+        back = self.NOW - 2 * self.DAY + 1800
+        runs = x.keep_up_record(back, True)
+        self.assertEqual(len(runs), 10 * 24 + 1)
+        self.assertEqual(x.up_permille(runs, back), round(1000 * (1 - 7200 / (back - kept[0][0]))))
+        # Booted in 1970, before NTP: kept, and says nothing.
+        runs = x.keep_up_record(1000, True)
+        self.assertEqual(len(runs), 10 * 24 + 2)
+        self.assertIsNone(x.up_permille(runs, 1000))
+        # The clock right again: every hour counted, and 1970 let go.
+        runs = x.keep_up_record(self.NOW, True)
+        self.assertEqual(runs[0], kept[0])
+        self.assertEqual(len(runs), 10 * 24 + 2)
+        self.assertEqual(x.up_permille(runs, self.NOW), round(1000 * (1 - 2 / 240)))
+
     def test_the_record_keeps_the_last_30_days_and_reads_only_what_it_wrote(self):
         self.keep(self.hourly(40) + [[self.NOW + 99, 1]])
         runs = x.keep_up_record(self.NOW, True)
+        # The last 30 days, and the hour before them; and one after this
+        # run, of a clock set back, which counts for nothing yet.
         self.assertEqual(runs[0], self.hourly(40)[-30 * 24 - 1])
-        self.assertEqual(runs[-1], [self.NOW, 1])
-        self.assertEqual(len(runs), 30 * 24 + 2)
+        self.assertEqual(runs[-2:], [[self.NOW, 1], [self.NOW + 99, 1]])
+        self.assertEqual(len(runs), 30 * 24 + 3)
+        self.assertEqual(x.up_permille(runs, self.NOW), 1000)
+        # The same second twice is one run.
+        self.assertEqual(len(x.keep_up_record(self.NOW, False)), 30 * 24 + 3)
+        self.assertEqual(x.read_up_record()[-2], [self.NOW, 0])
         for bad in ('{"runs": [[1, 2]]}', '{"runs": [["1", 1]]}', '{"runs": 5}', "[", '{"other": []}'):
             with open(x.UP_RECORD, "w") as file:
                 file.write(bad)

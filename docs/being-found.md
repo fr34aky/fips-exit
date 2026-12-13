@@ -112,10 +112,11 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   speed `UPLINK_MBIT` names (`["uplink", "100"]`), and how much of the last
   30 days the exit was up, in per mille (`["up", "995"]`), as these runs
   found it. Each run that publishes keeps when it ran, and whether it found
-  the exit running, in `/var/lib/fips-exit/up.json`, readable by anyone:
-  the time between two runs at most 90 minutes apart that both found it
-  running was time it was up; an hour with no run, the timer stopped or
-  the machine off, was not. Said once the first run kept is a week old; of
+  the exit running, in `/var/lib/fips-exit/up.json`, readable by anyone,
+  before it reads the advert's settings: a mistake in them stops the
+  advert, not the record. The time between two runs at most 90 minutes
+  apart that both found the exit running was time it was up; an hour with
+  no run, the timer stopped or the machine off, was not. Said once the first run kept is a week old; of
   an exit younger than 30 days, the share of the time since then. `advert
   show` says what a run would, and keeps nothing.
 - fips2go lists exits that say `open`, `allow-list` or `paid` (`paid`

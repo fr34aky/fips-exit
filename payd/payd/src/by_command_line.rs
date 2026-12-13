@@ -59,7 +59,11 @@ impl Shop {
                     err: &mut err,
                     input: &mut input.as_bytes(),
                     env: &|_| None,
-                    resolve: &fips_exit_pay::resolve,
+                    // The exit is reached at its socket (`--connect`), and
+                    // nothing else is looked up: the relays a purchase reads
+                    // its certificate from are none, as on a network that
+                    // reaches none, and a test asks nothing of the internet.
+                    resolve: &|_, _| Err(std::io::Error::other("no name is looked up in a test")),
                     tty: true,
                     pace: Some(Duration::from_millis(300)),
                     client_config: "/nonexistent/client.conf",

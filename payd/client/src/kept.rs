@@ -11,13 +11,19 @@
 //! { "package": "p…",                                   the package used here when none is named
 //!   "keys":    [ { "package": "p…", "key": "…" } ],     a key for each package, the newest last
 //!   "orders":  [ { "order": "o…", "method", "package": <what was ordered>, "sat", "at" } ],
-//!   "bought":  [ { "package": "p…", "by": "<order or channel>", "sat" } ] }   what was paid into each package
+//!   "bought":  [ { "package": "p…", "by": "<order or channel>", "sat" } ],   what was paid into each package
+//!   "reports": [ { "order", "package", "at", "sat", "key", "asked", "tokens", "certificate", "sent", ... } ] }
 //! ```
 //!
 //! `bought` is what weighs a package in this node's own history
 //! (docs/reputation.md): of each purchase, once, by what made it, so that
 //! one told again, or a channel's balance grown, takes the place of what
 //! was kept of it.
+//!
+//! `reports` is what each purchase was given to report a problem with the
+//! exit (docs/reputation.md, *What the client keeps*): its report key, and
+//! its tokens, or why it has none. Written before an order that asks for
+//! tokens is sent, as what unblinds them is nowhere else; see `tokens`.
 //!
 //! A build that pays by channel keeps more, and what it keeps then is
 //! money: the channel under way with its key and its proofs, and of those
@@ -42,6 +48,11 @@ use crate::show::{is_key, is_order_id, is_package_id};
 const ORDERS: usize = 20;
 const KEYS: usize = 32;
 const BOUGHT: usize = 100;
+/// What each purchase was given to report with is kept for 90 days after
+/// it, as a report can be made or replaced until then; for 100 purchases
+/// at most, the newest.
+pub const REPORTS_KEPT: u64 = 90 * 86_400;
+const REPORTS: usize = 100;
 /// How many channels that are over are remembered, with what came home of
 /// each: those whose token is in a file of its own as well. One that was
 /// set aside with its key, or whose token is nowhere else, is not counted
@@ -533,6 +544,33 @@ impl Kept {
             }
         }
         paid
+    }
+
+    /// What each purchase at `npub` was given to report with, as kept: the
+    /// newest last.
+    pub fn reports(&self, npub: &str) -> Vec<Value> {
+        self.read(npub)["reports"].as_array().cloned().unwrap_or_default()
+    }
+
+    /// Keep for `npub` what `change` makes of what each purchase was given
+    /// to report with; then drop what is older than [`REPORTS_KEPT`] at
+    /// `now`, and the oldest beyond [`REPORTS`]. What `change` gives back.
+    pub fn change_reports<T>(
+        &self,
+        npub: &str,
+        now: u64,
+        change: impl FnOnce(&mut Vec<Value>) -> T,
+    ) -> Result<T, String> {
+        let mut given = None;
+        self.change(npub, |kept| {
+            let mut reports: Vec<Value> = kept["reports"].as_array().cloned().unwrap_or_default();
+            given = Some(change(&mut reports));
+            let since = now.saturating_sub(REPORTS_KEPT);
+            reports.retain(|kept| kept["at"].as_u64().is_some_and(|at| at >= since));
+            let from = reports.len().saturating_sub(REPORTS);
+            kept["reports"] = Value::Array(reports.split_off(from));
+        })?;
+        given.ok_or_else(|| "nothing was changed".into())
     }
 
     /// Keep that order `order` was made at `npub`: `made` is how it is

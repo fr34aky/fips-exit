@@ -421,6 +421,13 @@ impl Store {
         Store::tokens_in(tx, &channel_owner(id, batch.to), batch.tokens, now)
     }
 
+    /// Say that channel `id` paid `balance`, as a dishonest exit would: for
+    /// a test of what its payer signs.
+    #[cfg(test)]
+    pub fn channel_balance_said(&self, id: &str, balance: u64) {
+        self.db().execute("UPDATE channels SET balance = ?2 WHERE id = ?1", params![id, as_i64(balance)]).unwrap();
+    }
+
     /// Where the tokens channel `id` was given so far end, in sat of its
     /// balance: 0 before any.
     pub fn channel_tokens_through(&self, id: &str) -> Result<u64, Refused> {

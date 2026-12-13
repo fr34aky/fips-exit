@@ -1472,6 +1472,7 @@ pub(crate) mod tests {
                     pace: None,
                     client_config: config_path.to_str().unwrap(),
                     lan: &|_| Ok(heard.clone()),
+                    certificates: None,
                 },
             );
             assert_eq!(ended, DONE, "{}", String::from_utf8_lossy(&err));
@@ -1599,6 +1600,7 @@ pub(crate) mod tests {
                     pace: None,
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(heard.clone()),
+                    certificates: None,
                 },
             );
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -1879,6 +1881,7 @@ pub(crate) mod tests {
                     pace: None,
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(heard.clone()),
+                    certificates: None,
                 },
             );
             assert_eq!(ended, DONE, "{}", String::from_utf8_lossy(&err));
@@ -1962,6 +1965,7 @@ pub(crate) mod tests {
                 pace: None,
                 client_config: "/nonexistent/client.conf",
                 lan: &|_| Ok(Vec::new()),
+                certificates: None,
             },
         );
         let err = String::from_utf8(err).unwrap();

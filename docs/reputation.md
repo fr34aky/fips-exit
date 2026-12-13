@@ -725,6 +725,46 @@ content     ""
   Signed on the payer's signature for the balance, as the bytes are:
   should the exit fail to close the channel in time, it signed tokens for
   sat it never had, as it carried bytes for them.
+- *As built* (3b, part 3), in `fips-exit-pay`: after a payment (`channel
+  pay`, `channel keep`), where the exit's view says 100 sat or more were
+  paid since `tokens_from`, the client asks for their tokens **in a request
+  of its own**, on the balance the exit has, which is paid already (payd
+  takes that, as for a payment taken before the request). Not with the
+  payment itself, as above: then a refusal of the tokens would refuse the
+  payment, and a request sent again whose tokens were given is answered
+  with them and takes no payment. That balance is never more than the
+  payer signed over, and is one it signed: asking for tokens gives the exit
+  no signature it did not have. The close carries the tokens for what is
+  left, with the balance the exit has, where the payer signed it; refused,
+  for any reason, the close is sent again without.
+  - One entry for the channel in `reports`, under its report key, made
+    with its first tokens: each batch adds its tokens, and the
+    certificates they were checked with (`certificates`: a channel may
+    last past a period's end). `asked`, `from` and `balance` are the batch
+    it waits for, sent again as it was, first, where its answer was lost.
+    A batch is kept only where the entry is still what the run read (the
+    file's lock), so two runs at once never undo each other's; an answer
+    is unblinded only against the batch it answers.
+  - A batch is dropped only on a refusal that says it was not given (4xx,
+    not 429): payd keeps a new batch before it signs and reads it back,
+    so a fault of its own (5xx), or no answer, keeps it to ask again. It
+    answers a batch asked again whatever the channel is: one still waiting
+    at the close is asked again once the close is asked for.
+  - The certificate a batch was given with serves the next while the
+    terms name its keys: the relays are read once for a channel, with
+    `--relays` as `buy`'s (on `channel pay`, `keep` and `close`). Where no
+    relay answered, a run reads them again 10 minutes later at the
+    soonest, so that `channel keep` does not wait on them with each
+    payment.
+  - Without tokens, by the exit's doing (no `tokens_from` and terms that
+    name no token keys, keys not those on the relays, a certificate no
+    relay that answered has, tokens that do not check): said, kept with
+    why, and nothing more is asked for that channel. Where it may be this
+    node's doing (no relay answered, another period, terms not read, no
+    `tokens_from` though the terms name keys), a later payment asks again.
+    A channel is one purchase in `find`'s count: one the exit stopped
+    giving tokens counts as without, though those it was given are kept
+    and can report.
 
 ### What the client keeps
 

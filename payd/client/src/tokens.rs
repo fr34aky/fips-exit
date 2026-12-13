@@ -114,11 +114,15 @@ pub fn among(events: &[Value], exit: &[u8; 32], period: u64, keys: Option<&str>)
 /// `period`, as `find` asks for every advert: no relay learns which exit
 /// this node is about to buy from, as one asked for one author's would.
 /// All at once, within [`find::WAIT`]; what they gave, not yet checked,
-/// why those that gave nothing gave nothing, and how many answered.
-pub fn certificates(asking: &[(&Relay, Vec<SocketAddr>)], period: u64) -> (Vec<Value>, Vec<String>, usize) {
-    #[cfg(test)]
-    if let Some(given) = tests::GIVEN.with(|given| given.borrow().clone()) {
-        return (given, Vec::new(), 1);
+/// why those that gave nothing gave nothing, and how many answered. In a
+/// test, what every relay gives is `given` (`Around::certificates`).
+pub fn certificates(
+    asking: &[(&Relay, Vec<SocketAddr>)],
+    period: u64,
+    given: Option<&[Value]>,
+) -> (Vec<Value>, Vec<String>, usize) {
+    if let Some(given) = given {
+        return (given.to_vec(), Vec::new(), 1);
     }
     let tls = match find::tls_config() {
         Ok(tls) => tls,
@@ -164,10 +168,23 @@ pub fn certificates(asking: &[(&Relay, Vec<SocketAddr>)], period: u64) -> (Vec<V
 /// what the order carries as its `tokens`. None where the price is given
 /// no tokens.
 pub fn asking(sat: u64, exit: &[u8; 32], found: &Found, now: u64) -> Option<(Value, Value)> {
-    let denominations = tokens::split(sat);
-    if denominations.is_empty() {
-        return None;
-    }
+    let (secret, report) = report_key();
+    let entry = json!({
+        "at": now,
+        "sat": sat,
+        "key": tokens::hex(&secret),
+        "report": tokens::hex(&report),
+        "keys": found.certificate.key_set(),
+        "asked": blinded(sat, exit, &report, found)?,
+        "certificate": found.event,
+        "sent": null,
+    });
+    let sent = asked_again(&entry)?;
+    Some((entry, sent))
+}
+
+/// A new report key: its secret, and itself.
+fn report_key() -> ([u8; 32], [u8; 32]) {
     let secp = secp256k1::Secp256k1::new();
     // A secret secp256k1 takes: all but once in some 2^128 draws.
     let keypair = loop {
@@ -175,14 +192,24 @@ pub fn asking(sat: u64, exit: &[u8; 32], found: &Found, now: u64) -> Option<(Val
             break keypair;
         }
     };
-    let report = keypair.x_only_public_key().0.serialize();
+    (keypair.secret_bytes(), keypair.x_only_public_key().0.serialize())
+}
+
+/// A message blinded for each token of `sat` at `exit`, for the report key
+/// `report`, with the key of its denomination in `found`: what is kept of
+/// each. None where `sat` is given no tokens.
+fn blinded(sat: u64, exit: &[u8; 32], report: &[u8; 32], found: &Found) -> Option<Vec<Value>> {
+    let denominations = tokens::split(sat);
+    if denominations.is_empty() {
+        return None;
+    }
     let mut asked = Vec::with_capacity(denominations.len());
     for denomination in denominations {
         let at = tokens::DENOMINATIONS.iter().position(|sat| *sat == denomination)?;
         let der = found.certificate.keys.get(at)?;
         let key = tokens::read_key(der)?;
         let nonce = tokens::random();
-        let blinded = tokens::blind(&key, &tokens::message(exit, &report, &nonce))?;
+        let blinded = tokens::blind(&key, &tokens::message(exit, report, &nonce))?;
         asked.push(json!({
             "key": tokens::hex(&tokens::key_id(der)),
             "nonce": tokens::hex(&nonce),
@@ -190,19 +217,64 @@ pub fn asking(sat: u64, exit: &[u8; 32], found: &Found, now: u64) -> Option<(Val
             "secret": tokens::base64(&blinded.secret),
         }));
     }
-    let keys = found.certificate.key_set();
-    let entry = json!({
-        "at": now,
-        "sat": sat,
-        "key": tokens::hex(&keypair.secret_bytes()),
-        "report": tokens::hex(&report),
-        "keys": keys,
-        "asked": asked,
-        "certificate": found.event,
-        "sent": null,
-    });
-    let sent = asked_again(&entry)?;
-    Some((entry, sent))
+    Some(asked)
+}
+
+/// A payment channel is given tokens for this many sat or more that it paid
+/// since its last ones, or for what is left at its close (payd's
+/// `CHANNEL_STEP`, docs/reputation.md, *Payment channels*).
+pub const CHANNEL_STEP: u64 = 100;
+
+/// Ask, in the kept `entry` of a payment channel (`{"channel": <id>}` where
+/// it is new), for the tokens of what the channel paid from `from` sat to
+/// `balance`, with the exit's certificate `found`, at `now`. Under the
+/// channel's one report key, made with its first tokens. The entry waits
+/// for them then; what the request carries as its `tokens`. None where
+/// that is given no tokens.
+pub fn channel_asking(
+    entry: &mut Value,
+    exit: &[u8; 32],
+    found: &Found,
+    from: u64,
+    balance: u64,
+    now: u64,
+) -> Option<Value> {
+    let kept = (|| Some((unhex(entry["key"].as_str()?)?, unhex(entry["report"].as_str()?)?)))();
+    let (secret, report): ([u8; 32], [u8; 32]) = kept.unwrap_or_else(report_key);
+    let asked = blinded(balance.checked_sub(from)?, exit, &report, found)?;
+    if !entry["at"].is_u64() {
+        entry["at"] = json!(now);
+        entry["sent"] = Value::Null;
+    }
+    entry["sat"] = json!(balance);
+    entry["key"] = json!(tokens::hex(&secret));
+    entry["report"] = json!(tokens::hex(&report));
+    entry["keys"] = json!(found.certificate.key_set());
+    entry["asked"] = Value::Array(asked);
+    entry["from"] = json!(from);
+    entry["balance"] = json!(balance);
+    entry["certificate"] = found.event.clone();
+    channel_asked_again(entry)
+}
+
+/// What a channel's request carries as its `tokens` for what the kept
+/// `entry` waits for: the same messages, from the same balance, as the
+/// exit answers those with what it signed for them. None where it waits
+/// for none.
+pub fn channel_asked_again(entry: &Value) -> Option<Value> {
+    let mut sent = asked_again(entry)?;
+    sent["from"] = json!(entry["from"].as_u64()?);
+    Some(sent)
+}
+
+/// The certificates the kept `entry` was given tokens with: a channel's
+/// may be of more than one key set, where it lasted past a period's end.
+pub fn certificates_of(entry: &Value) -> Vec<Value> {
+    let mut all = entry["certificates"].as_array().cloned().unwrap_or_default();
+    if entry["certificate"].is_object() && !all.contains(&entry["certificate"]) {
+        all.push(entry["certificate"].clone());
+    }
+    all
 }
 
 /// What an order carries as its `tokens` for the kept `entry`: the blinded
@@ -263,14 +335,20 @@ pub fn given(entry: &mut Value, signatures: Option<&Value>, exit: &[u8; 32]) -> 
         Some(signatures) => checked(entry, signatures, exit).ok_or("the exit's tokens did not check"),
     };
     entry["asked"] = json!([]);
+    // A channel's are added to those it was given before.
+    let mut had = entry["tokens"].as_array().cloned().unwrap_or_default();
     match checked {
         Ok((tokens, sat)) => {
             let count = tokens.len();
-            entry["tokens"] = Value::Array(tokens);
+            had.extend(tokens);
+            entry["tokens"] = Value::Array(had);
+            if entry["channel"].is_string() {
+                entry["certificates"] = Value::Array(certificates_of(entry));
+            }
             Given::Tokens(count, sat)
         }
         Err(why) => {
-            entry["tokens"] = json!([]);
+            entry["tokens"] = Value::Array(had);
             entry["why"] = json!(why);
             entry["by_exit"] = json!(true);
             Given::Unchecked
@@ -317,7 +395,8 @@ fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
 /// Of the purchases kept for an exit that were paid in the 90 days before
 /// `now`, how many were given tokens and how many not, by the exit's doing:
 /// those that still wait for theirs count as neither, and so do those
-/// without where that may be this node's doing.
+/// without where that may be this node's doing. A channel is one purchase,
+/// and one without where any of its tokens did not check.
 pub fn counted(entries: &[Value], now: u64) -> (usize, usize) {
     let since = now.saturating_sub(crate::kept::REPORTS_KEPT);
     let (mut given, mut none) = (0, 0);
@@ -325,9 +404,9 @@ pub fn counted(entries: &[Value], now: u64) -> (usize, usize) {
         if entry["at"].as_u64().is_none_or(|at| at < since) {
             continue;
         }
-        match entry["tokens"].as_array() {
-            Some(tokens) if !tokens.is_empty() => given += 1,
-            Some(_) if entry["by_exit"] == true => none += 1,
+        match (entry["by_exit"] == true, entry["tokens"].as_array()) {
+            (true, _) => none += 1,
+            (false, Some(tokens)) if !tokens.is_empty() => given += 1,
             _ => {}
         }
     }

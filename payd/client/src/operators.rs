@@ -589,6 +589,7 @@ mod tests {
             pace: None,
             client_config: "/nonexistent/client.conf",
             lan: &|_| Ok(Vec::new()),
+            certificates: None,
         });
         (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
@@ -667,6 +668,7 @@ mod tests {
                     pace: None,
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(Vec::new()),
+                    certificates: None,
                 },
             );
             let err = String::from_utf8(err).unwrap();

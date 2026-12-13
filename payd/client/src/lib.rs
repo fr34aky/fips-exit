@@ -102,6 +102,7 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
             --add                      add it to the package whose key is kept (or given), not a new one
             --mint <url>               the mint to ask for the invoice or the address
             --no-wait                  do not wait for the payment: `order` says what became of it
+            --relays \"<url> ...\"       where the exit's certificate of its token keys is read (as find's)
   order   <exit> [<order>] [--wait]  what became of an order (the last one made here, if none is named)
   key     <exit>                     the key of the package bought here, as it is kept
   key     <exit> --new [<order>]     ask the exit for a new key: the one before opens nothing any more
@@ -330,6 +331,7 @@ impl Asked {
                     "--no-wait",
                     "--key-file",
                     "--package",
+                    "--relays",
                 ];
                 self.takes(&flags, 1, 1)?;
                 let ways = ["--token-file", "--invoice", "--onchain"].into_iter().filter(|way| self.has(way)).count();
@@ -483,6 +485,8 @@ mod channel;
 pub mod find;
 #[cfg(feature = "find")]
 pub mod operators;
+#[cfg(feature = "find")]
+pub mod tokens;
 
 /// Run what `args` ask for (without the program's own name). How it ended.
 pub fn run(args: &[String], around: &mut Around) -> u8 {
@@ -623,6 +627,26 @@ fn reach(npub: &str, asked: &Asked, around: &mut Around) -> Result<Exit, Stop> {
     };
     Ok(Exit { host: format!("{npub}.fips:{port}"), npub, at })
 }
+
+/// What a purchase asks of tokens (docs/reputation.md, *At purchase*).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(feature = "find"), allow(dead_code))]
+enum Plan {
+    /// Blinded messages, kept under this report key before they are sent.
+    Asking(String),
+    /// A token sent before: what was kept of it then, waiting or not.
+    Again,
+    /// None, and why: kept so once the purchase is made.
+    Without(String),
+    /// None, and nothing kept: a build that reads no relays, or one that
+    /// could not keep what unblinds them.
+    Unasked,
+}
+
+/// Where a purchase this run waited for is paid and its tokens are not
+/// signed yet, the order is asked about again this many times.
+#[cfg(feature = "find")]
+const TOKEN_LOOKS: usize = 3;
 
 /// One run: an exit, what was asked, and what is kept.
 struct Run {
@@ -883,19 +907,220 @@ impl Run {
         if !self.json() {
             say!(around, "{} for {price} sat, at {}", offer_shown(offer), self.exit.npub);
         }
+        let plan = self.plan(around, &terms, price, token.as_deref(), &mut order)?;
         match token {
             Some(token) => {
                 order["token"] = json!(token);
-                self.buy_with_token(around, &order)
+                let ended = self.buy_with_token(around, &order, &plan, price);
+                if let (Plan::Asking(report), Err(Stop::Failed(_))) = (&plan, &ended) {
+                    self.forget_report(report);
+                }
+                ended
             }
-            None => self.buy_by_order(around, &order, price),
+            None => self.buy_by_order(around, &order, price, &plan),
         }
+    }
+
+    /// What this purchase asks of tokens (docs/reputation.md, *At
+    /// purchase*), with the order it is to send as `order`: where the exit's
+    /// terms name the key set of its certificate on the relays, blinded
+    /// messages for its price, kept before they are sent. A token sent
+    /// before sends what it sent then, or none where that was answered.
+    #[cfg(feature = "find")]
+    fn plan(
+        &self,
+        around: &mut Around,
+        terms: &Value,
+        price: u64,
+        token: Option<&str>,
+        order: &mut Value,
+    ) -> Result<Plan, Stop> {
+        let relays = find::relays_asked(&self.asked)?;
+        let now = now();
+        if let Some(id) = token.map(tokens::token_id)
+            && let Some(kept) = self.kept.reports(&self.exit.npub).into_iter().find(|kept| kept["token"] == id)
+        {
+            if let Some(sent) = tokens::asked_again(&kept) {
+                order["tokens"] = sent;
+            }
+            return Ok(Plan::Again);
+        }
+        let named = tokens::named(terms);
+        if let Some((period, _)) = &named
+            && !tokens::current(*period, now)
+        {
+            return Ok(self.without(around, "the exit's terms name token keys of another period"));
+        }
+        let period = named.as_ref().map_or_else(|| fips_exit_proto::tokens::period_of(now), |(period, _)| *period);
+        if !self.json() {
+            say!(around, "reading the exit's token keys on the relays ...");
+        }
+        let (asking, mut failed) = find::reachable(&relays, around);
+        let (events, more) = tokens::certificates(&asking, period);
+        failed.extend(more.into_iter().map(|why| (String::new(), why)));
+        let exit = self.exit_key();
+        let entry = match tokens::among(&events, &exit, period, named.as_ref().map(|(_, keys)| keys.as_str())) {
+            tokens::Certified::Same(found) => tokens::asking(price, &exit, &found, now),
+            tokens::Certified::Other => {
+                return Ok(self.without(around, "the exit's token keys are not those on the relays"));
+            }
+            tokens::Certified::Nothing if named.is_none() => {
+                return Ok(self.without(around, "the exit gives no tokens"));
+            }
+            tokens::Certified::Nothing => {
+                let why = "no relay has the exit's certificate of its token keys";
+                let said = match failed.first() {
+                    Some((url, first)) => {
+                        let url = if url.is_empty() { String::new() } else { format!("{}: ", plain(url, 80)) };
+                        format!(
+                            " ({} of {} relays gave nothing; {url}{})",
+                            failed.len(),
+                            relays.len(),
+                            plain(first, 120)
+                        )
+                    }
+                    None => String::new(),
+                };
+                note!(around, "fips-exit-pay: {why}{said}: it is bought without tokens");
+                return Ok(Plan::Without(why.into()));
+            }
+        };
+        let Some((mut entry, sent)) = entry else { return Ok(self.without(around, "its price is given no tokens")) };
+        let report = entry["report"].as_str().unwrap_or_default().to_string();
+        if let Some(id) = token.map(tokens::token_id) {
+            entry["token"] = json!(id);
+        }
+        // What unblinds the signatures is kept before they are asked for,
+        // or they are not asked for.
+        match self.kept.change_reports(&self.exit.npub, now, |reports| reports.push(entry)) {
+            Ok(()) => {
+                order["tokens"] = sent;
+                Ok(Plan::Asking(report))
+            }
+            Err(why) => {
+                note!(around, "fips-exit-pay: no tokens are asked for: what unblinds them cannot be kept ({why})");
+                Ok(Plan::Unasked)
+            }
+        }
+    }
+
+    #[cfg(not(feature = "find"))]
+    fn plan(&self, _: &mut Around, _: &Value, _: u64, _: Option<&str>, _: &mut Value) -> Result<Plan, Stop> {
+        Ok(Plan::Unasked)
+    }
+
+    /// A purchase that is made without tokens, `why`: said, and kept so
+    /// once it is made.
+    #[cfg(feature = "find")]
+    fn without(&self, around: &mut Around, why: &str) -> Plan {
+        note!(around, "fips-exit-pay: {why}: it is bought without tokens, and a problem with it cannot be reported");
+        Plan::Without(why.into())
+    }
+
+    /// The exit's key, which [`reach`] read from its npub.
+    #[cfg(feature = "find")]
+    fn exit_key(&self) -> [u8; 32] {
+        identity::npub_key(&self.exit.npub).unwrap_or_default()
+    }
+
+    /// What was kept for a purchase under the report key `report`, dropped:
+    /// the purchase was not made.
+    fn forget_report(&self, report: &str) {
+        let _ =
+            self.kept.change_reports(&self.exit.npub, now(), |reports| reports.retain(|kept| kept["report"] != report));
+    }
+
+    /// What `answer`, which says the purchase is paid, gives to report with:
+    /// the purchase kept under `by` (its token's id, or its order) is now of
+    /// `package`, and its tokens, where they came, are checked. Where they
+    /// are not signed yet and this run `waited` for the payment, the order
+    /// `order` is asked about again, a few times.
+    #[cfg(feature = "find")]
+    fn tokens_came(
+        &self,
+        around: &mut Around,
+        by: (&str, &str),
+        order: &str,
+        package: &str,
+        answer: &Value,
+        waited: bool,
+    ) {
+        let (field, id) = by;
+        let exit = self.exit_key();
+        let mut answer = answer.clone();
+        let mut looks = 0;
+        loop {
+            let kept = self.kept.reports(&self.exit.npub);
+            let Some(entry) = kept.iter().rev().find(|kept| kept[field] == id) else { return };
+            if !tokens::waits(entry) && entry["package"] == package && entry["order"] == order {
+                return;
+            }
+            let given = self.kept.change_reports(&self.exit.npub, now(), |reports| {
+                let entry = reports.iter_mut().rev().find(|kept| kept[field] == id)?;
+                if show::is_order_id(order) {
+                    entry["order"] = json!(order);
+                }
+                if show::is_package_id(package) {
+                    entry["package"] = json!(package);
+                }
+                let given = tokens::given(entry, answer.get("tokens"), &exit);
+                Some((given, entry["why"].as_str().unwrap_or_default().to_string()))
+            });
+            match given {
+                Ok(Some((tokens::Given::NotYet, _))) if waited && looks < TOKEN_LOOKS && show::is_order_id(order) => {
+                    looks += 1;
+                    std::thread::sleep(self.pace(around, PACE));
+                    match ask(&self.exit, "GET", &format!("/v1/orders/{order}"), None, QUESTION) {
+                        Ok(asked) if asked.status == 200 => answer = asked.body,
+                        _ => looks = TOKEN_LOOKS,
+                    }
+                }
+                Ok(Some((tokens::Given::Tokens(count, sat), _))) => {
+                    if !self.json() {
+                        let tokens = if count == 1 { "1 token".to_string() } else { format!("{count} tokens") };
+                        say!(around, "given {tokens}, for {sat} sat: kept here, to report a problem with this exit");
+                    }
+                    return;
+                }
+                Ok(Some((tokens::Given::Unchecked, why))) => {
+                    note!(around, "fips-exit-pay: {}: this purchase counts as one without tokens", plain(&why, 120));
+                    return;
+                }
+                Ok(Some((tokens::Given::NotYet, _))) => {
+                    note!(
+                        around,
+                        "fips-exit-pay: its tokens are not signed yet: `fips-exit-pay order {} {order}` asks for them again",
+                        self.exit.npub
+                    );
+                    return;
+                }
+                Ok(_) => return,
+                Err(why) => {
+                    note!(around, "fips-exit-pay: what this purchase was given to report with is not kept ({why})");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// What a purchase `plan` says once it is made, as `by` (its token's id,
+    /// or its order) names it: one without tokens is kept so, once.
+    #[cfg(feature = "find")]
+    fn made_without(&self, plan: &Plan, by: (&str, &str), price: u64) {
+        let Plan::Without(why) = plan else { return };
+        let (field, id) = by;
+        if self.kept.reports(&self.exit.npub).iter().any(|kept| kept[field] == id) {
+            return;
+        }
+        let mut entry = tokens::without(price, now(), why);
+        entry[field] = json!(id);
+        let _ = self.kept.change_reports(&self.exit.npub, now(), |reports| reports.push(entry));
     }
 
     /// Send the token. The same token is the same purchase, however often
     /// it is sent: so where the answer is lost, or the exit does not know
     /// yet, it is sent again.
-    fn buy_with_token(&self, around: &mut Around, order: &Value) -> Result<u8, Stop> {
+    fn buy_with_token(&self, around: &mut Around, order: &Value, plan: &Plan, price: u64) -> Result<u8, Stop> {
         let mut why = String::new();
         for attempt in 0..TRIES {
             if attempt > 0 {
@@ -913,7 +1138,7 @@ impl Run {
                 }
             };
             if answer.status == 200 {
-                return self.bought_with_token(around, &answer.body);
+                return self.bought_with_token(around, &answer.body, order, plan, price);
             }
             if !["not-yet", "try-again", "under-way"].contains(&answer.body["code"].as_str().unwrap_or_default()) {
                 return Err(Stop::Failed(refusal(&answer)));
@@ -926,7 +1151,14 @@ impl Run {
         )))
     }
 
-    fn bought_with_token(&self, around: &mut Around, bought: &Value) -> Result<u8, Stop> {
+    fn bought_with_token(
+        &self,
+        around: &mut Around,
+        bought: &Value,
+        order: &Value,
+        plan: &Plan,
+        price: u64,
+    ) -> Result<u8, Stop> {
         if self.json() {
             self.line(around, bought);
         }
@@ -955,12 +1187,43 @@ impl Run {
         if let Some(key) = bought["key"].as_str().filter(|key| show::is_key(key) && show::is_package_id(&id)) {
             self.key_shown(around, &id, key);
         }
+        #[cfg(feature = "find")]
+        {
+            let token = tokens::token_id(order["token"].as_str().unwrap_or_default());
+            let made = text(bought, "order", 20);
+            self.made_without(plan, ("token", &token), price);
+            if !matches!(plan, Plan::Unasked) {
+                self.tokens_came(around, ("token", &token), &made, &id, bought, false);
+            }
+        }
+        #[cfg(not(feature = "find"))]
+        let _ = (order, plan, price);
         Ok(DONE)
     }
 
     /// Ask for an invoice or an address, show it, and wait for what is
     /// paid.
-    fn buy_by_order(&self, around: &mut Around, asked: &Value, price: u64) -> Result<u8, Stop> {
+    fn buy_by_order(&self, around: &mut Around, asked: &Value, price: u64, plan: &Plan) -> Result<u8, Stop> {
+        let made = self.order_made(around, asked, price, plan);
+        if let (Plan::Asking(report), Err(_)) = (plan, &made) {
+            self.forget_report(report);
+        }
+        let order = made?;
+        let id = text(&order, "order", 20);
+        let method = order["method"].as_str().unwrap_or_default().to_string();
+        self.shown_to_pay(around, &order);
+        if self.asked.has("--no-wait") {
+            if !self.json() {
+                say!(around, "what became of it: fips-exit-pay order {}", self.exit.npub);
+            }
+            return Ok(DONE);
+        }
+        self.wait(around, &id, &method, order["expires"].as_u64())
+    }
+
+    /// Ask for an invoice or an address, and keep the order it made, as
+    /// `plan` has it: what it asks of tokens, under the order's name.
+    fn order_made(&self, around: &mut Around, asked: &Value, price: u64, plan: &Plan) -> Result<Value, Stop> {
         let mut why = String::new();
         let mut made = None;
         for attempt in 0..TRIES {
@@ -998,14 +1261,23 @@ impl Run {
         if let Err(why) = self.kept.keep_order(&self.exit.npub, &id, made, now()) {
             note!(around, "fips-exit-pay: the order is not written down ({why}): its name is {id}");
         }
-        self.shown_to_pay(around, &order);
-        if self.asked.has("--no-wait") {
-            if !self.json() {
-                say!(around, "what became of it: fips-exit-pay order {}", self.exit.npub);
+        #[cfg(feature = "find")]
+        match plan {
+            Plan::Asking(report) => {
+                let named = self.kept.change_reports(&self.exit.npub, now(), |reports| {
+                    if let Some(kept) = reports.iter_mut().find(|kept| kept["report"] == report.as_str()) {
+                        kept["order"] = json!(id);
+                    }
+                });
+                if let Err(why) = named {
+                    note!(around, "fips-exit-pay: the order is not written beside its tokens ({why})");
+                }
             }
-            return Ok(DONE);
+            _ => self.made_without(plan, ("order", &id), price),
         }
-        self.wait(around, &id, &method, order["expires"].as_u64())
+        #[cfg(not(feature = "find"))]
+        let _ = plan;
+        Ok(order)
     }
 
     /// Show what is to be paid for `order`, which [`to_pay`] has read.
@@ -1145,6 +1417,9 @@ impl Run {
                 );
             }
         }
+        // Its tokens, where it asked for them: signed once it is paid.
+        #[cfg(feature = "find")]
+        self.tokens_came(around, ("order", &id), &id, &package, order, waited);
         if added || !show::is_order_id(&id) || !show::is_package_id(&package) {
             return Ok(DONE);
         }
@@ -1909,6 +2184,172 @@ mod tests {
         let unread = b"HTTP/1.1 413 Payload Too Large\r\ncontent-type: text/plain\r\n\r\ntoo long\n".to_vec();
         let (ended, _, err, asked) = against(&line, vec![ok(&terms_of(NPUB, "x")), unread], &state);
         assert!(ended == FAILED && asked.len() == 2 && err.contains("refused, with 413"), "{err}");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// An exit whose key is known, as the tests' relays have its
+    /// certificate; and its terms, naming the key set of `period`.
+    #[cfg(feature = "find")]
+    fn exit_with_tokens(period: u64) -> (String, Value) {
+        let npub = find::npub_of(&tokens::tests::key_of(7));
+        let mut terms = terms_of(&npub, "x");
+        terms["tokens"] = json!({ "period": period, "keys": tokens::tests::certificate(period).key_set() });
+        (npub, terms)
+    }
+
+    #[cfg(feature = "find")]
+    fn reports_at(state: &std::path::Path, npub: &str) -> Vec<Value> {
+        Kept::at(state.to_str(), &|_| None).reports(npub)
+    }
+
+    #[cfg(feature = "find")]
+    #[test]
+    fn a_purchase_by_invoice_asks_for_tokens_and_has_them_once_paid() {
+        let state = scratch("tokens-invoice");
+        let period = fips_exit_proto::tokens::period_of(now());
+        let (npub, terms) = exit_with_tokens(period);
+        // Among others' certificates, and its own of another period.
+        let relays = vec![
+            tokens::tests::certificate_event(8, period),
+            tokens::tests::certificate_event(7, period + 1),
+            tokens::tests::certificate_event(7, period),
+        ];
+        let created = |body: &Value| http::testing::json("201 Created", &body.to_string());
+        let mut unsigned = paid_order();
+        unsigned["tokens"] = Value::Null;
+        let key = json!({ "package": { "id": PACKAGE }, "key": "ab".repeat(32) });
+        let answers =
+            [vec![ok(&terms), created(&waiting(RIGHT, 1500))], vec![ok(&unsigned); 1 + TOKEN_LOOKS], vec![ok(&key)]]
+                .concat();
+        let line = format!("buy {npub} 1gb --invoice");
+        let (ended, out, err, asked) = tokens::tests::relays_giving(relays, || against(&line, answers, &state));
+        assert_eq!((ended, asked.len()), (DONE, 7), "{out}{err}");
+        assert!(out.contains("reading the exit's token keys on the relays"), "{out}");
+        assert!(
+            err.contains("its tokens are not signed yet") && err.contains(&format!("order {npub} {ORDER}")),
+            "{err}"
+        );
+        // Kept before the order was sent, and sent with it.
+        let kept = reports_at(&state, &npub);
+        assert_eq!(kept.len(), 1);
+        let entry = &kept[0];
+        assert_eq!((&entry["order"], &entry["package"], &entry["sat"]), (&json!(ORDER), &json!(PACKAGE), &json!(1500)));
+        let blinded = tokens::asked_again(entry).unwrap()["blinded"].as_array().unwrap().clone();
+        assert_eq!(blinded.len(), 6);
+        let body: Value = serde_json::from_str(asked[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["tokens"], json!({ "keys": tokens::tests::certificate(period).key_set(), "blinded": blinded }));
+        // Asked about later, the order has its signatures.
+        let mut signed = paid_order();
+        signed["tokens"] = tokens::tests::signatures_for(entry);
+        let line = format!("order {npub} {ORDER}");
+        let (ended, out, err, _) = against(&line, vec![ok(&terms), ok(&signed)], &state);
+        assert_eq!(ended, DONE, "{err}");
+        assert!(out.contains("given 6 tokens, for 1500 sat: kept here"), "{out}");
+        let kept = reports_at(&state, &npub);
+        assert!(!tokens::waits(&kept[0]) && kept[0]["tokens"].as_array().unwrap().len() == 6, "{}", kept[0]);
+        assert_eq!(tokens::counted(&kept), (1, 0));
+        // And asked about again, nothing more.
+        let (ended, out, _, _) = against(&line, vec![ok(&terms), ok(&signed)], &state);
+        assert!(ended == DONE && !out.contains("given"), "{out}");
+        assert_eq!(reports_at(&state, &npub), kept);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[cfg(feature = "find")]
+    #[test]
+    fn a_token_sent_again_sends_what_it_sent_the_first_time() {
+        let state = scratch("tokens-again");
+        let period = fips_exit_proto::tokens::period_of(now());
+        let (npub, terms) = exit_with_tokens(period);
+        let relays = || vec![tokens::tests::certificate_event(7, period)];
+        let not_yet =
+            http::testing::json("503 Service Unavailable", "{\"error\":\"Not known yet.\",\"code\":\"not-yet\"}");
+        let line = format!("buy {npub} 1gb --token-file -");
+        let answers = [vec![ok(&terms)], vec![not_yet; TRIES]].concat();
+        let (ended, _, _, first) = tokens::tests::relays_giving(relays(), || against(&line, answers, &state));
+        assert_eq!(ended, WAITING);
+        let kept = reports_at(&state, &npub);
+        assert_eq!((kept.len(), &kept[0]["token"]), (1, &json!(tokens::token_id("cashuBtoken"))));
+        let sent = tokens::asked_again(&kept[0]).unwrap();
+        let carries = |request: &str| {
+            let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            body.get("tokens").cloned()
+        };
+        assert!(first[1..].iter().all(|request| carries(request).as_ref() == Some(&sent)), "the same, each time");
+        // Run again: the same messages, and the relays are not asked.
+        let bought = |tokens: Value| {
+            json!({ "order": ORDER, "paid_sat": 1500, "fee_sat": 0, "added": false, "again": true,
+                    "package": { "id": PACKAGE }, "key": "ab".repeat(32), "tokens": tokens })
+        };
+        let signatures = tokens::tests::signatures_for(&kept[0]);
+        let answers = vec![ok(&terms), ok(&bought(signatures.clone()))];
+        let (ended, out, err, again) = tokens::tests::relays_giving(Vec::new(), || against(&line, answers, &state));
+        assert_eq!(ended, DONE, "{err}");
+        assert_eq!(carries(&again[1]), Some(sent));
+        assert!(
+            !out.contains("reading the exit's token keys") && out.contains("given 6 tokens, for 1500 sat"),
+            "{out}"
+        );
+        assert_eq!(reports_at(&state, &npub)[0]["package"], PACKAGE);
+        // And once more: had, they are not asked for, nor checked again.
+        let answers = vec![ok(&terms), ok(&bought(signatures))];
+        let (ended, out, _, more) = against(&line, answers, &state);
+        assert!(ended == DONE && carries(&more[1]).is_none() && !out.contains("given"), "{out}");
+        assert_eq!(tokens::counted(&reports_at(&state, &npub)), (1, 0));
+        // A token refused keeps nothing of what it asked for.
+        let file = state.join("other");
+        std::fs::write(&file, "cashuBother").unwrap();
+        let used = http::testing::json("409 Conflict", "{\"error\":\"This token was spent.\",\"code\":\"used\"}");
+        let line = format!("buy {npub} 1gb --token-file {}", file.display());
+        let (ended, _, _, refused) =
+            tokens::tests::relays_giving(relays(), || against(&line, vec![ok(&terms), used], &state));
+        assert!(ended == FAILED && carries(&refused[1]).is_some());
+        assert_eq!(reports_at(&state, &npub).len(), 1);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[cfg(feature = "find")]
+    #[test]
+    fn a_purchase_without_tokens_is_said_and_kept_so() {
+        let state = scratch("tokens-without");
+        let period = fips_exit_proto::tokens::period_of(now());
+        let (npub, with) = exit_with_tokens(period);
+        let mut other_keys = with.clone();
+        other_keys["tokens"]["keys"] = json!("ab".repeat(32));
+        let mut none = with.clone();
+        none.as_object_mut().unwrap().remove("tokens");
+        let mut old = with.clone();
+        old["tokens"]["period"] = json!(period - 2);
+        let certificate = || vec![tokens::tests::certificate_event(7, period)];
+        let bought = json!({ "order": ORDER, "paid_sat": 1500, "fee_sat": 0, "added": false, "again": false,
+                             "package": { "id": PACKAGE }, "key": "ab".repeat(32) });
+        for (n, (terms, relays, why)) in [
+            (&with, vec![], "no relay has the exit's certificate of its token keys"),
+            (&other_keys, certificate(), "the exit's token keys are not those on the relays"),
+            (&none, certificate(), "the exit's token keys are not those on the relays"),
+            (&none, vec![], "the exit gives no tokens"),
+            (&old, certificate(), "the exit's terms name token keys of another period"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = state.join(format!("token-{n}"));
+            std::fs::create_dir_all(&state).unwrap();
+            std::fs::write(&file, format!("cashuBtoken{n}")).unwrap();
+            let line = format!("buy {npub} 1gb --token-file {}", file.display());
+            let (ended, _, err, asked) =
+                tokens::tests::relays_giving(relays, || against(&line, vec![ok(terms), ok(&bought)], &state));
+            assert_eq!(ended, DONE, "{why}: {err}");
+            assert!(err.contains(why) && err.contains("without tokens"), "{why}: {err}");
+            assert!(!asked[1].contains("\"tokens\""), "{why}: none asked for");
+            let kept = reports_at(&state, &npub);
+            let entry = kept.iter().find(|kept| kept["token"] == tokens::token_id(&format!("cashuBtoken{n}"))).unwrap();
+            assert_eq!(
+                (&entry["tokens"], &entry["why"], &entry["package"]),
+                (&json!([]), &json!(why), &json!(PACKAGE))
+            );
+        }
+        assert_eq!(tokens::counted(&reports_at(&state, &npub)), (0, 5));
         let _ = std::fs::remove_dir_all(&state);
     }
 

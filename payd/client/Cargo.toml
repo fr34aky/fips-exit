@@ -25,7 +25,9 @@ channels = ["dep:fips-exit-channel", "dep:cashu", "dep:ureq", "dep:serde"]
 # advert's signature. Built without it (`--no-default-features`), for a
 # router whose target the TLS stack does not build for, an exit is named by
 # its npub, found on another device.
-find = ["dep:tungstenite", "dep:rustls", "dep:webpki-roots", "dep:secp256k1", "dep:mdns-sd"]
+# The same reads the certificate of an exit's token keys at a purchase, and
+# blinds the tokens it is given (docs/reputation.md, *At purchase*).
+find = ["dep:tungstenite", "dep:rustls", "dep:webpki-roots", "dep:secp256k1", "dep:mdns-sd", "fips-exit-proto/tokens"]
 
 # Few, on purpose: this runs on a node that only wants to use an exit. No
 # wallet and no runtime. It talks plain HTTP over the mesh to an exit, where

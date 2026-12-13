@@ -750,6 +750,34 @@ written before the order is sent:
   dropped. At most 100 entries. fips2go keeps the same in its shop file.
 - A purchase without tokens is noted the same way, `"tokens": []` and no
   `asked`, so that the history can say *gave no tokens*.
+- *As built* (3b, part 2), in `fips-exit-pay` (`client/src/tokens.rs`):
+  - `buy` asks its relays (`--relays`, `find`'s by default) for every
+    certificate of the period, `#t` with `since` and `until` its date, so
+    that no relay learns which exit is about to be bought from. It takes
+    the exit's certificate of the key set the terms name, where the terms
+    name the period it is (or, within a day of a boundary, the one beside
+    it, as payd takes them): keys of an older period would set the buyer
+    apart.
+  - Without tokens, said and noted with why: the exit names none (and has
+    no certificate with keys), its keys are not those on the relays (or it
+    names none while it has a certificate with keys), its terms name
+    another period, or no relay has the certificate. A build without
+    `find` reads no relays, and asks for no tokens.
+  - An entry also keeps `report` (the report key), `keys` (the key set's
+    id), `why`, and, for a purchase by token, `token`: the token's SHA-256.
+    A cashu purchase run again with the same token finds its entry by that
+    and sends what it sent the first time, or nothing once its tokens are
+    had. An entry is kept under its report key until the order is made,
+    then under its order; one whose order was refused, or whose token was,
+    is dropped.
+  - The signatures come with a cashu purchase's answer, and for an order
+    with `GET /v1/orders/<id>` once it is paid: a run that waited for the
+    payment asks three times more where they are not signed yet, and
+    `fips-exit-pay order <exit> <order>` asks again later.
+  - `find` says *gave no tokens for N of your M purchases there*, of the
+    paid purchases kept (`"tokens": {"given", "none"}` with `--json`).
+    *Gives no tokens*, of a paid exit whose certificate names none, needs
+    `find` to read certificates: later.
 
 ### The report
 

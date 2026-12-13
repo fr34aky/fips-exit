@@ -847,6 +847,24 @@ fn history_line(summary: &Summary, now: u64) -> String {
     }
 }
 
+/// Of this node's paid purchases at `npub` in the last 90 days, how many
+/// were given tokens and how many not (docs/reputation.md, *No tokens*);
+/// None where it kept none.
+fn purchases(kept: &Kept, npub: &str) -> Option<(usize, usize)> {
+    let counted = crate::tokens::counted(&kept.reports(npub));
+    (counted != (0, 0)).then_some(counted)
+}
+
+/// What is said of purchases without tokens, where there were any.
+fn tokens_line((given, none): (usize, usize)) -> Option<String> {
+    match (given, none) {
+        (_, 0) => None,
+        (0, 1) => Some("gave no tokens for your purchase there: a problem with it cannot be reported".into()),
+        (0, n) => Some(format!("gave no tokens for any of your {n} purchases there: a problem cannot be reported")),
+        (given, none) => Some(format!("gave no tokens for {none} of your {} purchases there", given + none)),
+    }
+}
+
 /// What this node's own history says of an exit, for `--json`.
 fn history_json(summary: &Summary) -> Value {
     json!({
@@ -1099,6 +1117,7 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
                 "country": advert.country, "created_at": exit.created_at, "expires": advert.expires, "terms": terms,
                 "announced_on_this_network": here.contains(&&exit.npub),
                 "history": summary.as_ref().map(history_json), "known_since": known.get(&exit.npub),
+                "tokens": purchases(&kept, &exit.npub).map(|(given, none)| json!({ "given": given, "none": none })),
                 "operator": run_by.map(|(known, current)| json!({
                     "npub": operators::key_of(&known.operator).map(|key| npub_of(&key)),
                     "name": known.list.name, "about": known.list.about,
@@ -1148,6 +1167,9 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         }
         if let Some(summary) = summary {
             say!(around, "  {}", history_line(summary, at));
+        }
+        if let Some(said) = purchases(&kept, &exit.npub).and_then(tokens_line) {
+            say!(around, "  {said}");
         }
         // Not on the day it was first listed: that says nothing yet.
         if let Some(&first) = known.get(&exit.npub).filter(|&&first| at.saturating_sub(first) >= history::DAY) {

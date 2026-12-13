@@ -7,6 +7,111 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-13
+
+The buyers' side of reports, in fips-exit: phase 3b of the [reputation of
+exits](https://github.com/fr34aky/fips-exit/blob/v0.16.0/docs/reputation.md).
+A purchase from an exit that signs tokens (one that sells, from 0.15.0)
+now asks for them, checks them and keeps them; `fips-exit-pay report`
+reports a problem with that exit, weighed by the tokens it carries and
+signed by a key of that purchase alone, and an hourly user timer sends it
+to public relays, never to the relay on the mesh. Each exit then carries
+the reports it finds there to the relay on the mesh, which takes those
+that check, so that a phone on the mesh alone can read them. Nobody is
+shown a report yet: that is 3c, in `find` and fips2go, and fips2go's own
+tokens and reports come with its next release.
+
+`fips-exit-pay` (0.11.0), the `fips-exit` script, `fips-exit-proto`
+(0.9.0) and `relay/` changed; the exit's daemon (`fips-exitd`), the
+client's (`fips-exit-client`) and the payment service (`fips-exit-payd`)
+did not, and the daemons' versions move with the release. On a Linux
+machine that buys: install 0.16.0, then, as each user who buys, `systemctl
+--user enable --now fips-exit-pay-report.timer`, which sends reports once
+they are due. A router's package is built without `find`: it reads no
+relays, so it asks for no tokens and has none to report with. On an exit:
+install 0.16.0, or update it from fips-ui (an exit whose payment service
+takes channels runs `./install.sh channels` from a checkout of `v0.16.0`
+instead, as an archive's is built without them). Nothing needs
+restarting: the next hourly run of `fips-exit advert` carries reports,
+where `ADVERT_RELAYS` names a relay on the mesh and a public one, as
+`default` does. An exit not updated carries none and sells as before. On
+a relay on the mesh: the files of `relay/` from `v0.16.0`, as [Keeping it
+up to
+date](https://github.com/fr34aky/fips-exit/blob/v0.16.0/docs/relay-on-the-mesh.md#keeping-it-up-to-date)
+says; its policy now asks strfry what it holds with `strfry scan`, so
+where strfry is not `/app/strfry` with its config found by default, set
+`RELAY_STRFRY` ([What it
+takes](https://github.com/fr34aky/fips-exit/blob/v0.16.0/docs/relay-on-the-mesh.md#what-it-takes)).
+
+### Added
+
+- Tokens at purchase: where the exit's terms name a key set, `fips-exit-pay
+  buy` asks the relays (`--relays`, or `find`'s) for every certificate of
+  the period, not for this exit's, and takes the exit's; makes a report
+  key for the purchase, splits the price into denominations and blinds one
+  message for each token; keeps what unblinds them beside the order before
+  the order is sent; and unblinds and checks the signatures when they come,
+  with a purchase by token or once an invoice or an address is paid (`order`
+  asks again later). The same token again sends the same messages. A
+  purchase without tokens says why and keeps it.
+- Tokens in payment channels: after `channel pay`, or a payment in
+  `channel keep`, where the exit says 100 sat or more were paid since the
+  channel's last tokens, and at the close for what is left. They are asked
+  for after the payment, on what the exit already holds, so a refused batch
+  never refuses a payment; a channel is one entry under one report key,
+  and its relays are read once. `channel pay`, `keep` and `close` take
+  `--relays`.
+- `fips-exit-pay report <exit> <problem>`: `unreachable`, `not-served`,
+  `broken` or `advert-wrong`, with the tokens of the newest purchase that
+  has them or of `--order` (an order or a channel), on `--day`, carrying by
+  default tokens worth the largest power of ten in the price (`--sat`
+  puts in less), signed with the purchase's report key and due at a time
+  drawn 2 to 26 hours later. Reporting the same purchase again replaces the
+  report. `report <exit>` lists what was bought there and kept, and what was
+  reported ([Reporting a problem with an
+  exit](https://github.com/fr34aky/fips-exit/blob/v0.16.0/docs/buying-from-linux.md#reporting-a-problem-with-an-exit)).
+- A name to a report: `report <exit> --name <npub>` prints the event, with
+  the report key's proof in it, for any Nostr signer, and `--publish-name
+  <file>` checks the signed one as a reader would and sends it with the
+  report. Neither takes an npub that is this machine's fips key.
+- Sending: `report --send` sends what is due, at every exit, to the public
+  relays, each purchase on a connection of its own carrying the
+  certificates its tokens are of, then the report, then the name. It never
+  sends to a relay on the mesh, which knows this node's npub, nor while the
+  whole machine goes through the exit a report is about. The user timer
+  `fips-exit-pay-report.timer` runs it every hour; `install.sh` installs it
+  and the release archives hold it.
+- `find` says *gave no tokens* of an exit whose purchases had none, and,
+  where this node's own history judged a package not served and its
+  purchase has tokens and no report yet, prints the `report` command for
+  it.
+- Reports carried to the relay on the mesh: each run of `fips-exit advert`,
+  where `ADVERT_RELAYS` names a relay on the mesh and a public one, asks the
+  public relays for the reports of the last 30 days, the certificates of
+  their exits and the names of the same days; checks them as the relay
+  does; gives each relay on the mesh what it lacks, at most 500 reports a
+  run, newest first; and says what it did in `advert.json` (`reports`)
+  ([Being
+  found](https://github.com/fr34aky/fips-exit/blob/v0.16.0/docs/being-found.md)).
+- `fips-exit-proto` 0.9.0, behind the feature `tokens`: the report and the
+  name written and read (`report::Report`, with its weight against the
+  exit's certificates, and `report::Name`, with what its proof signs),
+  random nonces and report keys, and `unserved_packages` in the history's
+  summary, held to `vectors/reports.json`.
+
+### Changed
+
+- The relay on the mesh takes buyers' reports, read as `fips-exit-proto`
+  reads them, where at least one token checks against a certificate of
+  that exit it keeps, at most 1000 report keys' reports of one exit a day;
+  and names whose proof holds and whose report it holds, three to a report.
+  It asks strfry what it holds (`strfry scan`, `RELAY_STRFRY`). Its daily
+  prune job also deletes reports past their expiration, and names whose
+  report has gone ([Running a relay on the
+  mesh](https://github.com/fr34aky/fips-exit/blob/v0.16.0/docs/relay-on-the-mesh.md)).
+- The `fips-exit` script's BIP-340 works in Jacobian coordinates: a check
+  takes about 2 ms instead of 90, held to the BIP's 15 test vectors.
+
 ## [0.15.0] - 2026-12-13
 
 The exit's side of buyers' reports. A buyer's report of a problem with an
@@ -857,7 +962,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.16.0
 [0.15.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.15.0
 [0.14.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.14.0
 [0.13.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.13.0

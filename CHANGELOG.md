@@ -7,6 +7,43 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-14
+
+The exit's age and its own figures, and what others can see of an exit in
+`find`: phases 4a, 4b and 3c of the [reputation of
+exits](https://github.com/fr34aky/fips-exit/blob/v0.17.0/docs/reputation.md).
+Each hourly run of `fips-exit advert` now has the certificates of the
+exit's token keys stamped with OpenTimestamps and sends the proofs with
+them, so that a client can count from Bitcoin's blocks how long the exit
+has been on Nostr; the advert also says the exit's uplink, where the
+operator sets `UPLINK_MBIT`, and how much of the last 30 days it was up.
+`fips-exit-pay find` shows, beside each exit it lists, the buyers' reports
+of the last 30 days and the names put to them, what its certificates say of
+its tokens, what it says of itself, and its age. fips2go shows the same
+from its next release.
+
+`fips-exit-pay` (0.12.0), the `fips-exit` script, `fips-exit-proto`
+(0.10.0) and `relay/` changed; the exit's daemon (`fips-exitd`), the
+client's (`fips-exit-client`) and the payment service (`fips-exit-payd`)
+did not, and the daemons' versions move with the release. On a relay on the
+mesh, first: the files of `relay/` from `v0.17.0`, `strfry.conf` among
+them, as [Keeping it up to
+date](https://github.com/fr34aky/fips-exit/blob/v0.17.0/docs/relay-on-the-mesh.md#keeping-it-up-to-date)
+says; until then it refuses the proofs and the older certificates its
+exits send. On an exit: install 0.17.0, or update it from fips-ui (an exit
+whose payment service takes channels runs `./install.sh channels` from a
+checkout of `v0.17.0` instead, as an archive's is built without them), and
+set `UPLINK_MBIT=` in `/etc/fips-exit/config` if its uplink is to be said
+(fips-ui 0.22.0 has the field). Nothing needs restarting: the next hourly
+run stamps the certificates, and a later one sends the proof once a block
+holds it. Update before 2027-01-02, so that the certificate of period 693,
+the current one, is stamped in time to count. On a Linux machine that
+buys: install 0.17.0. An exit not updated is listed as before, with no age
+and no figures of its own; clients before this release list an updated
+exit as before, and show none of it.
+
+### Added
+
 - `fips-exit advert` stamps the certificates of the token keys with
   OpenTimestamps (phase 4 of the reputation of exits, *Stamps*): each of
   the current period and the next goes, hashed with a nonce, to
@@ -18,9 +55,6 @@ its version, and that section becomes the release's notes
   an exit's age from these proofs: a certificate counts only where a block
   no later than a day after its period holds it, so period 693's, the
   current one, has to be stamped by 2027-01-03.
-- `fips-exit advert` sends every certificate it keeps to its relays, not
-  those of the last four periods: a client counts the exit's age from the
-  first.
 - The exit's own figures in its advert (*The exit's own figures*):
   `UPLINK_MBIT=` in the config says the uplink's speed (`["uplink",
   "100"]`), and `["up", "995"]` how much of the last 30 days the exit was
@@ -58,6 +92,12 @@ its version, and that section becomes the release's notes
   held to as well; among them a real certificate's stamp, by
   OpenTimestamps's calendars in Bitcoin block 980002, from the `.ots`
   file to its age.
+
+### Changed
+
+- `fips-exit advert` sends every certificate it keeps to its relays, not
+  those of the last four periods: a client counts the exit's age from the
+  first.
 - The relay on the mesh (`relay/`) takes the proofs of the certificates'
   stamps (kind 1040, by the certificate's author, one path to one Bitcoin
   attestation), and certificates of any period from 693 on. Its daily
@@ -1028,7 +1068,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.17.0
 [0.16.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.16.0
 [0.15.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.15.0
 [0.14.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.14.0

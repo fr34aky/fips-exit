@@ -29,6 +29,21 @@ its version, and that section becomes the release's notes
   the operator's word. `fips-exit-proto` 0.10.0 reads them, as optional
   (`Advert::uplink_mbit`, `Advert::up_permille`), and passes over one out
   of bounds rather than the advert; its vectors have the cases.
+- `fips-exit-pay find` shows what others can see of the exits it lists
+  (phases 3c and 4b of the reputation of exits): asked again of the relays
+  that answered, the reports of the paid ones of the last 30 days, checked
+  and weighed (*3 reports in 30 days, backed by 1,200 sat: 2 paid but not
+  served, 1 unreachable*) and the names put to them (*1 of them by npub1…
+  (you follow them)*, where `NOSTR_NPUB=` in `client.conf` gives your npub;
+  the follow list then read from the public relays alone); *gives no
+  tokens* or *changed its token keys in this period*, from the exit's
+  certificates; what the exit says of itself (*it says: 100 Mbit/s, up
+  99.5% of 30 days*); and its age (*on Nostr since 2026-03-14 (proven),
+  certified 9 of the 10 periods since*), from the proofs of its
+  certificates' stamps and the headers of their blocks, which mempool.space
+  and blockstream.info give and have to agree on, kept in `headers` in the
+  state directory. With `--json`: `reports`, `token_keys`, `age`,
+  `age_not_shown` and `says`.
 - `fips-exit-proto` 0.10.0, behind the feature `tokens`, reads what
   clients are to show of an exit (phases 3c and 4b): `report::Summary`
   counts its reports and what they weigh, `tokens::Keys` says whether its

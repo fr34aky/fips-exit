@@ -30,20 +30,23 @@
 //! broadcast (not fips's, not a tunnel), says on the network that something
 //! here looks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fips_exit_proto::history::{self, Session, Standing, Summary};
-use fips_exit_proto::{Access, Advert, D_TAG, KIND, bytes_shown, date, is_country, operator};
+use fips_exit_proto::report::Problem;
+use fips_exit_proto::tokens::Keys;
+use fips_exit_proto::{Access, Advert, D_TAG, KIND, bytes_shown, date, is_country, operator, stamp};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tungstenite::Message;
 
+use crate::seen::{self, Seen};
 use crate::show::{ascii, plain};
-use crate::{Around, Asked, DONE, Kept, Stop, identity, now, operators};
+use crate::{Around, Asked, DONE, Kept, Stop, explorer, identity, now, operators};
 
 /// Asked where `--relays` names none, and what `default` stands for in it:
 /// the relays exits publish to by default, and fips2go asks.
@@ -501,6 +504,16 @@ pub(crate) type Socket = tungstenite::WebSocket<Stream>;
 /// A WebSocket to `relay`, at the first of `at` that answers: from then on
 /// it has [`WAIT`] for everything ([`until`]).
 pub(crate) fn connect(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::ClientConfig>) -> Result<Socket, String> {
+    connect_sized(relay, at, tls, MAX_MESSAGE)
+}
+
+/// The same, a message at most `most` bytes.
+pub(crate) fn connect_sized(
+    relay: &Relay,
+    at: &[SocketAddr],
+    tls: &Arc<rustls::ClientConfig>,
+    most: usize,
+) -> Result<Socket, String> {
     let mut last = String::from("no address");
     let tcp = at
         .iter()
@@ -514,9 +527,8 @@ pub(crate) fn connect(relay: &Relay, at: &[SocketAddr], tls: &Arc<rustls::Client
     } else {
         Stream::Plain(timed)
     };
-    let config = tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(MAX_MESSAGE))
-        .max_frame_size(Some(MAX_MESSAGE));
+    let config =
+        tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(most)).max_frame_size(Some(most));
     let (socket, _) =
         tungstenite::client::client_with_config(relay.url.as_str(), stream, Some(config)).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(e) => e.to_string(),
@@ -732,23 +744,28 @@ fn described(advert: &Advert) -> String {
     }
 }
 
-/// Where this node's history of sessions through exits is
-/// (docs/reputation.md): where `fips-exit-client`'s config at
-/// `client_config` says (`HISTORY`, the last it gives), or where the daemon
-/// keeps it unless told; none where it keeps none.
-fn history_path(client_config: &str) -> Option<String> {
-    let said = std::fs::read_to_string(client_config).ok().and_then(|text| {
+/// What `fips-exit-client`'s config at `client_config` sets `name` to: the
+/// last it gives, its quotes taken off; none where it sets none.
+fn client_setting(client_config: &str, name: &str) -> Option<String> {
+    std::fs::read_to_string(client_config).ok().and_then(|text| {
         text.lines()
             .map(str::trim)
             .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| line.split_once('=').filter(|(key, _)| key.trim() == "HISTORY"))
+            .filter_map(|line| line.split_once('=').filter(|(key, _)| key.trim() == name))
             .map(|(_, value)| {
                 let value = value.trim();
                 value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value).to_string()
             })
             .next_back()
-    });
-    match said {
+    })
+}
+
+/// Where this node's history of sessions through exits is
+/// (docs/reputation.md): where `fips-exit-client`'s config at
+/// `client_config` says (`HISTORY`), or where the daemon keeps it unless
+/// told; none where it keeps none.
+fn history_path(client_config: &str) -> Option<String> {
+    match client_setting(client_config, "HISTORY") {
         Some(path) if path.is_empty() => None,
         Some(path) => Some(path),
         None if std::path::Path::new("/etc/openwrt_release").exists() => Some(history::OPENWRT_PATH.into()),
@@ -890,6 +907,202 @@ fn history_json(summary: &Summary) -> Value {
     })
 }
 
+/// Relays to ask, each at its addresses.
+pub(crate) type Asking<'r> = [(&'r Relay, Vec<SocketAddr>)];
+
+/// What others can see of the exits `found`, at `at`: asked again of the
+/// relays that answered (`answering`, of all those `reachable`), with the
+/// blocks their stamps name, kept or from the explorers; and, only where a
+/// report of one is named and `client.conf` gives the user's npub, whom the
+/// user follows, from the public relays alone. What could not be had is
+/// noted.
+pub(crate) fn others_of(
+    found: &[Found],
+    (answering, reachable): (&Asking, &Asking),
+    carried: &HashMap<[u8; 32], Vec<&str>>,
+    tls: &Arc<rustls::ClientConfig>,
+    kept: &Kept,
+    around: &mut Around,
+    at: u64,
+) -> (Vec<Seen>, Option<HashSet<[u8; 32]>>) {
+    let keys: Vec<[u8; 32]> = found.iter().filter_map(|exit| identity::npub_key(&exit.npub)).collect();
+    let paid: Vec<[u8; 32]> = found
+        .iter()
+        .filter(|exit| exit.advert.access == Access::Paid)
+        .filter_map(|exit| identity::npub_key(&exit.npub))
+        .collect();
+    let gathered = seen::gather(answering, tls, &keys, &paid, at);
+    for (url, why) in &gathered.failed {
+        note!(around, "fips-exit-pay: {}: of what others say of the exits: {}", plain(url, 80), plain(why, 160));
+    }
+    let mut headers = kept.headers();
+    let wanted: Vec<u32> =
+        seen::heights(&gathered.events, &keys, at).into_iter().filter(|height| !headers.contains_key(height)).collect();
+    let given = around.headers;
+    let until = Instant::now() + WAIT;
+    let ask = |height: u32| match given {
+        Some(given) => given(height),
+        None => explorer::header(height, tls, until),
+    };
+    let (had, unknown) = explorer::headers(&wanted, &ask);
+    // Kept once a day old: a newer block may yet be replaced by another.
+    let lasting: Vec<(u32, [u8; 80])> = had
+        .iter()
+        .copied()
+        .filter(|(_, header)| stamp::block_time(header).saturating_add(history::DAY) <= at)
+        .collect();
+    if let Err(why) = kept.keep_headers(&lasting) {
+        note!(around, "fips-exit-pay: the blocks checked are not kept: {}", plain(&why, 200));
+    }
+    headers.extend(had);
+    if let Some(height) = unknown.keys().min() {
+        note!(
+            around,
+            "fips-exit-pay: the blocks that prove exits' age could not all be checked, and an age that needs one is \
+             not shown: block {height}: {}",
+            plain(&unknown[height], 160)
+        );
+    }
+    let header = |height: u32| headers.get(&height).copied();
+    let others: Vec<Seen> = found
+        .iter()
+        .map(|exit| {
+            let Some(key) = identity::npub_key(&exit.npub) else { return Seen::default() };
+            let heard = carried.get(&key).is_some_and(|urls| {
+                let whole = |url: &&str| {
+                    gathered.certificates_from.iter().any(|(from, whole)| from == url && whole.contains(&key))
+                };
+                urls.iter().any(whole)
+            });
+            seen::seen(&key, exit.advert.access == Access::Paid, heard, &gathered, &header, &unknown, at)
+        })
+        .collect();
+    let named = others.iter().any(|seen| !seen.named.is_empty());
+    let user =
+        named.then(|| client_setting(around.client_config, "NOSTR_NPUB")).flatten().filter(|npub| !npub.is_empty());
+    let follows = match user.as_deref().map(|npub| (npub, identity::npub_key(npub))) {
+        Some((_, Some(user))) => {
+            let follows = seen::follows(reachable, tls, &user);
+            if follows.is_none() {
+                note!(
+                    around,
+                    "fips-exit-pay: your follow list (NOSTR_NPUB) was not had from a public relay: whom you follow \
+                     is not said"
+                );
+            }
+            follows
+        }
+        Some((npub, None)) => {
+            note!(around, "fips-exit-pay: NOSTR_NPUB in client.conf is not an npub: {}", plain(npub, 80));
+            None
+        }
+        None => None,
+    };
+    (others, follows)
+}
+
+/// The names put to an exit's reports, one for each report named: one the
+/// user `follows` first, else the earliest; each npub once, those the user
+/// follows first. Whether the user follows each, where that is known.
+fn names_shown(seen: &Seen, follows: Option<&HashSet<[u8; 32]>>) -> Vec<([u8; 32], Option<bool>)> {
+    let followed = |key: &[u8; 32]| follows.map(|follows| follows.contains(key));
+    let mut shown: Vec<([u8; 32], Option<bool>)> = Vec::new();
+    for (_, names) in &seen.named {
+        let Some(key) = names.iter().find(|key| followed(key) == Some(true)).or(names.first()) else { continue };
+        if !shown.iter().any(|(known, _)| known == key) {
+            shown.push((*key, followed(key)));
+        }
+    }
+    shown.sort_by_key(|(_, followed)| *followed != Some(true));
+    shown
+}
+
+/// The most npubs named on an exit's line of names.
+const NAMES_SHOWN: usize = 3;
+
+/// A number for a person, in thousands: 1,200.
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut shown = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            shown.push(',');
+        }
+        shown.push(digit);
+    }
+    shown
+}
+
+/// A share in per mille, as a percentage: 99.5%, 100%.
+fn percent(permille: u16) -> String {
+    match permille % 10 {
+        0 => format!("{}%", permille / 10),
+        tenth => format!("{}.{tenth}%", permille / 10),
+    }
+}
+
+/// A problem reported, for a person.
+fn problem_shown(problem: Problem) -> &'static str {
+    match problem {
+        Problem::Unreachable => "unreachable",
+        Problem::NotServed => "paid but not served",
+        Problem::Broken => "broken",
+        Problem::AdvertWrong => "advert wrong",
+    }
+}
+
+/// What others can see of an exit, and what its `advert` says of itself,
+/// a line each (docs/reputation.md, *Reading reports*, *Reading the age*):
+/// its reports and who named them, its token keys, its own figures, and its
+/// age.
+fn others_lines(seen: &Seen, follows: Option<&HashSet<[u8; 32]>>, advert: &Advert) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(summary) = seen.reports.as_ref().filter(|summary| summary.count > 0) {
+        let reports = match summary.count {
+            1 => "1 report".to_string(),
+            n => format!("{n} reports"),
+        };
+        let problems: Vec<String> =
+            summary.by_problem.iter().map(|(problem, n)| format!("{n} {}", problem_shown(*problem))).collect();
+        lines.push(format!("{reports} in 30 days, backed by {} sat: {}", thousands(summary.sat), problems.join(", ")));
+        let names = names_shown(seen, follows);
+        if !names.is_empty() {
+            let shown: Vec<String> = names
+                .iter()
+                .take(NAMES_SHOWN)
+                .map(|(key, followed)| match followed {
+                    Some(true) => format!("{} (you follow them)", npub_of(key)),
+                    _ => npub_of(key),
+                })
+                .collect();
+            let more = match names.len().saturating_sub(NAMES_SHOWN) {
+                0 => String::new(),
+                more => format!(", and {more} more"),
+            };
+            lines.push(format!("{} of them by {}{more}", seen.named.len(), shown.join(", ")));
+        }
+    }
+    match seen.keys {
+        Some(Keys::None) => lines.push("gives no tokens".into()),
+        Some(Keys::Changed) => lines.push("changed its token keys in this period".into()),
+        Some(Keys::Given) | None => {}
+    }
+    let mut says: Vec<String> = Vec::new();
+    says.extend(advert.uplink_mbit.map(|mbit| format!("{mbit} Mbit/s")));
+    says.extend(advert.up_permille.map(|permille| format!("up {} of 30 days", percent(permille))));
+    if !says.is_empty() {
+        lines.push(format!("it says: {}", says.join(", ")));
+    }
+    if let Some(age) = &seen.age {
+        let certified = match age.periods {
+            1 => "certified this period".to_string(),
+            periods => format!("certified {} of the {periods} periods since", age.certified),
+        };
+        lines.push(format!("on Nostr since {} (proven), {certified}", day(age.since)));
+    }
+    lines
+}
+
 /// The relays `--relays` names (`default` where it does not), each once.
 pub(crate) fn relays_asked(asked: &Asked) -> Result<Vec<Relay>, Stop> {
     let mut relays: Vec<Relay> = Vec::new();
@@ -969,10 +1182,18 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     });
     let secp = secp256k1::Secp256k1::verification_only();
     let (mut events, mut list_events, mut answered) = (Vec::new(), Vec::new(), 0);
+    // The relays that answered, and which of them carried each exit's
+    // advert: asked again, for what others can see of those listed.
+    let mut answered_by: Vec<&str> = Vec::new();
+    let mut carried: HashMap<[u8; 32], Vec<&str>> = HashMap::new();
     for (relay, answer) in answers {
         match answer {
             Ok(given) => {
                 answered += 1;
+                answered_by.push(&relay.url);
+                for advert in &given.adverts {
+                    carried.entry(advert.pubkey).or_default().push(&relay.url);
+                }
                 if given.full {
                     let why = format!("it gave as many adverts as were asked for ({MAX_EVENTS}), and may have more");
                     failed.push((relay.url.clone(), why));
@@ -1098,8 +1319,11 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
             all - found.len()
         );
     }
+    let answering: Vec<(&Relay, Vec<SocketAddr>)> =
+        asking.iter().filter(|(relay, _)| answered_by.contains(&relay.url.as_str())).cloned().collect();
+    let (others, follows) = others_of(&found, (&answering, &asking), &carried, &tls, &kept, around, at);
     if asked.has("--json") {
-        for ((exit, summary), run_by) in found.iter().zip(&summaries).zip(&run) {
+        for (((exit, summary), run_by), seen) in found.iter().zip(&summaries).zip(&run).zip(&others) {
             let advert = &exit.advert;
             let terms = advert.terms.as_ref().map(|terms| {
                 json!({
@@ -1123,6 +1347,25 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
                     "name": known.list.name, "about": known.list.about,
                     "list_at": known.created_at, "current": current,
                 })),
+                "reports": seen.reports.as_ref().map(|summary| json!({
+                    "count": summary.count,
+                    "sat": summary.sat,
+                    "by_problem": summary.by_problem.iter()
+                        .map(|(problem, n)| (problem.word().to_string(), json!(n)))
+                        .collect::<serde_json::Map<String, Value>>(),
+                    "named": names_shown(seen, follows.as_ref()).iter().map(|(key, followed)| json!({
+                        "npub": npub_of(key), "follow": followed,
+                    })).collect::<Vec<_>>(),
+                })),
+                "token_keys": seen.keys.map(Keys::word),
+                "age": seen.age.as_ref().map(|age| json!({
+                    "since": age.since, "first_period": age.first,
+                    "certified": age.certified, "periods": age.periods,
+                })),
+                "age_not_shown": seen.age_not_shown,
+                "says": (advert.uplink_mbit.is_some() || advert.up_permille.is_some()).then(|| json!({
+                    "uplink_mbit": advert.uplink_mbit, "up_permille": advert.up_permille,
+                })),
             });
             say!(around, "{}", ascii(&line));
         }
@@ -1140,7 +1383,7 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         (true, n) => format!(", {n} announced on this network"),
     };
     say!(around, "{all} exit(s){of}, from {answered} of {} relay(s){lan}", relays.len());
-    for ((exit, summary), run_by) in found.iter().zip(&summaries).zip(&run) {
+    for (((exit, summary), run_by), seen) in found.iter().zip(&summaries).zip(&run).zip(&others) {
         let advert = &exit.advert;
         let name = if advert.name.is_empty() { "(no name)".to_string() } else { plain(&advert.name, 40) };
         let place = advert.country.as_deref().map(|c| format!(", said to be in {c}")).unwrap_or_default();
@@ -1174,6 +1417,9 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         let unserved = summary.as_ref().map_or(&[][..], |summary| &summary.unserved_packages[..]);
         if let Some(command) = crate::report::not_served(&kept, &exit.npub, unserved, at) {
             say!(around, "  report it: {command}");
+        }
+        for line in others_lines(seen, follows.as_ref(), advert) {
+            say!(around, "  {line}");
         }
         // Not on the day it was first listed: that says nothing yet.
         if let Some(&first) = known.get(&exit.npub).filter(|&&first| at.saturating_sub(first) >= history::DAY) {
@@ -1227,13 +1473,18 @@ pub(crate) mod tests {
     }
 
     pub fn signed_saying(secret: u8, created_at: u64, tags: &Value, content: &str) -> Value {
+        signed_as(secret, created_at, u64::from(KIND), tags, content)
+    }
+
+    /// An event of `kind` signed here, with secret key `secret` repeated.
+    pub fn signed_as(secret: u8, created_at: u64, kind: u64, tags: &Value, content: &str) -> Value {
         let secp = secp256k1::Secp256k1::new();
         let keypair = secp256k1::Keypair::from_seckey_slice(&secp, &[secret; 32]).unwrap();
         let pubkey = hex(&keypair.x_only_public_key().0.serialize());
-        let said = serde_json::to_string(&json!([0, pubkey, created_at, KIND, tags, content])).unwrap();
+        let said = serde_json::to_string(&json!([0, pubkey, created_at, kind, tags, content])).unwrap();
         let id: [u8; 32] = Sha256::digest(said.as_bytes()).into();
         let sig = secp.sign_schnorr_no_aux_rand(&secp256k1::Message::from_digest(id), &keypair);
-        json!({ "id": hex(&id), "pubkey": pubkey, "created_at": created_at, "kind": KIND, "tags": tags,
+        json!({ "id": hex(&id), "pubkey": pubkey, "created_at": created_at, "kind": kind, "tags": tags,
                 "content": content, "sig": hex(&sig.serialize()) })
     }
 
@@ -1477,6 +1728,7 @@ pub(crate) mod tests {
                     client_config: config_path.to_str().unwrap(),
                     lan: &|_| Ok(heard.clone()),
                     certificates: None,
+                    headers: None,
                 },
             );
             assert_eq!(ended, DONE, "{}", String::from_utf8_lossy(&err));
@@ -1517,6 +1769,10 @@ pub(crate) mod tests {
         assert_eq!(lines[1]["history"], Value::Null);
         assert_eq!(lines[2]["history"]["state"], "avoid");
         assert_eq!(lines[2]["history"]["served_as_paid"], Value::Null, "no session was paid");
+        // No relay was asked: nothing of what others can see.
+        for key in ["reports", "token_keys", "age", "age_not_shown", "says"] {
+            assert_eq!(lines[0][key], Value::Null, "{key}");
+        }
         assert_eq!(lines[2]["known_since"], 1764000000);
         assert!(lines[0]["known_since"].as_u64().is_some_and(|first| first + 60 > now), "noted now");
         // No history kept: nothing said, the list by name.
@@ -1605,6 +1861,7 @@ pub(crate) mod tests {
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(heard.clone()),
                     certificates: None,
+                    headers: None,
                 },
             );
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -1886,6 +2143,7 @@ pub(crate) mod tests {
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(heard.clone()),
                     certificates: None,
+                    headers: None,
                 },
             );
             assert_eq!(ended, DONE, "{}", String::from_utf8_lossy(&err));
@@ -1970,12 +2228,92 @@ pub(crate) mod tests {
                 client_config: "/nonexistent/client.conf",
                 lan: &|_| Ok(Vec::new()),
                 certificates: None,
+                headers: None,
             },
         );
         let err = String::from_utf8(err).unwrap();
         assert!(asked.get(), "the name was looked up");
         assert_eq!(ended, crate::FAILED, "{err}");
         assert!(err.contains("said to be at 127.0.0.1, not the npub's address: not asked"), "{err}");
+    }
+
+    #[test]
+    fn what_others_can_see_is_shown_a_line_each() {
+        let key = |n: u8| [n; 32];
+        let advert = |tags: Value| {
+            Advert::read(&serde_json::from_value::<Vec<Vec<String>>>(tags).unwrap(), NOW - 10, NOW).unwrap()
+        };
+        let mut tags = advert_tags("x", "open", "DE", NOW + 3600);
+        let plain_advert = advert(tags.clone());
+        tags.as_array_mut().unwrap().extend([json!(["uplink", "100"]), json!(["up", "995"])]);
+        let figures = advert(tags);
+        let summary = fips_exit_proto::report::Summary {
+            count: 3,
+            sat: 1_200,
+            by_problem: vec![(Problem::NotServed, 2), (Problem::Unreachable, 1)],
+            authors: vec![key(1), key(2), key(3)],
+        };
+        let seen = Seen {
+            reports: Some(summary.clone()),
+            named: vec![(key(1), vec![key(11)]), (key(2), vec![key(12), key(13)])],
+            keys: Some(Keys::None),
+            age: Some(stamp::Age { since: 1_773_446_400, first: 684, certified: 9, periods: 10 }),
+            age_not_shown: None,
+        };
+        // Followed: 13, who named 2's report after 12; shown first.
+        let follows: HashSet<[u8; 32]> = [key(13)].into_iter().collect();
+        assert_eq!(
+            others_lines(&seen, Some(&follows), &figures),
+            vec![
+                "3 reports in 30 days, backed by 1,200 sat: 2 paid but not served, 1 unreachable".to_string(),
+                format!("2 of them by {} (you follow them), {}", npub_of(&key(13)), npub_of(&key(11))),
+                "gives no tokens".into(),
+                "it says: 100 Mbit/s, up 99.5% of 30 days".into(),
+                "on Nostr since 2026-03-14 (proven), certified 9 of the 10 periods since".into(),
+            ]
+        );
+        // Not knowing whom the user follows: the earliest name of each.
+        assert_eq!(
+            others_lines(&seen, None, &plain_advert)[1],
+            format!("2 of them by {}, {}", npub_of(&key(11)), npub_of(&key(12)))
+        );
+        assert_eq!(names_shown(&seen, None), vec![(key(11), None), (key(12), None)]);
+        assert_eq!(names_shown(&seen, Some(&follows)), vec![(key(13), Some(true)), (key(11), Some(false))]);
+        // One report, five names: three shown; changed keys; one period.
+        let one = Seen {
+            reports: Some(fips_exit_proto::report::Summary {
+                count: 1,
+                sat: 10,
+                by_problem: vec![(Problem::Broken, 1)],
+                authors: vec![key(1)],
+            }),
+            named: (1..=5).map(|n| (key(n), vec![key(20 + n)])).collect(),
+            keys: Some(Keys::Changed),
+            age: Some(stamp::Age { since: 1_796_000_000, first: 693, certified: 1, periods: 1 }),
+            age_not_shown: None,
+        };
+        let lines = others_lines(&one, Some(&HashSet::new()), &plain_advert);
+        assert_eq!(lines[0], "1 report in 30 days, backed by 10 sat: 1 broken");
+        assert!(lines[1].starts_with("5 of them by npub1") && lines[1].ends_with(", and 2 more"), "{}", lines[1]);
+        assert_eq!(lines[1].matches("npub1").count(), 3, "{}", lines[1]);
+        assert_eq!(lines[2], "changed its token keys in this period");
+        assert_eq!(lines[3], format!("on Nostr since {} (proven), certified this period", day(1_796_000_000)));
+        // No reports, keys given, nothing it says, no age: no lines.
+        let quiet = Seen {
+            reports: Some(fips_exit_proto::report::Summary::default()),
+            keys: Some(Keys::Given),
+            ..Seen::default()
+        };
+        assert_eq!(others_lines(&quiet, None, &plain_advert), Vec::<String>::new());
+        assert_eq!(others_lines(&Seen::default(), None, &plain_advert), Vec::<String>::new());
+        assert_eq!(
+            (thousands(0), thousands(999), thousands(1_000), thousands(1_234_567)),
+            ("0".into(), "999".into(), "1,000".into(), "1,234,567".into())
+        );
+        assert_eq!(
+            (percent(0), percent(5), percent(995), percent(1000)),
+            ("0%".into(), "0.5%".into(), "99.5%".into(), "100%".into())
+        );
     }
 
     #[test]

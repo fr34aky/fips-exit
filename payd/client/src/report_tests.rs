@@ -54,6 +54,7 @@ fn run_in(state: &std::path::Path, client_config: &str, line: &str, input: &str)
             client_config,
             lan: &|_| Ok(Vec::new()),
             certificates: None,
+            headers: None,
         },
     );
     (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -251,6 +252,7 @@ fn sending_to(
             client_config: "/nonexistent/client.conf",
             lan: &|_| Ok(Vec::new()),
             certificates: None,
+            headers: None,
         },
     );
     (left, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -503,6 +505,7 @@ fn around<'a>(out: &'a mut Vec<u8>, err: &'a mut Vec<u8>) -> Around<'a> {
         client_config: "/nonexistent/client.conf",
         lan: &|_| Ok(Vec::new()),
         certificates: None,
+        headers: None,
     }
 }
 

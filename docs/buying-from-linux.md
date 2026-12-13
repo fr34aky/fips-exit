@@ -176,6 +176,39 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   that organization's exits alone; the order does not change for it. With
   `--json`, `operator` (`npub`, `name`, `about`, `list_at`, `current`:
   whether a relay gave the list now).
+- **What others can see.** Asked again of the relays that answered, once
+  the exits to list are known: the reports of the paid ones of the last 30
+  days, and the names put to them; their certificates, for what they say of
+  the exit's token keys; and the proofs of those certificates' stamps, for
+  how long its key has provably been there ([Reputation of
+  exits](reputation.md), *Reading reports* and *Reading the age*):
+
+  ```text
+    3 reports in 30 days, backed by 1,200 sat: 2 paid but not served, 1 unreachable
+    1 of them by npub1… (you follow them)
+    gives no tokens
+    it says: 100 Mbit/s, up 99.5% of 30 days
+    on Nostr since 2026-03-14 (proven), certified 9 of the 10 periods since
+  ```
+
+  Every report is checked, its tokens against the exit's certificates,
+  and weighs the sat they are worth; one exit's flood of reports, which
+  cost nothing to make, leaves only that exit's line unsaid; *gives no tokens* (an exit that sells
+  and names no token keys in this period) and *changed its token keys in
+  this period* only where a relay that carries the exit's advert answered.
+  *You follow them* only where `NOSTR_NPUB=` in
+  `/etc/fips-exit/client.conf` gives your npub: then, and only where a
+  report is named, your follow list is read from the public relays among
+  those asked, never from a relay on the mesh. *It says* is the exit's own
+  word. The age counts a certificate only where a Bitcoin block no later
+  than a day after its period proves it: the blocks' headers come from
+  mempool.space and blockstream.info, which have to agree (they learn which
+  blocks, and this node's address), and are kept in `headers` in the state
+  directory once a day old; where they cannot be had, the age is not shown.
+  With `--json`: `reports` (`count`, `sat`, `by_problem`, `named`: each
+  `npub` and `follow`), `token_keys` (`given`, `none` or `changed`), `age`
+  (`since`, `first_period`, `certified`, `periods`), `age_not_shown`, and
+  `says` (`uplink_mbit`, `up_permille`).
 - **For an organization:** `fips-exit-pay operator` shows its newest list
   of its exits, prints a new one to be signed elsewhere, and checks and
   publishes a signed one ([The organization's

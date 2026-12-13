@@ -590,6 +590,7 @@ mod tests {
             client_config: "/nonexistent/client.conf",
             lan: &|_| Ok(Vec::new()),
             certificates: None,
+            headers: None,
         });
         (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
     }
@@ -669,6 +670,7 @@ mod tests {
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(Vec::new()),
                     certificates: None,
+                    headers: None,
                 },
             );
             let err = String::from_utf8(err).unwrap();

@@ -75,6 +75,7 @@ impl Shop {
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(Vec::new()),
                     certificates: certificates.as_deref(),
+                    headers: None,
                 },
             );
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())

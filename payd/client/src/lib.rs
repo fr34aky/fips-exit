@@ -162,6 +162,10 @@ const USAGE_REST: &str = "
 It ends with 0 when it is done, 1 when it is refused or failed, 3 when it is not decided yet.
 ";
 
+/// What the block explorers say of the block at a height: its header,
+/// checked; none, where there is no such block; or why they say nothing.
+pub type HeaderOf<'a> = dyn Fn(u32) -> Result<Option<[u8; 80]>, String> + Sync + 'a;
+
 /// What a run has around it: where it writes, what it is given.
 pub struct Around<'a> {
     pub out: &'a mut dyn Write,
@@ -185,6 +189,10 @@ pub struct Around<'a> {
     /// exits' token keys, in the place of the relays, for a test; None:
     /// the relays are asked.
     pub certificates: Option<&'a [serde_json::Value]>,
+    /// What the block explorers say of the block at a height (its header,
+    /// checked; none, where there is no such block; or why they say
+    /// nothing), in their place, for a test; None: they are asked.
+    pub headers: Option<&'a HeaderOf<'a>>,
 }
 
 /// The signed adverts exits announce on this network (mDNS), within
@@ -511,11 +519,15 @@ macro_rules! note {
 #[cfg(feature = "channels")]
 mod channel;
 #[cfg(feature = "find")]
+pub mod explorer;
+#[cfg(feature = "find")]
 pub mod find;
 #[cfg(feature = "find")]
 pub mod operators;
 #[cfg(feature = "find")]
 mod report;
+#[cfg(feature = "find")]
+pub mod seen;
 #[cfg(feature = "find")]
 pub mod tokens;
 
@@ -1883,6 +1895,7 @@ mod tests {
                 client_config: "/nonexistent/client.conf",
                 lan: &|_| Ok(Vec::new()),
                 certificates: None,
+                headers: None,
             },
         );
         (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -1943,6 +1956,7 @@ mod tests {
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(Vec::new()),
                     certificates: None,
+                    headers: None,
                 },
             );
             let err = String::from_utf8(err).unwrap();
@@ -1986,6 +2000,7 @@ mod tests {
                 client_config: path.to_str().unwrap(),
                 lan: &|_| Ok(Vec::new()),
                 certificates: None,
+                headers: None,
             },
         );
         (ended, String::from_utf8(err).unwrap(), looked_up.into_inner())
@@ -2050,6 +2065,7 @@ mod tests {
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(Vec::new()),
                     certificates: None,
+                    headers: None,
                 },
             );
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
@@ -2138,6 +2154,7 @@ mod tests {
                     client_config: "/nonexistent/client.conf",
                     lan: &|_| Ok(Vec::new()),
                     certificates: None,
+                    headers: None,
                 },
             )
         };
@@ -2180,6 +2197,7 @@ mod tests {
                 client_config: "/nonexistent/client.conf",
                 lan: &|_| Ok(Vec::new()),
                 certificates,
+                headers: None,
             },
         );
         // The stand-in ends once it has given its last answer, a moment

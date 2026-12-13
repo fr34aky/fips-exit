@@ -161,7 +161,9 @@ STAMP_MOST = 4096
 OTS_MAGIC = b"\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94"
 OTS_BITCOIN = bytes.fromhex("0588960d73d71901")
 PROOFS_A_CERTIFICATE = 3
+CERTIFICATES_AGAIN = 600    # the certificates strfry holds read again for a proof at most this often, in seconds
 _certified = {}             # certificate id: (when taken, its author), of the certificates taken here
+_held_certificates = [None, {}]  # [when read, {certificate id: its author}], of the certificates strfry held
 _proofs = {}                # certificate id: the ids of the proofs of it taken
 
 
@@ -356,9 +358,10 @@ def certificate(event, now):
         del _taken[exit]
     keys = {**_taken[event["pubkey"]][1]} if event["pubkey"] in _taken else {}
     _taken[event["pubkey"]] = (at, {**keys, **certificate_keys(read[1])})
-    # And its author, for the proof of its stamp that follows it.
-    for id_ in [id_ for id_, (when, _) in _certified.items() if when <= at - WRITTEN]:
-        del _certified[id_]
+    # And its author, for the proofs of its stamp that follow it, until
+    # strfry's certificates are read again after it has written it.
+    if len(_certified) >= REMEMBERED:
+        _certified.clear()
     _certified[event["id"]] = (at, event["pubkey"])
     return None
 
@@ -366,8 +369,8 @@ def certificate(event, now):
 def held(question, of):
     """The events strfry holds of `question` (a filter), as its `scan` says;
     None where it does not say, or this has asked SCANS_A_MINUTE times in
-    the last minute `of` reports, or of names: a stranger's names, however
-    many, cost no report its check."""
+    the last minute `of` reports, of names, or of proofs: a stranger's
+    names, however many, cost no report its check."""
     now = time.monotonic()
     scans = _scans[of]
     scans[:] = [at for at in scans if at > now - 60]
@@ -765,24 +768,36 @@ def stamp_read(data):
     return None
 
 
-def certified_by(certificate, author, now):
+def certified_by(certificate, author):
     """Does this relay keep the certificate `certificate` (an id) by
-    `author`: one taken here a moment ago, or one strfry holds? None where
-    strfry does not say."""
+    `author`: one taken here, or one strfry held when its certificates were
+    last read? They are read again where it is neither, but not within
+    CERTIFICATES_AGAIN of the last time: proofs of certificates the relay
+    does not have, however many, cost no exit's proof its check. None where
+    they were not read then and strfry does not say."""
     taken = _certified.get(certificate)
-    if taken is not None and taken[1] == author and taken[0] > time.monotonic() - WRITTEN:
-        return True
-    events = held({"ids": [certificate]}, "proofs")
+    if taken is not None:
+        return taken[1] == author
+    at = time.monotonic()
+    when, ids = _held_certificates
+    if certificate in ids or (when is not None and at - when < CERTIFICATES_AGAIN):
+        return ids.get(certificate) == author
+    events = held({"kinds": [KIND], "#t": [TOKENS]}, "proofs")
     if events is None:
         return None
+    ids = {}
     for event in events:
         try:
-            if (event["id"] == certificate and event["pubkey"] == author and event["kind"] == KIND
-                    and event.get("content") == "" and certificate_read(event["tags"], event["created_at"])):
-                return True
+            if (event["kind"] == KIND and event.get("content") == ""
+                    and certificate_read(event["tags"], event["created_at"])):
+                ids[event["id"]] = event["pubkey"]
         except (KeyError, TypeError):
             continue
-    return False
+    _held_certificates[:] = [at, ids]
+    # Those taken here that strfry had written by then are among them.
+    for id_ in [id_ for id_, (when, _) in _certified.items() if when <= at - WRITTEN]:
+        del _certified[id_]
+    return ids.get(certificate) == author
 
 
 def proof(event, now):
@@ -802,7 +817,7 @@ def proof(event, now):
     proofs = _proofs.get(certificate, set())
     if event["id"] not in proofs and len(proofs) >= PROOFS_A_CERTIFICATE:
         return f"{PROOFS_A_CERTIFICATE} proofs of one certificate at most"
-    has = certified_by(certificate, event["pubkey"], now)
+    has = certified_by(certificate, event["pubkey"])
     if has is None:
         return "this relay cannot look up the certificate now: try again later"
     if not has:

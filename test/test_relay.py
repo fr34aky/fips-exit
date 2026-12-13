@@ -297,8 +297,9 @@ class Reports(Policy):
         self.period = self.now // PERIOD
         self.certificate = signed.certificate(x, self.EXIT_SECRET, self.period)
         for table in (policy._keys, policy._taken, policy._reporters, policy._reports, policy._names,
-                      *policy._scans.values()):
+                      policy._certified, policy._proofs, *policy._scans.values()):
             table.clear()
+        policy._held_certificates[:] = [None, {}]
 
     def secret(self, n):
         return bytes(30) + bytes([2, n])
@@ -433,6 +434,55 @@ class Reports(Policy):
             self.assertEqual(answer["action"], "reject", case)
             self.assertIn(why[case], answer["msg"], case)
         self.assertEqual(self.verdicts(self.proof(path=long_path[:200]), held=[self.certificate]), ["accept"])
+
+    def test_proofs_of_certificates_the_relay_does_not_have_cost_an_exits_proof_nothing(self):
+        # A stranger's proofs, each of a certificate of its own key that
+        # nobody has: strfry's certificates are read once for all of them,
+        # and an exit's proof of one strfry holds is taken all the same.
+        asked = []
+        certificates = [self.certificate]
+
+        def held(question, of):
+            asked.append((question, of))
+            return list(certificates)
+
+        clock = [1000.0]
+        with unittest.mock.patch.object(policy, "held", held), \
+                unittest.mock.patch.object(policy.time, "monotonic", lambda: clock[0]):
+            for n in range(50):
+                stranger, made_up = self.secret(n + 3), {"id": "%064x" % (n + 1)}
+                self.assertEqual(self.decide(self.proof(certificate=made_up, by=stranger))[0], "reject")
+            self.assertEqual(self.decide(self.proof())[0], "accept")
+            self.assertEqual(asked, [({"kinds": [30078], "#t": ["fips-exit-tokens"]}, "proofs")])
+            # What strfry holds under that `t` that is no certificate is none.
+            not_one = x.build_event(self.secret(1), [["d", "something else"], ["t", "fips-exit-tokens"]], self.now)
+            certificates.append(not_one)
+            clock[0] += policy.CERTIFICATES_AGAIN
+            self.assertEqual(self.decide(self.proof(certificate=not_one, by=self.secret(1)))[0], "reject")
+            self.assertEqual(self.decide(self.proof())[0], "accept")
+            asked.pop()
+            # One strfry took since, of another exit: read again, ten minutes
+            # on, and not before.
+            later = signed.certificate(x, self.secret(1), self.period)
+            certificates.append(later)
+            self.assertEqual(self.decide(self.proof(certificate=later, by=self.secret(1)))[0], "reject")
+            clock[0] += policy.CERTIFICATES_AGAIN
+            self.assertEqual(self.decide(self.proof(certificate=later, by=self.secret(1)))[0], "accept")
+            self.assertEqual(len(asked), 2)
+            # A certificate taken here is known without a read; and one taken
+            # a moment before strfry's are read again, which strfry may not
+            # have written yet, after it too.
+            third = signed.certificate(x, self.secret(2), self.period)
+            clock[0] += policy.CERTIFICATES_AGAIN - 30
+            self.assertEqual(self.decide(third)[0], "accept")
+            self.assertEqual(self.decide(self.proof(certificate=third, by=self.secret(2)))[0], "accept")
+            self.assertEqual(len(asked), 2)
+            clock[0] += 30
+            self.assertEqual(self.decide(self.proof(certificate=made_up, by=stranger))[0], "reject")
+            self.assertEqual(len(asked), 3)
+            self.assertEqual(self.decide(self.proof(certificate=third, by=self.secret(2)))[0], "accept")
+            self.assertEqual(self.decide(self.proof(certificate=third, by=self.secret(1)))[0], "reject")
+            self.assertEqual(len(asked), 3)
 
     def test_three_proofs_of_one_certificate_at_most(self):
         proofs = [self.proof(path=[(x.OTS_APPEND, bytes([n])), (x.OTS_SHA256, b"")]) for n in range(1, 5)]
@@ -586,6 +636,27 @@ class Prune(unittest.TestCase):
                                          + [(current - n, OTHER) for n in (0, 3)]))
         self.assertEqual(sorted(e["id"] for e in left if e["kind"] == 1040),
                          sorted([proofs["kept"]["id"], proofs["recent"]["id"], own["id"]]))
+
+    def test_three_certificates_of_one_key_and_period_at_most_those_with_a_proof_first(self):
+        current = int(time.time()) // PERIOD
+        # Five key sets of one old period, by an exit with a current advert:
+        # more than the policy takes, but it counts in memory alone.
+        sets = sorted((certificate(current - 9, keys=[der], pubkey=EXIT) for der in KEYS[:5]), key=lambda e: e["id"])
+        # Four with a proof: the three of them with the lowest ids stay, and
+        # the one without, of the lowest id of all, goes.
+        proofs = [event(EXIT, [["e", e["id"]], ["k", "30078"]], kind=1040, content="AA==") for e in sets[1:]]
+        # Three of OTHER's and one of EXIT's of the current period: three of
+        # a key, not of a period.
+        three = [certificate(current, keys=[der], pubkey=OTHER) for der in KEYS[:3]]
+        three.append(certificate(current, keys=[KEYS[3]], pubkey=EXIT))
+        said, ended, left, _ = self.prune(sets + three + [advert()] + proofs)
+        self.assertEqual(ended, 0, said)
+        self.assertIn("pruned 2 certificate(s)", said)
+        self.assertIn("pruned 1 proof(s)", said)
+        ids = {e["id"] for e in left}
+        self.assertEqual({e["id"] for e in sets} & ids, {e["id"] for e in sets[1:4]})
+        self.assertLessEqual({e["id"] for e in three + proofs[:3]}, ids)
+        self.assertNotIn(proofs[3]["id"], ids)
 
     def test_expired_reports_and_names_to_no_report_go(self):
         now = int(time.time())

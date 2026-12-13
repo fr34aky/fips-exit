@@ -30,7 +30,7 @@ They are all in `/opt/fips-relay`, and the steps below expect them there:
 | | |
 |---|---|
 | `start` | runs strfry in Docker, at port 80 of the node's fips address |
-| `strfry.conf` | strfry's settings: the relay's name, and the write policy |
+| `strfry.conf` | strfry's settings: the relay's name, the write policy, and that it takes events of any age (the policy dates each kind itself) |
 | `write-policy.py` | what the relay takes, and what it refuses |
 | `prune-operator-lists` | the daily clean-up: operators' lists, old certificates of exits gone and their stamps' proofs, expired reports |
 | `fips-relay.service`, `fips-relay-prune.service`, `fips-relay-prune.timer` | the systemd units for those |
@@ -116,10 +116,14 @@ event as a client reads it, and refuses the rest with its reason:
   signs them ([Reputation](reputation.md), *The certificate*): five token
   keys or none, dated by their period, no expiration, at most 8 tags and
   4 KiB, of period 693 (the first exits signed) or later, and at most
-  three of a period from one key (counted since the relay started). The
+  three of a period from one key (counted since the relay started, and
+  held to by the prune job, which keeps those with a proof first). The
   prune job deletes, once a day, those older than the last four periods
   whose exit has no current advert here: each exit sends all of its own
-  again when it is back.
+  again when it is back. What one key with a current advert may keep here
+  grows by three certificates and nine proofs a period, as an exit's age
+  needs every period. strfry's own default refuses events older than three
+  years, these among them: `strfry.conf` sets that to 100 years.
 - **The proofs of the certificates' stamps:** kind 1040 (NIP-03), by the
   author of a certificate kept here, whose `e` is that certificate and
   `k` is 30078, nothing else, its content an `.ots` file as `fips-exit
@@ -127,7 +131,10 @@ event as a client reads it, and refuses the rest with its reason:
   certificate's id, at most 4096 bytes, one path to one Bitcoin
   attestation. The relay cannot check the block (it has no internet);
   clients do. At most three of a certificate (counted since the relay
-  started). The prune job deletes those whose certificate has gone.
+  started). Which certificates strfry holds the policy reads at most every
+  ten minutes, for a proof of one it does not know: proofs of certificates
+  the relay does not have, however many, cost an exit's proof nothing. The
+  prune job deletes those whose certificate has gone.
 - **Buyers' reports of exits:** kind 30078, `d` =
   `fips-exit-report:<exit>`, exactly as `fips-exit-pay report` signs them
   ([Reputation](reputation.md), *The report*): one to 50 tokens, an
@@ -142,8 +149,7 @@ event as a client reads it, and refuses the rest with its reason:
   only while the report is here; at most three to a report (counted since
   the relay started). The prune job deletes those whose report has gone.
 
-The policy asks strfry which certificates and reports it holds (and
-which certificate a proof is of), with
+The policy asks strfry which certificates and reports it holds, with
 `strfry scan` in strfry's container: `/app/strfry`, with strfry's own
 config (`/etc/strfry.conf`, or `./strfry.conf` beside it). Where strfry
 is elsewhere, `RELAY_STRFRY` in the container's environment names the

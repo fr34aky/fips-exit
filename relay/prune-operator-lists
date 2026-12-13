@@ -39,6 +39,7 @@ DAY = 86400
 # exit does (write-policy.py); and the proofs of their stamps.
 PERIOD = 2_592_000
 PERIODS_KEPT = 4
+SETS_A_PERIOD = 3
 STAMP_KIND = 1040
 # Deleted in batches of this many ids, so that no command line grows long.
 BATCH = 500
@@ -88,10 +89,16 @@ def current_exits(now):
 
 def certificates(now):
     """Delete the certificates of the periods older than the last
-    PERIODS_KEPT whose exit has no current advert; then the proofs of the
+    PERIODS_KEPT whose exit has no current advert, and those of one key and
+    period past SETS_A_PERIOD, keeping those with a proof first (the policy
+    counts them only in memory, since it started); then the proofs of the
     stamps of certificates the relay does not have."""
     exits, _ = current_exits(now)
-    old, kept = [], set()
+    # Only what is a proof of a certificate, by its `k`: a proof of anything
+    # else the host's own keys keep stays.
+    proofs = [event for event in scan(question={"kinds": [STAMP_KIND]}) if ["k", "30078"] in event.get("tags", [])]
+    proven = {(value(event, "e"), event["pubkey"]) for event in proofs}
+    old, sets = [], {}
     for event in scan(t="fips-exit-tokens"):
         period = value(event, "period") or ""
         # Only what is a certificate, by its `d`: whatever else the host's
@@ -102,14 +109,16 @@ def certificates(now):
         if int(period) <= now // PERIOD - PERIODS_KEPT and event["pubkey"] not in exits:
             old.append(event)
         else:
-            kept.add((event["id"], event["pubkey"]))
+            sets.setdefault((event["pubkey"], period), []).append(event)
+    kept = set()
+    for events in sets.values():
+        events.sort(key=lambda event: ((event["id"], event["pubkey"]) not in proven, event["id"]))
+        old += events[SETS_A_PERIOD:]
+        kept |= {(event["id"], event["pubkey"]) for event in events[:SETS_A_PERIOD]}
     if old:
         delete(old)
         print(f"pruned {len(old)} certificate(s) of token keys", file=sys.stderr)
-    # Only what is a proof of a certificate, by its `k`: a proof of anything
-    # else the host's own keys keep stays.
-    gone = [event for event in scan(question={"kinds": [STAMP_KIND]})
-            if ["k", "30078"] in event.get("tags", []) and (value(event, "e"), event["pubkey"]) not in kept]
+    gone = [event for event in proofs if (value(event, "e"), event["pubkey"]) not in kept]
     if gone:
         delete(gone)
         print(f"pruned {len(gone)} proof(s) of a certificate the relay does not have", file=sys.stderr)

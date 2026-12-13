@@ -1214,12 +1214,18 @@ else.
   content is an `.ots` file of that certificate's id, of at most 4096
   bytes, one path of SHA-256, append and prepend to one Bitcoin
   attestation, and nothing else; three of a certificate at most. It cannot
-  check the block: it has no internet, and a client checks it.
+  check the block: it has no internet, and a client checks it. Which
+  certificates it keeps it reads from strfry at most every ten minutes, so
+  that proofs of certificates it does not have, however many, cost no
+  exit's proof its check.
 - It takes certificates of any period from 693, the first exits signed,
   rather than of the last four. It keeps those of the last four periods
   whatever their exit does, as before, and older ones while their exit has
-  a current advert there, as it keeps an operator's list; and a proof while
-  it has its certificate. An exit that comes back sends its own again.
+  a current advert there, as it keeps an operator's list, three of a key
+  and period at most, those with a proof first; and a proof while it has
+  its certificate. An exit that comes back sends its own again. Its
+  `strfry.conf` takes events of any age: strfry's default, three years at
+  most, would refuse an exit's first certificate and its proof from 2029.
 - Each exit sends its own certificates and proofs there, as to every relay
   in `ADVERT_RELAYS`.
 

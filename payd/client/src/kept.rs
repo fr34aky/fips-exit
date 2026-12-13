@@ -107,11 +107,12 @@ fn hold(dir: &Path) -> Result<Held, String> {
 const SEEN: &str = "seen";
 /// Exits noted at most: those listed last.
 const SEEN_KEPT: usize = 1000;
-/// Bitcoin's block headers `find` had, for the age of exits: "<height>
-/// <header, hex>" a line, the highest first, so many at most.
-#[cfg(feature = "find")]
+/// Bitcoin's block headers had from the explorers, for the age of exits
+/// ([`crate::explorer`]): "<height> <header, hex>" a line, the highest
+/// first, so many at most.
+#[cfg(feature = "headers")]
 const HEADERS: &str = "headers";
-#[cfg(feature = "find")]
+#[cfg(feature = "headers")]
 const HEADERS_KEPT: usize = 10_000;
 /// The newest list of each operator `find` showed as running an exit, and
 /// when it last did (docs/reputation.md, phase 5): JSON, in [`Kept`]'s
@@ -323,7 +324,7 @@ impl Kept {
     /// The block headers kept: each checked again as it is read, its work
     /// within its target ([`fips_exit_proto::stamp::proof_of_work`]), and a
     /// line that is not one passed over. None kept, none had.
-    #[cfg(feature = "find")]
+    #[cfg(feature = "headers")]
     pub fn headers(&self) -> HashMap<u32, [u8; 80]> {
         use fips_exit_proto::stamp;
         let Some(text) = self.dir.as_ref().and_then(|dir| std::fs::read_to_string(dir.join(HEADERS)).ok()) else {
@@ -343,9 +344,10 @@ impl Kept {
             .collect()
     }
 
-    /// Keep `more` headers beside those kept, as had from the explorers.
-    /// Nowhere to keep them, nothing kept.
-    #[cfg(feature = "find")]
+    /// Keep `more` headers beside those kept, as had from the explorers and
+    /// a day old ([`crate::explorer::lasting`]). Nowhere to keep them,
+    /// nothing kept.
+    #[cfg(feature = "headers")]
     pub fn keep_headers(&self, more: &[(u32, [u8; 80])]) -> Result<(), String> {
         let Some(dir) = self.dir.as_ref() else { return Ok(()) };
         if more.is_empty() {
@@ -854,6 +856,48 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fips-exit-pay-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[cfg(feature = "headers")]
+    #[test]
+    fn headers_are_kept_checked_again_as_they_are_read_and_the_highest_kept() {
+        // Block 900000's and 900001's, as both explorers give them; and one of
+        // no work.
+        let unhex = |text: &str| -> [u8; 80] {
+            (0..160)
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+                .collect::<Vec<u8>>()
+                .try_into()
+                .unwrap()
+        };
+        let first = unhex(
+            "00a0ab20247d4d9f582f9750344cdf62c46d81d046be960340960100000000000000000070f96945530651135839d8adc3f40e595118ec74c7ad81a3d17bb022e554fb0c937f4268743702177ad05f92",
+        );
+        let next = unhex(
+            "00e000208a96960d6d1ca4ee4a283fd83da309b8d5d2bfed380501000000000000000000371c9ffd63d75fb36c57d58eb842d23c0e7ec049daf16d94cc38805c346e9d52e880426874370217973dc83b",
+        );
+        let dir = scratch("headers");
+        let kept = Kept::at(dir.to_str(), &|_| None);
+        assert_eq!(kept.headers(), HashMap::new(), "none kept, none had");
+        kept.keep_headers(&[(900_000, first), (5, [0u8; 80])]).unwrap();
+        kept.keep_headers(&[(900_001, next)]).unwrap();
+        assert_eq!(
+            kept.headers(),
+            [(900_000, first), (900_001, next)].into_iter().collect(),
+            "one of no work is not one"
+        );
+        let text = std::fs::read_to_string(dir.join("headers")).unwrap();
+        assert!(text.starts_with("900001 00e00020"), "the highest first: {text}");
+        // A line changed: passed over as it is read.
+        std::fs::write(dir.join("headers"), text.replacen("900001 00e0", "900001 01e0", 1) + "nonsense\n").unwrap();
+        assert_eq!(kept.headers(), [(900_000, first)].into_iter().collect());
+        kept.keep_headers(&[(900_001, next)]).unwrap();
+        assert_eq!(std::fs::metadata(dir.join("headers")).unwrap().permissions().mode() & 0o777, 0o600);
+        // Nowhere to keep them: nothing kept, nothing said.
+        let nowhere = Kept::at(None, &|_| None);
+        assert_eq!((nowhere.keep_headers(&[(900_000, first)]), nowhere.headers()), (Ok(()), HashMap::new()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

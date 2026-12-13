@@ -8,7 +8,8 @@ is to be built, decided with the user (2026-12-12); phase 3a, the exits'
 side, released in 0.15.0; 3b, the buyers' side, released in 0.16.0,
 fips2go's part built (fips2go #180 to #183, 2026-12-13), not released yet;
 3c, the reports shown, not built yet; how phase 4 is to be built, decided
-with the user (2026-12-13), its stamps built, not released yet.**
+with the user (2026-12-13), its stamps and the relay on the mesh's part
+built, not released yet.**
 Decided with the user that day: what a client measures, states rather than a
 score, and no probing; for what is published, reports weighted by what was
 paid, anonymous unless the reporter puts their name to one, never the
@@ -1141,8 +1142,8 @@ Proposed here, and confirmed by the user on 2026-12-12:
 ## Phase 4, as it is to be built
 
 **Status: decided with the user on 2026-12-13; built in the order of
-*What changes where* below. 4a, on the exits: the stamps are built, not
-released yet; the relay on the mesh's part and the exit's own figures are
+*What changes where* below. 4a, on the exits: the stamps and the relay on
+the mesh's part are built, not released yet; the exit's own figures are
 not built yet. 4b and 4c, what clients show, are not built yet.**
 *Age* and *What the exit says of itself* above say what phase 4 is for.
 This is how it is to be built.
@@ -1205,16 +1206,28 @@ else.
   block, and a client counts a certificate, and a proof, only signed by
   that key.
 
-### The relay on the mesh (4a, not built yet)
+### The relay on the mesh's stamps (4a)
 
-- It takes a kind 1040 event by the author of a certificate it keeps,
-  whose `e` names that certificate, and whose content is an `.ots` file of
-  that certificate's id, of at most 4096 bytes, with one Bitcoin
-  attestation and no other. It cannot check the block: it has no internet.
-- It keeps an exit's certificates and proofs while it has a current advert
-  of that exit, as it keeps an operator's list, rather than those of the
-  last four periods.
-- Each exit carries its own certificates and proofs there, with the rest.
+- It takes a kind 1040 event by the author of a certificate it keeps (or
+  took a moment ago, before strfry wrote it), whose tags are that
+  certificate's id as `e` and `k` = 30078 and nothing else, and whose
+  content is an `.ots` file of that certificate's id, of at most 4096
+  bytes, one path of SHA-256, append and prepend to one Bitcoin
+  attestation, and nothing else; three of a certificate at most. It cannot
+  check the block: it has no internet, and a client checks it. Which
+  certificates it keeps it reads from strfry at most every ten minutes, so
+  that proofs of certificates it does not have, however many, cost no
+  exit's proof its check.
+- It takes certificates of any period from 693, the first exits signed,
+  rather than of the last four. It keeps those of the last four periods
+  whatever their exit does, as before, and older ones while their exit has
+  a current advert there, as it keeps an operator's list, three of a key
+  and period at most, those with a proof first; and a proof while it has
+  its certificate. An exit that comes back sends its own again. Its
+  `strfry.conf` takes events of any age: strfry's default, three years at
+  most, would refuse an exit's first certificate and its proof from 2029.
+- Each exit sends its own certificates and proofs there, as to every relay
+  in `ADVERT_RELAYS`.
 
 ### The exit's own figures (4a, not built yet)
 
@@ -1248,7 +1261,7 @@ else.
 
 | | What | Where |
 | --- | --- | --- |
-| 4a | Stamps (built, not released yet); the relay on the mesh takes and keeps proofs; the exit's figures in its advert | `fips-exit advert`, the relay, fips-exit-proto |
+| 4a | Stamps, and the relay on the mesh taking and keeping proofs (built, not released yet); the exit's figures in its advert | `fips-exit advert`, the relay, fips-exit-proto |
 | 4b | Age and the exit's figures in `find`, with 3c | fips-exit-pay, fips-exit-proto |
 | 4c | The same in fips2go's balloon; `UPLINK_MBIT` in fips2go's exit and fips-ui's exit page | fips2go, fips-ui |
 
@@ -1497,7 +1510,7 @@ Public relays keep lists, or drop them, by their own rules, as any event.
 | 1c | *Served as paid* of a package, once it is over, weighed in sat; the sat paid kept per package (released in 0.14.0) | fips-exit, then fips2go |
 | 2 | The same in fips2go: its own history, the chip and the balloon (released in fips2go 0.20.0) | fips2go |
 | 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` (how, in steps 3a to 3c: *Phase 3, as it is to be built*; 3a released in 0.15.0, 3b in 0.16.0) | fips-exit, then fips2go |
-| 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word (how, in steps 4a to 4c: *Phase 4, as it is to be built*; the stamps built, not released yet) | fips-exit, then fips2go |
+| 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word (how, in steps 4a to 4c: *Phase 4, as it is to be built*; the stamps and the relay on the mesh's part built, not released yet) | fips-exit, then fips2go |
 | 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; each exit carrying its operator's list; the relay on the mesh's policy and its daily pruning. It does not wait for 3 or 4 (released in fips-exit 0.11.0, and in place on the mesh relay's host) | fips-exit and the mesh relay's host, then fips2go and fips-ui |
 
 ## Open questions

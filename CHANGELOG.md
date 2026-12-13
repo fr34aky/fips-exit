@@ -21,6 +21,16 @@ its version, and that section becomes the release's notes
 - `fips-exit advert` sends every certificate it keeps to its relays, not
   those of the last four periods: a client counts the exit's age from the
   first.
+- The relay on the mesh (`relay/`) takes the proofs of the certificates'
+  stamps (kind 1040, by the certificate's author, one path to one Bitcoin
+  attestation), and certificates of any period from 693 on. Its daily
+  prune keeps those of the last four periods as before, older ones while
+  their exit has a current advert there, three of a key and period at
+  most, and a proof while its certificate is there. Its `strfry.conf`
+  takes events of any age, as an exit's first certificate grows old.
+  Update a relay on the mesh with the files of `relay/` from this release,
+  `strfry.conf` among them, before its exits update, or it refuses what
+  they send until it is.
 
 ## [0.16.0] - 2026-12-13
 

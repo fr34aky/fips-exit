@@ -3,10 +3,12 @@
 whose author no current exit advert there names, and notes each one it
 deletes in PRUNED, which write-policy.py reads: no older list of that author
 is taken again (docs/relay-on-the-mesh.md). And every exit's certificate of
-its token keys of a period older than the last four, which write-policy.py
-takes no more either; every buyer's report past its expiration, where strfry
-has not deleted it yet; and every name put to a report the relay no longer
-has. Nothing is noted of those.
+its token keys of a period older than the last four whose exit has no
+current advert here, and every proof of a stamp whose certificate the relay
+no longer has (write-policy.py takes them again, when the exit is back and
+sends them); every buyer's report past its expiration, where strfry has not
+deleted it yet; and every name put to a report the relay no longer has.
+Nothing is noted of those.
 
 An advert is current when it was published in the last day and its
 expiration is still ahead: an exit publishes one every hour, valid for three,
@@ -33,9 +35,12 @@ PRUNED = os.environ.get("PRUNED", os.path.join(os.path.dirname(os.path.abspath(_
                                                "operator-lists-pruned"))
 HEX64 = re.compile(r"[0-9a-f]{64}")
 DAY = 86400
-# The certificates' periods, and how many of them are kept (write-policy.py).
+# The certificates' periods, and how many of them are kept whatever their
+# exit does (write-policy.py); and the proofs of their stamps.
 PERIOD = 2_592_000
 PERIODS_KEPT = 4
+SETS_A_PERIOD = 3
+STAMP_KIND = 1040
 # Deleted in batches of this many ids, so that no command line grows long.
 BATCH = 500
 # Buyers' reports, and the names put to them (write-policy.py).
@@ -43,10 +48,10 @@ REPORT = "fips-exit-report"
 NAMED = "fips-exit-named"
 
 
-def scan(d=None, t=None):
+def scan(d=None, t=None, question=None):
     """Every event of fips-exit's kind with this `d`, or this `t`, that
-    strfry holds."""
-    asked = json.dumps({"kinds": [30078], **({"#d": [d]} if d else {"#t": [t]})})
+    strfry holds; or every event of `question`, a filter."""
+    asked = json.dumps(question or {"kinds": [30078], **({"#d": [d]} if d else {"#t": [t]})})
     out = subprocess.run(STRFRY + ["scan", asked], check=True, capture_output=True, text=True).stdout
     for line in out.splitlines():
         line = line.strip()
@@ -65,20 +70,58 @@ def delete(events):
         subprocess.run(STRFRY + ["delete", "--filter=" + json.dumps({"ids": ids})], check=True)
 
 
+def current_exits(now):
+    """The authors of the current adverts, and the operators they name."""
+    exits, operators = set(), set()
+    for advert in scan("fips-exit"):
+        try:
+            current = int(advert["created_at"]) >= now - DAY and int(value(advert, "expiration")) > now
+        except (TypeError, ValueError, KeyError):
+            continue
+        if not current:
+            continue
+        exits.add(advert["pubkey"])
+        operator = value(advert, "operator")
+        if operator and HEX64.fullmatch(operator):
+            operators.add(operator)
+    return exits, operators
+
+
 def certificates(now):
     """Delete the certificates of the periods older than the last
-    PERIODS_KEPT."""
-    old = []
+    PERIODS_KEPT whose exit has no current advert, and those of one key and
+    period past SETS_A_PERIOD, keeping those with a proof first (the policy
+    counts them only in memory, since it started); then the proofs of the
+    stamps of certificates the relay does not have."""
+    exits, _ = current_exits(now)
+    # Only what is a proof of a certificate, by its `k`: a proof of anything
+    # else the host's own keys keep stays.
+    proofs = [event for event in scan(question={"kinds": [STAMP_KIND]}) if ["k", "30078"] in event.get("tags", [])]
+    proven = {(value(event, "e"), event["pubkey"]) for event in proofs}
+    old, sets = [], {}
     for event in scan(t="fips-exit-tokens"):
         period = value(event, "period") or ""
         # Only what is a certificate, by its `d`: whatever else the host's
         # own keys keep under that `t` stays.
-        if (re.fullmatch(r"0|[1-9][0-9]{0,19}", period) and int(period) <= now // PERIOD - PERIODS_KEPT
+        if not (re.fullmatch(r"0|[1-9][0-9]{0,19}", period)
                 and (value(event, "d") or "").startswith(f"fips-exit-tokens:{period}:")):
+            continue
+        if int(period) <= now // PERIOD - PERIODS_KEPT and event["pubkey"] not in exits:
             old.append(event)
+        else:
+            sets.setdefault((event["pubkey"], period), []).append(event)
+    kept = set()
+    for events in sets.values():
+        events.sort(key=lambda event: ((event["id"], event["pubkey"]) not in proven, event["id"]))
+        old += events[SETS_A_PERIOD:]
+        kept |= {(event["id"], event["pubkey"]) for event in events[:SETS_A_PERIOD]}
     if old:
         delete(old)
         print(f"pruned {len(old)} certificate(s) of token keys", file=sys.stderr)
+    gone = [event for event in proofs if (value(event, "e"), event["pubkey"]) not in kept]
+    if gone:
+        delete(gone)
+        print(f"pruned {len(gone)} proof(s) of a certificate the relay does not have", file=sys.stderr)
 
 
 def reports_and_names(now):
@@ -107,15 +150,7 @@ def reports_and_names(now):
 def operator_lists(now):
     """Delete the operators' lists that no current advert names, and note
     them in PRUNED."""
-    named = set()
-    for advert in scan("fips-exit"):
-        try:
-            current = int(advert["created_at"]) >= now - DAY and int(value(advert, "expiration")) > now
-        except (TypeError, ValueError, KeyError):
-            continue
-        operator = value(advert, "operator")
-        if current and operator and HEX64.fullmatch(operator):
-            named.add(operator)
+    _, named = current_exits(now)
     gone = [event for event in scan("fips-exit-operator-list") if event["pubkey"] not in named]
     if not gone:
         return

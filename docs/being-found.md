@@ -34,6 +34,7 @@ ADVERT_RELAYS="default wss://relay.example.org"   # where to say it: default, an
 ADVERT_NAME="An exit"                    # optional, up to 40 characters
 ADVERT_ABOUT="In a rack in Frankfurt"    # optional, up to 200
 COUNTRY=DE                               # optional: where the exit is, ISO 3166-1 alpha-2
+UPLINK_MBIT=100                          # optional: the uplink's speed in Mbit/s, 1 to 100000
 ```
 
 A value in double quotes is taken as it is, a `#` included; outside quotes
@@ -106,6 +107,17 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   mint named) says `paid` instead, with what the service says it costs: the
   price, the packages, the mints, the port. Anyone can read it. The country
   is your claim; nobody checks it.
+- **The exit's own figures**, said in the advert as its word
+  ([Reputation](reputation.md), *The exit's own figures*): the uplink's
+  speed `UPLINK_MBIT` names (`["uplink", "100"]`), and how much of the last
+  30 days the exit was up, in per mille (`["up", "995"]`), as these runs
+  found it. Each run that publishes keeps when it ran, and whether it found
+  the exit running, in `/var/lib/fips-exit/up.json`, readable by anyone:
+  the time between two runs at most 90 minutes apart that both found it
+  running was time it was up; an hour with no run, the timer stopped or
+  the machine off, was not. Said once the first run kept is a week old; of
+  an exit younger than 30 days, the share of the time since then. `advert
+  show` says what a run would, and keeps nothing.
 - fips2go lists exits that say `open`, `allow-list` or `paid` (`paid`
   since 0.14.0, with their price and country), and can search for exits
   in one country.

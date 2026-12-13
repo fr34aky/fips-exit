@@ -1003,6 +1003,17 @@ MAX_NAME, MAX_ABOUT = 40, 200
 MAX_PRICE = 10**12
 MAX_MINTS, MAX_MINT_BYTES = 4, 256
 MAX_PACKAGES = 8
+# The exit's own figures (docs/reputation.md, *The exit's own figures*): the
+# fastest uplink an advert may say, in Mbit/s (UPLINK_MBIT), and `up`, in
+# per mille, measured by these runs: the time between two runs that both
+# found the exit running, at most UP_GAP apart, is time it was up, over the
+# last UP_WINDOW; said once the first run kept is UP_FIRST old. Each run is
+# kept in UP_RECORD, readable by anyone, as the advert says it anyway.
+MAX_UPLINK_MBIT = 100_000
+UP_RECORD = os.environ.get("FIPS_EXIT_UP_RECORD", "/var/lib/fips-exit/up.json")
+UP_WINDOW = 30 * 86400
+UP_GAP = 5400
+UP_FIRST = 7 * 86400
 MAX_RELAYS = 12
 # Where an advert goes when ADVERT_RELAYS says `default`, and what
 # `fips-exit-pay find` and fips2go ask unless told otherwise. First a relay
@@ -1246,8 +1257,9 @@ def advert_tags(advert, now):
     """The tags of an advert as written at `now`, in the one order every
     publisher writes them, or AdvertError for an advert no client would
     list. `advert` is as payd/proto/vectors/advert.json writes one: access,
-    name, about, optionally country and operator (a key, hex), expires, and
-    terms, which is None unless the access is paid."""
+    name, about, optionally country, operator (a key, hex), uplink_mbit and
+    up_permille, expires, and terms, which is None unless the access is
+    paid."""
     access, terms = advert["access"], advert.get("terms")
     if access not in ACCESS_WORDS:
         raise AdvertError(f"access is one of {', '.join(ACCESS_WORDS)}")
@@ -1265,6 +1277,9 @@ def advert_tags(advert, now):
     operator = advert.get("operator")
     if operator is not None and not (isinstance(operator, str) and HEX_KEY.fullmatch(operator)):
         raise AdvertError("the operator is not a key: 64 lowercase hex digits")
+    uplink, up = advert.get("uplink_mbit"), advert.get("up_permille")
+    if (uplink is not None and not _whole(uplink, 1, MAX_UPLINK_MBIT)) or (up is not None and not _whole(up, 0, 1000)):
+        raise AdvertError(f"the uplink is 1 to {MAX_UPLINK_MBIT} Mbit/s, and up 0 to 1000 per mille")
     tags = [["d", D_TAG], ["v", VERSION], ["access", access]]
     if advert["name"]:
         tags.append(["name", advert["name"]])
@@ -1274,6 +1289,10 @@ def advert_tags(advert, now):
         tags.append(["country", country])
     if operator is not None:
         tags.append(["operator", operator])
+    if uplink is not None:
+        tags.append(["uplink", str(uplink)])
+    if up is not None:
+        tags.append(["up", str(up)])
     if terms is not None:
         methods, mints, packages = terms["methods"], terms["mints"], terms["packages"]
         ids = [package["id"] for package in packages]
@@ -3151,6 +3170,58 @@ def public_directory(path):
         os.chmod(directory, 0o755)
 
 
+def read_up_record():
+    """The runs UP_RECORD keeps, [[when, 1 where the exit was running or 0],
+    ...], the oldest first; none where there is none, or it does not read."""
+    try:
+        with open(UP_RECORD) as file:
+            runs = json.load(file)["runs"]
+    except (OSError, ValueError, RecursionError, KeyError, TypeError):
+        return []
+    if not (isinstance(runs, list) and all(isinstance(run, list) and len(run) == 2 and _whole(run[0], 0, 2**63)
+                                           and run[1] in (0, 1) for run in runs)):
+        return []
+    return sorted(runs)
+
+
+def up_runs(now, running):
+    """The runs kept, and this one, of the last UP_WINDOW (and the one
+    before them, from which the window's first stretch counts)."""
+    runs = [run for run in read_up_record() if run[0] < now] + [[now, 1 if running else 0]]
+    older = [run for run in runs if run[0] < now - UP_WINDOW]
+    return older[-1:] + [run for run in runs if run[0] >= now - UP_WINDOW]
+
+
+def keep_up_record(now, running):
+    """This run in UP_RECORD, with up_runs's others. The runs kept now."""
+    runs = up_runs(now, running)
+    try:
+        public_directory(os.path.dirname(UP_RECORD))
+        part = f"{UP_RECORD}.{os.getpid()}.part"
+        with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), "w") as file:
+            json.dump({"runs": runs}, file, separators=(",", ":"))
+        os.chmod(part, 0o644)
+        os.replace(part, UP_RECORD)
+    except OSError as error:
+        print(f"fips-exit: this run is not kept in {UP_RECORD}: {error}", file=sys.stderr)
+    return runs
+
+
+def up_permille(runs, now):
+    """The share of the last UP_WINDOW, or of the time since the first run
+    where that is shorter, that the exit was up, in per mille, as `runs`
+    found it: the time between two runs that both found it running, at
+    most UP_GAP apart. None where the first run is not UP_FIRST old."""
+    if not runs or runs[0][0] > now - UP_FIRST:
+        return None
+    start = max(now - UP_WINDOW, runs[0][0])
+    up = 0
+    for (was, running), (then, still) in zip(runs, runs[1:]):
+        if running and still and then - was <= UP_GAP and then > start:
+            up += min(then, now) - max(was, start)
+    return min(1000, round(1000 * up / (now - start)))
+
+
 def write_advert_state(state):
     """ADVERT_STATE, whole: what the run did. Readable by anyone, as all of
     it is public: the advert, where it went, and the operator's list."""
@@ -3224,10 +3295,17 @@ def advert(what, state):
             print("fips-exit: no longer on the local network")
         print("fips-exit: no advert: the exit is not running")
         state["why"] = "the exit is not running"
+        keep_up_record(int(time.time()), False)
         return
     key_path = config.get("FIPS_KEY") or "/etc/fips/fips.key"
     try:
         urls = parse_relays(relays) if what == "publish" and relays.strip() else []
+        uplink = config.get("UPLINK_MBIT", "").strip() or None
+        if uplink is not None:
+            if not (re.fullmatch(r"[1-9][0-9]{0,5}", uplink) and int(uplink) <= MAX_UPLINK_MBIT):
+                raise AdvertError(f"UPLINK_MBIT is the uplink's speed in Mbit/s, 1 to {MAX_UPLINK_MBIT}, "
+                                  f"not {shown(uplink, 20)!r}")
+            uplink = int(uplink)
         operator = config.get("OPERATOR", "").strip() or None
         if operator is not None:
             try:
@@ -3259,6 +3337,9 @@ def advert(what, state):
             "about": " ".join(config.get("ADVERT_ABOUT", "").split()),
             "country": config.get("COUNTRY") or None,
             "operator": operator,
+            "uplink_mbit": uplink,
+            # Kept only by a run that publishes: `show` says what it would.
+            "up_permille": up_permille(keep_up_record(now, True) if what == "publish" else up_runs(now, True), now),
             "expires": now + ADVERT_TTL,
             "terms": terms,
         }, now)

@@ -8,8 +8,8 @@ is to be built, decided with the user (2026-12-12); phase 3a, the exits'
 side, released in 0.15.0; 3b, the buyers' side, released in 0.16.0,
 fips2go's part built (fips2go #180 to #183, 2026-12-13), not released yet;
 3c, the reports shown, not built yet; how phase 4 is to be built, decided
-with the user (2026-12-13), its stamps and the relay on the mesh's part
-built, not released yet.**
+with the user (2026-12-13), its stamps, the relay on the mesh's part and
+the exit's own figures built, not released yet.**
 Decided with the user that day: what a client measures, states rather than a
 score, and no probing; for what is published, reports weighted by what was
 paid, anonymous unless the reporter puts their name to one, never the
@@ -1229,16 +1229,26 @@ else.
 - Each exit sends its own certificates and proofs there, as to every relay
   in `ADVERT_RELAYS`.
 
-### The exit's own figures (4a, not built yet)
+### The exit's own figures (4a)
 
-- `UPLINK_MBIT=` in the config, the operator's word: `["uplink",
-  "<Mbit/s>"]` in the advert.
-- *Up*, measured by the advert's own runs: the share of the last 720
-  hours in which a run found the exit running, an hour without a run
-  counted as down, kept by the script: `["up", "<per mille>"]`. Not said
-  before a week of runs.
-- Both read by fips-exit-proto as optional, and shown as the exit's word:
-  *it says: 100 Mbit/s, up 99.5% of 30 days*.
+- `UPLINK_MBIT=` in the config, the operator's word, 1 to 100,000:
+  `["uplink", "<Mbit/s>"]` in the advert, after `operator` and before the
+  terms.
+- *Up*, measured by the advert's own runs: each run that publishes keeps
+  when it ran and whether it found the exit running, in
+  `/var/lib/fips-exit/up.json`, the runs of the last 30 days. The time
+  between two runs that both found it running, at most 90 minutes apart,
+  was up; an hour without a run counts as down, as do the hours around a
+  run that found it stopped. `["up", "<per mille>"]`, 0 to 1000, of the
+  last 30 days, or of the time since the first run where that is shorter;
+  not said before the first run is a week old. A run a minute late each
+  hour loses nothing.
+- Both read by fips-exit-proto as optional (`uplink_mbit`, `up_permille`):
+  a value out of bounds, or not written as the advert writes a number,
+  says nothing, and the exit is listed without it, as with an operator
+  that is not a key. Shown as the exit's word: *it says: 100 Mbit/s, up
+  99.5% of 30 days*. The vectors in `payd/proto/vectors/advert.json` have
+  the cases.
 
 ### Reading the age (4b, with 3c)
 
@@ -1261,7 +1271,7 @@ else.
 
 | | What | Where |
 | --- | --- | --- |
-| 4a | Stamps, and the relay on the mesh taking and keeping proofs (built, not released yet); the exit's figures in its advert | `fips-exit advert`, the relay, fips-exit-proto |
+| 4a | Stamps, the relay on the mesh taking and keeping proofs, and the exit's figures in its advert (built, not released yet) | `fips-exit advert`, the relay, fips-exit-proto |
 | 4b | Age and the exit's figures in `find`, with 3c | fips-exit-pay, fips-exit-proto |
 | 4c | The same in fips2go's balloon; `UPLINK_MBIT` in fips2go's exit and fips-ui's exit page | fips2go, fips-ui |
 
@@ -1510,7 +1520,7 @@ Public relays keep lists, or drop them, by their own rules, as any event.
 | 1c | *Served as paid* of a package, once it is over, weighed in sat; the sat paid kept per package (released in 0.14.0) | fips-exit, then fips2go |
 | 2 | The same in fips2go: its own history, the chip and the balloon (released in fips2go 0.20.0) | fips2go |
 | 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` (how, in steps 3a to 3c: *Phase 3, as it is to be built*; 3a released in 0.15.0, 3b in 0.16.0) | fips-exit, then fips2go |
-| 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word (how, in steps 4a to 4c: *Phase 4, as it is to be built*; the stamps and the relay on the mesh's part built, not released yet) | fips-exit, then fips2go |
+| 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word (how, in steps 4a to 4c: *Phase 4, as it is to be built*; 4a, the exits' side, built, not released yet) | fips-exit, then fips2go |
 | 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; each exit carrying its operator's list; the relay on the mesh's policy and its daily pruning. It does not wait for 3 or 4 (released in fips-exit 0.11.0, and in place on the mesh relay's host) | fips-exit and the mesh relay's host, then fips2go and fips-ui |
 
 ## Open questions

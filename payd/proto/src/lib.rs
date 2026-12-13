@@ -24,6 +24,12 @@
 //!                                        shown only where the operator's
 //!                                        own list names the exit too
 //!                                        ([`operator`])
+//! ["uplink", "100"]                      optional: the uplink's speed in
+//!                                        Mbit/s, the operator's word
+//! ["up", "995"]                          optional: the share of the last
+//!                                        30 days the exit was up, in per
+//!                                        mille, as its advert's own hourly
+//!                                        runs found it
 //! ["price", "2000000"]                   paid: millisatoshi per gigabyte
 //! ["pay", "bolt11", "cashu", …]          paid: the ways of paying on offer
 //! ["port", "5170"]                       paid: the payment service, a TCP
@@ -111,6 +117,10 @@ pub const MAX_PACKAGE_ID: usize = 20;
 pub const MAX_PACKAGE_BYTES: u64 = 1_000_000_000_000_000;
 pub const MAX_PACKAGE_SAT: u64 = 100_000_000_000;
 pub const MAX_PACKAGE_DAYS: u32 = 3660;
+/// The fastest uplink an advert may say, in Mbit/s, and the most of `up`,
+/// in per mille.
+pub const MAX_UPLINK_MBIT: u32 = 100_000;
+pub const MAX_UP_PERMILLE: u16 = 1000;
 /// An advert may be dated this far ahead (clocks differ), and may not claim
 /// to be valid for longer than this.
 pub const MAX_SKEW_SECS: u64 = 600;
@@ -328,6 +338,12 @@ pub struct Advert {
     /// until that operator's own list names the exit too
     /// ([`operator::List::names`]).
     pub operator: Option<String>,
+    /// The uplink's speed the operator says, in Mbit/s: 1 to
+    /// [`MAX_UPLINK_MBIT`].
+    pub uplink_mbit: Option<u32>,
+    /// The share of the last 30 days the exit says it was up, in per mille:
+    /// 0 to [`MAX_UP_PERMILLE`]. The exit's word too.
+    pub up_permille: Option<u16>,
     /// Unix seconds until which the advert is valid.
     pub expires: u64,
     /// What it costs: there if and only if `access` is [`Access::Paid`].
@@ -351,6 +367,8 @@ pub enum Invalid {
     Terms,
     /// The operator is not a key ([`operator::is_key`]).
     Operator,
+    /// The uplink or `up` is out of its bounds.
+    Figures,
 }
 
 impl fmt::Display for Invalid {
@@ -362,6 +380,7 @@ impl fmt::Display for Invalid {
             Invalid::AccessAndTerms => "terms go with access paid, and only with it",
             Invalid::Terms => "the terms are out of bounds",
             Invalid::Operator => "the operator is not a key: 64 lowercase hex digits",
+            Invalid::Figures => "the uplink is 1 to 100000 Mbit/s, and up 0 to 1000 per mille",
         })
     }
 }
@@ -479,6 +498,11 @@ impl Advert {
         if self.operator.as_deref().is_some_and(|key| !operator::is_key(key)) {
             return Err(Invalid::Operator);
         }
+        if self.uplink_mbit.is_some_and(|mbit| !(1..=MAX_UPLINK_MBIT).contains(&mbit))
+            || self.up_permille.is_some_and(|up| up > MAX_UP_PERMILLE)
+        {
+            return Err(Invalid::Figures);
+        }
         let tag = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<String>>();
         let mut tags = vec![tag(&["d", D_TAG]), tag(&["v", VERSION]), tag(&["access", self.access.word()])];
         if !self.name.is_empty() {
@@ -492,6 +516,12 @@ impl Advert {
         }
         if let Some(operator) = &self.operator {
             tags.push(tag(&["operator", operator]));
+        }
+        if let Some(mbit) = self.uplink_mbit {
+            tags.push(tag(&["uplink", &mbit.to_string()]));
+        }
+        if let Some(up) = self.up_permille {
+            tags.push(tag(&["up", &up.to_string()]));
         }
         if let Some(terms) = &self.terms {
             tags.push(tag(&["price", &terms.price_msat_per_gb.to_string()]));
@@ -552,12 +582,19 @@ impl Advert {
         // An operator that is not a key names nobody: the exit is listed,
         // as one without an operator.
         let operator = value(tags, "operator").flatten().filter(|key| operator::is_key(key)).map(str::to_string);
+        // The exit's figures, likewise: one out of its bounds says nothing,
+        // and the exit is listed without it.
+        let figure = |name: &str, digits: usize| value(tags, name).flatten().and_then(|text| number(text, digits));
+        let uplink_mbit = figure("uplink", 6).and_then(|mbit| u32::try_from(mbit).ok());
+        let up_permille = figure("up", 4).and_then(|up| u16::try_from(up).ok());
         Some(Advert {
             access,
             name: tidy(value(tags, "name").flatten().unwrap_or(""), MAX_NAME),
             about: tidy(value(tags, "about").flatten().unwrap_or(""), MAX_ABOUT),
             country,
             operator,
+            uplink_mbit: uplink_mbit.filter(|mbit| (1..=MAX_UPLINK_MBIT).contains(mbit)),
+            up_permille: up_permille.filter(|up| *up <= MAX_UP_PERMILLE),
             expires,
             terms,
         })
@@ -613,6 +650,11 @@ mod tests {
             about: text(&value["about"]),
             country: value.get("country").and_then(Value::as_str).map(str::to_string),
             operator: value.get("operator").and_then(Value::as_str).map(str::to_string),
+            uplink_mbit: value.get("uplink_mbit").and_then(Value::as_u64).map(|mbit| u32::try_from(mbit).unwrap_or(0)),
+            up_permille: value
+                .get("up_permille")
+                .and_then(Value::as_u64)
+                .map(|up| u16::try_from(up).unwrap_or(u16::MAX)),
             expires: number(&value["expires"]),
             terms,
         }

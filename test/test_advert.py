@@ -39,9 +39,10 @@ _loader.exec_module(x)
 # wants Avahi makes the directory, or gives a path of its own.
 _NO_AVAHI = tempfile.TemporaryDirectory()
 x.AVAHI_SERVICE = os.path.join(_NO_AVAHI.name, "services", "fips-exit.service")
-# Never the machine's certificates either: a test's own, where a test wants
-# them.
+# Never the machine's certificates either, nor its record of runs: a test's
+# own, where a test wants them.
 x.CERTIFICATES = os.path.join(_NO_AVAHI.name, "certificates")
+x.UP_RECORD = os.path.join(_NO_AVAHI.name, "up.json")
 
 
 # Never the network beyond loopback: no OpenTimestamps calendar and no block
@@ -703,8 +704,9 @@ class AdvertCommand(unittest.TestCase):
             f.write(bech32("nsec", KEY) + "\n")
         self.config = os.path.join(self.dir.name, "config")
         self.saved = (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT, x.ADVERT_STATE,
-                      x.AVAHI_SERVICE, x.CERTIFICATES)
+                      x.AVAHI_SERVICE, x.CERTIFICATES, x.UP_RECORD)
         x.CERTIFICATES = os.path.join(self.dir.name, "certificates")
+        x.UP_RECORD = os.path.join(self.dir.name, "state", "up.json")
         x.CONFIG = self.config
         x.ADVERT_STATE = os.path.join(self.dir.name, "state", "advert.json")
         # Avahi's, of this test alone, and not there until a test makes it.
@@ -718,7 +720,7 @@ class AdvertCommand(unittest.TestCase):
 
     def restore(self):
         (x.CONFIG, x.mesh_address, x.tun_present, x.PAYD_ADMIN, x.OPERATOR_LEFT, x.ADVERT_STATE,
-         x.AVAHI_SERVICE, x.CERTIFICATES) = self.saved
+         x.AVAHI_SERVICE, x.CERTIFICATES, x.UP_RECORD) = self.saved
 
     def advert_state(self):
         with open(x.ADVERT_STATE) as file:
@@ -2380,6 +2382,115 @@ class StampForm(unittest.TestCase):
             # A negative target, or none.
             for bits in (0x1D80FFFF, 0x1D000000):
                 self.assertFalse(x.proof_of_work(self.HEADER[:72] + struct.pack("<I", bits) + self.HEADER[76:]))
+
+
+class Figures(AdvertCommand):
+    """The exit's own figures in its advert: the uplink the operator says
+    (UPLINK_MBIT), and `up`, measured by the advert's own runs."""
+
+    NOW = 1_800_000_000
+    HOUR = 3600
+    DAY = 86400
+
+    def setUp(self):
+        super().setUp()
+        self.relay = StoreRelay()
+        self.addCleanup(self.relay.close)
+
+    def run_at(self, now, *args):
+        said = io.StringIO()
+        with unittest.mock.patch.object(x.time, "time", return_value=float(now)), contextlib.redirect_stderr(said):
+            status, out = self.run_advert(*args)
+        return status, out, said.getvalue()
+
+    def advert(self):
+        return [event for event in self.relay.held if event["tags"][0] == ["d", "fips-exit"]][-1]
+
+    def hourly(self, days, end=None, running=1, every=3600):
+        end = self.NOW if end is None else end
+        return [[t, running] for t in range(end - days * self.DAY, end, every)]
+
+    def keep(self, runs):
+        os.makedirs(os.path.dirname(x.UP_RECORD), exist_ok=True)
+        with open(x.UP_RECORD, "w") as file:
+            json.dump({"runs": runs}, file)
+
+    def test_the_uplink_is_the_operators_word_in_mbit(self):
+        self.configure(ADVERT_RELAYS=self.relay.url, UPLINK_MBIT="250")
+        status, _, said = self.run_at(self.NOW)
+        self.assertEqual(status, 0, said)
+        self.assertIn(["uplink", "250"], self.advert()["tags"])
+        for wrong in ("0", "0100", "100001", "fast", "1e3", "-5", "1 000"):
+            self.configure(ADVERT_RELAYS=self.relay.url, UPLINK_MBIT=f'"{wrong}"')
+            status, _, said = self.run_at(self.NOW + 60)
+            self.assertNotEqual(status, 0, wrong)
+            self.assertIn("UPLINK_MBIT is the uplink's speed in Mbit/s, 1 to 100000", str(status), wrong)
+        self.configure(ADVERT_RELAYS=self.relay.url)
+        self.run_at(self.NOW + 120)
+        self.assertNotIn("uplink", [tag[0] for tag in self.advert()["tags"]])
+
+    def test_up_is_said_once_a_week_of_runs_is_kept(self):
+        self.configure(ADVERT_RELAYS=self.relay.url)
+        self.keep(self.hourly(7)[1:])
+        self.run_at(self.NOW)
+        self.assertNotIn("up", [tag[0] for tag in self.advert()["tags"]])
+        self.keep(self.hourly(7))
+        self.run_at(self.NOW + 60)
+        self.assertIn(["up", "1000"], self.advert()["tags"])
+        # This run is kept; `show` keeps none, and says what a run would.
+        self.assertEqual(x.read_up_record()[-1], [self.NOW + 60, 1])
+        before = x.read_up_record()
+        out = io.StringIO()
+        with unittest.mock.patch.object(x.time, "time", return_value=float(self.NOW + 3600)), \
+                contextlib.redirect_stdout(out):
+            x.cmd_advert("show")
+        self.assertIn(["up", "1000"], json.loads(out.getvalue().splitlines()[0])["tags"])
+        self.assertEqual(x.read_up_record(), before)
+        self.assertEqual(os.stat(x.UP_RECORD).st_mode & 0o777, 0o644)
+
+    def test_a_run_that_finds_the_exit_stopped_is_kept_too(self):
+        self.configure(ADVERT_RELAYS=self.relay.url)
+        x.tun_present = lambda config: False
+        status, out, _ = self.run_at(self.NOW)
+        self.assertIn("no advert: the exit is not running", out)
+        self.assertEqual(x.read_up_record(), [[self.NOW, 0]])
+
+    def test_what_counts_as_up(self):
+        up = x.up_permille
+        # Every hour for 40 days: the last 30 count, all of them.
+        self.assertEqual(up(self.hourly(40) + [[self.NOW, 1]], self.NOW), 1000)
+        # A timer that runs a minute late each time loses nothing.
+        self.assertEqual(up(self.hourly(40, every=3660) + [[self.NOW, 1]], self.NOW), 1000)
+        # Three runs missed: the four hours between the runs around them are
+        # not up, whatever the exit was.
+        gap = (self.NOW - 10 * self.DAY, self.NOW - 10 * self.DAY + 4 * self.HOUR)
+        runs = [run for run in self.hourly(40) if not gap[0] < run[0] < gap[1]]
+        self.assertEqual(up(runs + [[self.NOW, 1]], self.NOW), round(1000 * (1 - 4 / 720)))
+        # A run that found it stopped: neither hour around it.
+        runs = self.hourly(40) + [[self.NOW, 1]]
+        runs[-100][1] = 0
+        self.assertEqual(up(runs, self.NOW), round(1000 * (1 - 2 / 720)))
+        # Runs on the half hour: of the stretch the window starts in, only
+        # its part in the window counts.
+        runs = self.hourly(40, end=self.NOW - 1800) + [[self.NOW, 1]]
+        runs[-100][1] = 0
+        self.assertEqual(up(runs, self.NOW), round(1000 * (1 - 2 / 720)))
+        # A young exit: of the time since its first run.
+        self.assertEqual(up(self.hourly(8) + [[self.NOW, 1]], self.NOW), 1000)
+        self.assertEqual(up(self.hourly(8, running=0) + [[self.NOW, 1]], self.NOW), 0)
+        self.assertIsNone(up(self.hourly(7)[1:] + [[self.NOW, 1]], self.NOW))
+        self.assertIsNone(up([], self.NOW))
+
+    def test_the_record_keeps_the_last_30_days_and_reads_only_what_it_wrote(self):
+        self.keep(self.hourly(40) + [[self.NOW + 99, 1]])
+        runs = x.keep_up_record(self.NOW, True)
+        self.assertEqual(runs[0], self.hourly(40)[-30 * 24 - 1])
+        self.assertEqual(runs[-1], [self.NOW, 1])
+        self.assertEqual(len(runs), 30 * 24 + 2)
+        for bad in ('{"runs": [[1, 2]]}', '{"runs": [["1", 1]]}', '{"runs": 5}', "[", '{"other": []}'):
+            with open(x.UP_RECORD, "w") as file:
+                file.write(bad)
+            self.assertEqual(x.read_up_record(), [], bad)
 
 
 class ReportForm(unittest.TestCase):

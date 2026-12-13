@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use fips_exit_proto::history::{self, Session, Standing, Summary};
 use fips_exit_proto::report::Problem;
 use fips_exit_proto::tokens::Keys;
-use fips_exit_proto::{Access, Advert, D_TAG, KIND, bytes_shown, date, is_country, operator, stamp};
+use fips_exit_proto::{Access, Advert, D_TAG, KIND, bytes_shown, date, is_country, operator};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tungstenite::Message;
@@ -937,13 +937,7 @@ pub(crate) fn others_of(
         None => explorer::header(height, tls, until),
     };
     let (had, unknown) = explorer::headers(&wanted, &ask);
-    // Kept once a day old: a newer block may yet be replaced by another.
-    let lasting: Vec<(u32, [u8; 80])> = had
-        .iter()
-        .copied()
-        .filter(|(_, header)| stamp::block_time(header).saturating_add(history::DAY) <= at)
-        .collect();
-    if let Err(why) = kept.keep_headers(&lasting) {
+    if let Err(why) = kept.keep_headers(&explorer::lasting(&had, at)) {
         note!(around, "fips-exit-pay: the blocks checked are not kept: {}", plain(&why, 200));
     }
     headers.extend(had);
@@ -2249,7 +2243,7 @@ pub(crate) mod tests {
             reports: Some(summary.clone()),
             named: vec![(key(1), vec![key(11)]), (key(2), vec![key(12), key(13)])],
             keys: Some(Keys::None),
-            age: Some(stamp::Age { since: 1_773_446_400, first: 684, certified: 9, periods: 10 }),
+            age: Some(fips_exit_proto::stamp::Age { since: 1_773_446_400, first: 684, certified: 9, periods: 10 }),
             age_not_shown: None,
         };
         // Followed: 13, who named 2's report after 12; shown first.
@@ -2281,7 +2275,7 @@ pub(crate) mod tests {
             }),
             named: (1..=5).map(|n| (key(n), vec![key(20 + n)])).collect(),
             keys: Some(Keys::Changed),
-            age: Some(stamp::Age { since: 1_796_000_000, first: 693, certified: 1, periods: 1 }),
+            age: Some(fips_exit_proto::stamp::Age { since: 1_796_000_000, first: 693, certified: 1, periods: 1 }),
             age_not_shown: None,
         };
         let lines = others_lines(&one, Some(&HashSet::new()), &plain_advert);

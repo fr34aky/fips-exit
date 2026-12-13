@@ -166,6 +166,16 @@ pub fn header(height: u32, tls: &Arc<rustls::ClientConfig>, until: Instant) -> H
 /// next, the headers had being kept.
 pub const MOST_ASKED: usize = 12;
 
+/// How old a block is before its header is kept for good: a newer one may
+/// yet be replaced by another at its height.
+pub const KEPT_AFTER: u64 = 86_400;
+
+/// Of the headers `had` at `at` (unix seconds), those to keep for good
+/// ([`crate::kept::Kept::keep_headers`]): their blocks [`KEPT_AFTER`] old.
+pub fn lasting(had: &[(u32, [u8; 80])], at: u64) -> Vec<(u32, [u8; 80])> {
+    had.iter().copied().filter(|(_, header)| stamp::block_time(header).saturating_add(KEPT_AFTER) <= at).collect()
+}
+
 /// The headers of the blocks at `heights`, the first [`MOST_ASKED`] of them
 /// asked through `ask` all at once: those had, and why each of the others
 /// is not. A block there is none of (yet) is in neither.
@@ -211,6 +221,16 @@ mod tests {
 
     fn next_bytes() -> [u8; 80] {
         hex_of(NEXT.as_bytes(), 160).unwrap().try_into().unwrap()
+    }
+
+    #[test]
+    fn a_header_is_kept_for_good_once_its_block_is_a_day_old() {
+        let (first, next) = (header_bytes(), next_bytes());
+        let had = [(900_000, first), (900_001, next)];
+        let day_after_next = stamp::block_time(&next) + KEPT_AFTER;
+        assert_eq!(lasting(&had, day_after_next), had.to_vec(), "both a day old");
+        assert_eq!(lasting(&had, day_after_next - 1), vec![(900_000, first)], "the newer not yet");
+        assert_eq!(lasting(&had, 0), vec![]);
     }
 
     fn hash() -> String {

@@ -1317,10 +1317,11 @@ else.
   against it, and `age` counts the certificates that count, given the
   headers. Held to `vectors/stamps.json`, as the relay's reading of a
   proof and the script's checks of a header are.
-- *As built* (fips-exit-pay's `headers` feature): `explorer` without the
-  rest of `find`, for fips2go, which asks its relays with a library of its
-  own but reads headers as `find` does: the same explorers, the same
-  checks, one place.
+- *As built* (fips-exit-pay's `headers` feature): `explorer` and the
+  headers kept (`Kept::headers`, `keep_headers`, and `explorer::lasting`,
+  which says which are a day old) without the rest of `find`, for fips2go,
+  which asks its relays with a library of its own but reads and keeps
+  headers as `find` does: the same explorers, the same checks, one place.
 
 ### fips2go's part (4c)
 

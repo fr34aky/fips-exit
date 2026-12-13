@@ -74,6 +74,11 @@ pub mod tokens;
 #[cfg(feature = "tokens")]
 pub mod report;
 
+/// The proofs of the certificates' stamps, and the age they show
+/// (docs/reputation.md, phase 4).
+#[cfg(feature = "tokens")]
+pub mod stamp;
+
 /// NIP-78 application data: addressable, one per author and `d` tag.
 pub const KIND: u16 = 30078;
 /// The `d` tag that marks an exit's advert.

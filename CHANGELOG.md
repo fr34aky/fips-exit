@@ -68,6 +68,10 @@ its version, and that section becomes the release's notes
   Update a relay on the mesh with the files of `relay/` from this release,
   `strfry.conf` among them, before its exits update, or it refuses what
   they send until it is.
+- `offchain.pub` is no longer among the default relays (`ADVERT_RELAYS=default`,
+  `fips-exit-pay find` and `report`): it has refused adverts from keys
+  outside its web of trust since December 2026, an exit's among them. The
+  relay on the mesh and five public relays remain.
 
 ## [0.16.0] - 2026-12-13
 

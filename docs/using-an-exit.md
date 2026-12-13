@@ -398,7 +398,7 @@ anything but `EXIT`.
 
 - **An exit is found only where it published.** `fips-exit-pay find` asks
   the relays exits publish to by default (one on the mesh, which needs no
-  internet, and six public ones), or those named with `--relays`, and
+  internet, and five public ones), or those named with `--relays`, and
   listens for three seconds to this network, where an exit with
   `ADVERT_MDNS=on` announces itself ([Being found](being-found.md#on-the-local-network));
   an exit that published elsewhere, or a relay this network does not

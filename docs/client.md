@@ -733,7 +733,7 @@ A paid exit counts what all of them use against this node's package.
   [--relays "<url> ..."] [--no-lan] [--history <file>] [--json]` asks
   relays for adverts: those named, or the list an exit publishes to
   when its `ADVERT_RELAYS` says `default`, which fips2go asks
-  too (a relay on the mesh, then six public ones; `default` among those
+  too (a relay on the mesh, then five public ones; `default` among those
   named stands for it). Running it is the consent: it asks only then, and a
   relay that is asked learns that this address looked for an exit (one on
   the mesh: this node's npub). Each
@@ -950,7 +950,7 @@ Each has the answer this design assumes until someone says otherwise.
   published to, and a network may not reach a given public relay (some
   refuse a whole address that many nodes ask from). Decided: a relay on the
   mesh first in the default list, which exits publish to and clients ask
-  over fips alone, and six public relays after it; the list is
+  over fips alone, and five public relays after it; the list is
   `DEFAULT_RELAYS` in `payd/proto/src/lib.rs`, whose test holds the
   `fips-exit` script's equal to it, and fips2go asks the same from
   0.15.0. An exit with `ADVERT_MDNS=on` is also found on its

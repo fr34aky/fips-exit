@@ -107,6 +107,12 @@ fn hold(dir: &Path) -> Result<Held, String> {
 const SEEN: &str = "seen";
 /// Exits noted at most: those listed last.
 const SEEN_KEPT: usize = 1000;
+/// Bitcoin's block headers `find` had, for the age of exits: "<height>
+/// <header, hex>" a line, the highest first, so many at most.
+#[cfg(feature = "find")]
+const HEADERS: &str = "headers";
+#[cfg(feature = "find")]
+const HEADERS_KEPT: usize = 10_000;
 /// The newest list of each operator `find` showed as running an exit, and
 /// when it last did (docs/reputation.md, phase 5): JSON, in [`Kept`]'s
 /// directory.
@@ -312,6 +318,62 @@ impl Kept {
             failed(&file, e)
         })?;
         Ok(file)
+    }
+
+    /// The block headers kept: each checked again as it is read, its work
+    /// within its target ([`fips_exit_proto::stamp::proof_of_work`]), and a
+    /// line that is not one passed over. None kept, none had.
+    #[cfg(feature = "find")]
+    pub fn headers(&self) -> HashMap<u32, [u8; 80]> {
+        use fips_exit_proto::stamp;
+        let Some(text) = self.dir.as_ref().and_then(|dir| std::fs::read_to_string(dir.join(HEADERS)).ok()) else {
+            return HashMap::new();
+        };
+        let unhex = |text: &str| -> Option<[u8; 80]> {
+            let bytes: Option<Vec<u8>> =
+                (0..text.len()).step_by(2).map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok()).collect();
+            bytes?.try_into().ok()
+        };
+        text.lines()
+            .filter_map(|line| {
+                let (height, header) = line.split_once(' ')?;
+                let header = unhex(header).filter(|header| stamp::proof_of_work(header, &stamp::MOST_TARGET))?;
+                Some((height.parse().ok()?, header))
+            })
+            .collect()
+    }
+
+    /// Keep `more` headers beside those kept, as had from the explorers.
+    /// Nowhere to keep them, nothing kept.
+    #[cfg(feature = "find")]
+    pub fn keep_headers(&self, more: &[(u32, [u8; 80])]) -> Result<(), String> {
+        let Some(dir) = self.dir.as_ref() else { return Ok(()) };
+        if more.is_empty() {
+            return Ok(());
+        }
+        let file = dir.join(HEADERS);
+        let failed = |what: &Path, e: std::io::Error| format!("{}: {e}", what.display());
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| failed(dir, e))?;
+        let _held = hold(dir)?;
+        let mut headers = self.headers();
+        headers.extend(more.iter().copied());
+        let mut kept: Vec<(u32, [u8; 80])> = headers.into_iter().collect();
+        kept.sort_by_key(|(height, _)| std::cmp::Reverse(*height));
+        kept.truncate(HEADERS_KEPT);
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let text: String = kept.iter().map(|(height, header)| format!("{height} {}\n", hex(header))).collect();
+        let new = dir.join(format!(".{HEADERS}.{}", std::process::id()));
+        let written = (|| {
+            let mut out = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+            out.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            out.write_all(text.as_bytes())?;
+            out.sync_all()?;
+            std::fs::rename(&new, &file)
+        })();
+        written.map_err(|e| {
+            let _ = std::fs::remove_file(&new);
+            failed(&file, e)
+        })
     }
 
     /// Note that `find` listed the exits `npubs` at `now`; when it first

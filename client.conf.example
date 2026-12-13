@@ -47,6 +47,12 @@ EXIT=
 #HISTORY=/var/lib/fips-exit-client/history
 #HISTORY_EVERY=3600
 
+# Your own Nostr npub, for `fips-exit-pay find` to say which names put to
+# reports of an exit are of people you follow (docs/reputation.md, *Reading
+# reports*). Only then, and only from the public relays, is your follow list
+# read; never by default.
+#NOSTR_NPUB=npub1...
+
 # Rarely changed.
 #NETNS=fips-exit
 #MESH_IF=fips0

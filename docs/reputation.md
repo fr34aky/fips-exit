@@ -514,8 +514,8 @@ advert`, and the relay on the mesh taking certificates. The buyers' side,
 3b, released in 0.16.0: tokens kept at purchase and in payment channels,
 `report`, names and sending in `fips-exit-pay`, the exits carrying reports
 and the relay on the mesh taking them; fips2go's part is built (fips2go
-#180 to #183), not released yet. The reports shown in `find` and fips2go,
-3c, are not built yet.**
+#180 to #183), not released yet. The reports shown in `find`, 3c, are
+built with 4b, not released yet; fips2go's, with 4c, not yet.**
 *Reports* and *Tokens at purchase* above say what phase 3 is for. This is
 how it is to be built: the token scheme, what the payment service and the
 advert do, the events and their tags, what a client keeps and sends, what
@@ -1008,7 +1008,21 @@ weight is the report's.
   the public relays alone, on a connection of its own, never from the
   relay on the mesh, which would learn which fips node that npub is.
   With `--json`: `reports` (`sat`, `count`, `by_problem`, `named`) and
-  `tokens` (`given`, `none` or `changed`).
+  `token_keys` (`given`, `none` or `changed`; `tokens` is the purchases'
+  of 3b).
+- *As built* (fips-exit-pay, `seen`): asked of the relays that answered
+  the adverts, once the exits to list are known, on a connection of its
+  own to each: the certificates and proofs of those listed, by author; the
+  reports of the paid ones, by `p`, since 30 days ago; the names of up to
+  1000 of their report keys, by `d`, 100 at a time. Each question is asked
+  500 at a time, older and older, up to 2000 from one relay; one cut short
+  there is said. *Gives no tokens* and *changed* only where a relay that
+  carries the exit's advert answered all it was asked of the certificates.
+  A name counts where its proof is the report key's, for its author and
+  the exit, and the report is counted: of each report, one name shown,
+  one the user follows first. The follow list is read only where a report
+  is named, the newest three of each public relay asked, and the newest
+  that holds taken.
 - *As built* (fips-exit-proto 0.10.0): `report::Summary::of` counts an
   exit's reports (the newest of each report key, of the last 30 days, that
   weigh anything), and `tokens::Keys::of` says what its certificates of a
@@ -1152,9 +1166,9 @@ Proposed here, and confirmed by the user on 2026-12-12:
 ## Phase 4, as it is to be built
 
 **Status: decided with the user on 2026-12-13; built in the order of
-*What changes where* below. 4a, on the exits: the stamps and the relay on
-the mesh's part are built, not released yet; the exit's own figures are
-not built yet. 4b and 4c, what clients show, are not built yet.**
+*What changes where* below. 4a, on the exits (the stamps, the relay on
+the mesh's part and the exit's own figures), and 4b, what `find` shows,
+are built, not released yet; 4c, fips2go's, is not built yet.**
 *Age* and *What the exit says of itself* above say what phase 4 is for.
 This is how it is to be built.
 
@@ -1281,6 +1295,17 @@ else.
 - Shown: the day of the earliest block that proves a certificate that
   counts, and how many periods since the first that has one have one, the
   current period among them (*Age* above).
+- *As built* (fips-exit-pay, `explorer` and `seen`): the proofs are asked
+  with the certificates; each header is asked of both explorers by height
+  (`/api/block-height/<n>`, then `/api/block/<hash>/header`), HTTP/1.0 over
+  TLS, its hash the one named and its work within its target. Twelve
+  blocks at most in a run, all at once, the rest the next time; a header
+  is kept in `headers` in the state directory once its block is a day old,
+  and checked again as it is read. A block an explorer says there is none
+  of proves nothing; one that cannot be had keeps the age that needs it
+  from being shown, and is said once. With `--json`: `age` (`since`,
+  `first_period`, `certified`, `periods`), `age_not_shown`, and `says`
+  (`uplink_mbit`, `up_permille`), the exit's own figures.
 - *As built* (fips-exit-proto 0.10.0, `stamp`): `Proof::read` reads a
   proof's event as the relay on the mesh takes one, `block_hash`,
   `proof_of_work` (no target easier than 2^180) and `holds` check a header
@@ -1293,7 +1318,7 @@ else.
 | | What | Where |
 | --- | --- | --- |
 | 4a | Stamps, the relay on the mesh taking and keeping proofs, and the exit's figures in its advert (built, not released yet) | `fips-exit advert`, the relay, fips-exit-proto |
-| 4b | Age and the exit's figures in `find`, with 3c | fips-exit-pay, fips-exit-proto |
+| 4b | Age and the exit's figures in `find`, with 3c (built, not released yet) | fips-exit-pay, fips-exit-proto |
 | 4c | The same in fips2go's balloon; `UPLINK_MBIT` in fips2go's exit and fips-ui's exit page | fips2go, fips-ui |
 
 4a is to be released before 2027-01-01: period 693 ends on 2027-01-02, and
@@ -1540,8 +1565,8 @@ Public relays keep lists, or drop them, by their own rules, as any event.
 | 1b | *Served as paid*, and *avoid* for it (released in 0.13.0) | fips-exit |
 | 1c | *Served as paid* of a package, once it is over, weighed in sat; the sat paid kept per package (released in 0.14.0) | fips-exit, then fips2go |
 | 2 | The same in fips2go: its own history, the chip and the balloon (released in fips2go 0.20.0) | fips2go |
-| 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` (how, in steps 3a to 3c: *Phase 3, as it is to be built*; 3a released in 0.15.0, 3b in 0.16.0) | fips-exit, then fips2go |
-| 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word (how, in steps 4a to 4c: *Phase 4, as it is to be built*; 4a, the exits' side, built, not released yet) | fips-exit, then fips2go |
+| 3 | Tokens at purchase in denominations, the period certificate with the token keys; reports, anonymous or named, weighed in sats, and *N reports* in `find` (how, in steps 3a to 3c: *Phase 3, as it is to be built*; 3a released in 0.15.0, 3b in 0.16.0, 3c in `find` built, not released yet) | fips-exit, then fips2go |
+| 4 | Age: period certificates stamped with OpenTimestamps and shown; the exit's own figures in its advert, shown as its word (how, in steps 4a to 4c: *Phase 4, as it is to be built*; 4a, the exits' side, and 4b, `find`, built, not released yet) | fips-exit, then fips2go |
 | 5 | Operators that want to be known: the operator's list, `OPERATOR` and its tag, the second question, the kept lists, *run by* in `find`; each exit carrying its operator's list; the relay on the mesh's policy and its daily pruning. It does not wait for 3 or 4 (released in fips-exit 0.11.0, and in place on the mesh relay's host) | fips-exit and the mesh relay's host, then fips2go and fips-ui |
 
 ## Open questions

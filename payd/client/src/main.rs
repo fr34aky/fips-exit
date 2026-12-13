@@ -20,6 +20,7 @@ fn main() -> ExitCode {
             client_config: fips_exit_pay::CLIENT_CONFIG,
             lan: &fips_exit_pay::lan,
             certificates: None,
+            headers: None,
         },
     );
     ExitCode::from(ended)

@@ -105,7 +105,7 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   [--operator <npub>] [--relays "<url> ..."] [--no-lan] [--history <file>]
   [--json]` lists the exits that
   advertise on Nostr, asked of the relays exits publish to by default (a
-  relay on the mesh, and six public ones; [Being found](being-found.md)) or
+  relay on the mesh, and five public ones; [Being found](being-found.md)) or
   of the relays named (`wss://`, or `ws://<npub>.fips` on the mesh;
   `default` among them stands for that list), only when it is run.
   Meanwhile it listens for three seconds on the local network, but with

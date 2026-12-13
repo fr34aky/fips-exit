@@ -514,7 +514,7 @@ class Relays(unittest.TestCase):
                          ["wss://mine.example", *x.DEFAULT_RELAYS])
         self.assertEqual(x.parse_relays("default, default"), x.DEFAULT_RELAYS)
         # The same relay written another way is the same relay.
-        self.assertEqual(x.parse_relays("default wss://NOS.LOL/ wss://offchain.pub:443"), x.DEFAULT_RELAYS)
+        self.assertEqual(x.parse_relays("default wss://NOS.LOL/ wss://relay.primal.net:443"), x.DEFAULT_RELAYS)
         # The mesh relay first, every one of them a relay, and room for more.
         self.assertTrue(x.DEFAULT_RELAYS[0].startswith("ws://npub1") and x.DEFAULT_RELAYS[0].endswith(".fips"))
         for url in x.DEFAULT_RELAYS:

@@ -99,7 +99,6 @@ pub const VERSION: &str = "1";
 pub const DEFAULT_RELAYS: &[&str] = &[
     "ws://npub1lx2m36mtzpvae7caw6tphqzhuyufg82y63p8lvd8n6nvkdkw0thq08hdpz.fips",
     "wss://nos.lol",
-    "wss://offchain.pub",
     "wss://relay.snort.social",
     "wss://relay.nostr.net",
     "wss://nostr.bitcoiner.social",

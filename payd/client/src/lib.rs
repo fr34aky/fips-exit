@@ -113,7 +113,7 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
   find    [--country CC] [--free | --paid] [--operator <npub>] [--relays \"<url> ...\"] [--no-lan]
           [--history <file>] [--json]
                                      exits that advertise themselves on Nostr, asked of the relays exits
-                                     publish to (a relay on the mesh, and six public ones), or of those
+                                     publish to (a relay on the mesh, and five public ones), or of those
                                      named (`default` among them stands for that list); and those that
                                      announce themselves on this network (mDNS), but with --no-lan. Each
                                      with what this node's own sessions through it say, from

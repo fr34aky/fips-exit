@@ -192,16 +192,17 @@ class Policy(unittest.TestCase):
             self.assertFalse(policy.token_key(base64.b64decode(case["der"])), case["case"])
         self.assertEqual(policy.key_set_id(KEYS), TOKEN_VECTORS["key_set"])
 
-    def test_an_exits_certificate_is_taken_in_its_form_of_the_periods_it_keeps(self):
+    def test_an_exits_certificate_is_taken_in_its_form_of_period_693_or_later(self):
         now = int(time.time())
         current = now // PERIOD
-        taken = [certificate(), certificate(keys=[]), certificate(current - 3), certificate(pubkey=OTHER)]
+        taken = [certificate(), certificate(keys=[]), certificate(policy.FIRST_PERIOD, pubkey=OPERATOR),
+                 certificate(pubkey=OTHER)]
         # The next period's, once it is dated: a week before it begins.
         if now >= (current + 1) * PERIOD - AHEAD:
             taken.append(certificate(current + 1))
         self.assertEqual(self.verdicts(*taken), ["accept"] * len(taken))
         refused = [
-            certificate(current - 4),                                   # pruned here
+            certificate(policy.FIRST_PERIOD - 1),                       # before any exit signed one
             certificate(current + 2),                                   # dated ahead
             certificate(more=[["expiration", str(now + 86400)]]),        # never to go away
             certificate(more=[["name", "x"]]),                          # nothing else
@@ -214,17 +215,19 @@ class Policy(unittest.TestCase):
         answers = self.answers(*refused)
         self.assertEqual([a["action"] for a in answers], ["reject"] * len(refused))
         self.assertTrue(all(a["msg"].startswith("blocked: ") for a in answers))
-        self.assertIn("keeps no more", answers[0]["msg"])
+        self.assertIn("a certificate of period 693, the first exits signed, or later", answers[0]["msg"])
 
     def test_one_key_gives_three_key_sets_of_a_period_at_most(self):
+        policy._sets.clear()
         sets = [KEYS, [], KEYS[:4] + [SPARE], [SPARE] + KEYS[1:]]
-        current = int(time.time()) // PERIOD
-        answers = self.answers(*[certificate(keys=keys) for keys in sets],
-                               certificate(keys=sets[0]),                     # one it has, again
-                               certificate(keys=sets[3], pubkey=OTHER),       # another key's
-                               certificate(current - 1, keys=sets[3]))        # another period's
-        self.assertEqual([a["action"] for a in answers], ["accept"] * 3 + ["reject"] + ["accept"] * 3)
-        self.assertIn("3 certificates of a period at most", answers[3]["msg"])
+        now = 700 * PERIOD + 86400
+        answers = [policy.decide({"type": "new", "event": event, "sourceType": "IP4"}, now) for event in
+                   [certificate(700, keys=keys) for keys in sets]
+                   + [certificate(700, keys=sets[0]),                     # one it has, again
+                      certificate(700, keys=sets[3], pubkey=OTHER),       # another key's
+                      certificate(699, keys=sets[3])]]                    # another period's
+        self.assertEqual([action for action, _ in answers], ["accept"] * 3 + ["reject"] + ["accept"] * 3)
+        self.assertIn("3 certificates of a period at most", answers[3][1])
 
     def test_the_next_periods_certificate_is_taken_from_a_week_before_it(self):
         policy._sets.clear()
@@ -234,9 +237,9 @@ class Policy(unittest.TestCase):
                           ((period + 1) * PERIOD - 1, "accept")]:
             request = {"type": "new", "event": certificate(period + 1), "sourceType": "IP4"}
             self.assertEqual(policy.decide(request, now)[0], want, now - starts)
-        # The current one and the three before it, and none older.
+        # The current one and every one before it, back to the first exits signed.
         now = period * PERIOD
-        for back, want in [(0, "accept"), (3, "accept"), (4, "reject")]:
+        for back, want in [(0, "accept"), (3, "accept"), (4, "accept"), (7, "accept"), (8, "reject")]:
             request = {"type": "new", "event": certificate(period - back), "sourceType": "IP4"}
             self.assertEqual(policy.decide(request, now)[0], want, back)
 
@@ -362,12 +365,89 @@ class Reports(Policy):
         # yet: its name follows it.
         self.assertEqual(self.verdicts(self.certificate, report, name), ["accept"] * 3)
 
+    def proof(self, certificate=None, path=None, by=None, tags=None, created_at=None, attested=None, fork=False):
+        """The proof of a certificate's stamp, as fips-exit advert keeps one,
+        or with another `path` or attestations, another `by`, `tags`."""
+        certificate = certificate or self.certificate
+        root = node = x.Stamp(bytes.fromhex(certificate["id"]))
+        for op in path or [(x.OTS_APPEND, b"a nonce"), (x.OTS_SHA256, b""), (x.OTS_PREPEND, b"a transaction"),
+                           (x.OTS_SHA256, b"")]:
+            node.ops[op] = x.Stamp(x.ots_op(*op, node.msg))
+            node = node.ops[op]
+        node.attested |= attested or {(x.OTS_BITCOIN, x._varuint(900_000))}
+        if fork:
+            root.ops[(x.OTS_PREPEND, b"another")] = other = x.Stamp(b"another" + root.msg)
+            other.attested.add((x.OTS_BITCOIN, x._varuint(900_001)))
+        return x.build_event(by or self.EXIT_SECRET, tags or [["e", certificate["id"]], ["k", "30078"]],
+                             created_at or self.now - 60, kind=1040, content=base64.b64encode(x.ots_file(root)).decode())
+
+    def test_a_proof_is_taken_of_a_certificate_of_its_author_the_relay_keeps(self):
+        self.assertEqual(self.verdicts(self.proof(), held=[self.certificate]), ["accept"])
+        # One taken here a moment ago, before strfry has written it.
+        self.assertEqual(self.verdicts(self.certificate, self.proof()), ["accept", "accept"])
+        answers = self.answers(self.proof())
+        self.assertEqual(answers[0]["action"], "reject")
+        self.assertIn("a proof of a certificate of its author this relay does not have", answers[0]["msg"])
+        self.assertEqual(self.verdicts(self.proof(by=self.secret(1)), held=[self.certificate]), ["reject"])
+        # Nor by another key after a certificate taken here.
+        self.assertEqual(self.verdicts(self.certificate, self.proof(by=self.secret(1))), ["accept", "reject"])
+        # Only a certificate: another event of that id is none.
+        advert_ = dict(advert(pubkey=self.EXIT), id=self.certificate["id"])
+        self.assertEqual(self.verdicts(self.proof(), held=[advert_]), ["reject"])
+
+    def test_a_proof_is_read_as_fips_exit_advert_keeps_one(self):
+        id_ = self.certificate["id"]
+        other = signed.certificate(x, self.EXIT_SECRET, self.period, ders=[])
+        pending = (x.OTS_PENDING, x._varbytes(b"https://alice.btc.calendar.opentimestamps.org"))
+        ripemd = dict(self.proof(), content=base64.b64encode(
+            x.OTS_MAGIC + b"\x01\x08" + bytes.fromhex(id_) + b"\x03\x00" + x.OTS_BITCOIN + b"\x01\x01").decode())
+        long_path = [(x.OTS_APPEND, bytes(31)), (x.OTS_SHA256, b"")] * 130
+        refused = {
+            "another tag": self.proof(tags=[["e", id_], ["k", "30078"], ["t", "x"]]),
+            "no k": self.proof(tags=[["e", id_], ["x", "30078"]]),
+            "another k": self.proof(tags=[["e", id_], ["k", "1"]]),
+            "a relay in e": self.proof(tags=[["e", id_, "wss://relay.example"], ["k", "30078"]]),
+            "no e": self.proof(tags=[["k", "30078"], ["k", "30078"]]),
+            "not base64 one way": dict(self.proof(), content=self.proof()["content"].rstrip("=") + "\n"),
+            "of another certificate": self.proof(certificate=other, tags=[["e", id_], ["k", "30078"]]),
+            "two paths": self.proof(fork=True),
+            "waiting on a calendar": self.proof(attested={pending}),
+            "two attestations": self.proof(attested={(x.OTS_BITCOIN, x._varuint(1)), (x.OTS_BITCOIN, x._varuint(2))}),
+            "RIPEMD-160": ripemd,
+            "of another chain": self.proof(attested={(bytes.fromhex("06869a0d73d71b45"), x._varuint(900_000))}),
+            "more after its end": dict(self.proof(), content=base64.b64encode(
+                base64.b64decode(self.proof()["content"]) + b"\x00").decode()),
+            "more than 4096 bytes": self.proof(path=long_path),
+            "dated ahead": self.proof(created_at=self.now + 3600),
+        }
+        self.assertGreater(len(base64.b64decode(refused["more than 4096 bytes"]["content"])), 4096)
+        self.assertLess(len(base64.b64decode(self.proof(path=long_path[:200])["content"])), 4096)
+        answers = self.answers(*refused.values(), held=[self.certificate, other])
+        tags, form = "its id as e, and k = 30078, nothing else", "one path to one Bitcoin attestation"
+        why = dict.fromkeys(("another tag", "no k", "another k", "a relay in e", "no e"), tags)
+        why.update(dict.fromkeys(("not base64 one way", "of another certificate", "two paths", "waiting on a calendar",
+                                  "two attestations", "RIPEMD-160", "of another chain", "more after its end",
+                                  "more than 4096 bytes"), form))
+        why["dated ahead"] = "dated ahead"
+        for (case, _), answer in zip(refused.items(), answers):
+            self.assertEqual(answer["action"], "reject", case)
+            self.assertIn(why[case], answer["msg"], case)
+        self.assertEqual(self.verdicts(self.proof(path=long_path[:200]), held=[self.certificate]), ["accept"])
+
+    def test_three_proofs_of_one_certificate_at_most(self):
+        proofs = [self.proof(path=[(x.OTS_APPEND, bytes([n])), (x.OTS_SHA256, b"")]) for n in range(1, 5)]
+        answers = self.answers(*proofs, proofs[0], held=[self.certificate])
+        self.assertEqual([a["action"] for a in answers], ["accept"] * 3 + ["reject", "accept"])
+        self.assertIn("3 proofs of one certificate at most", answers[3]["msg"])
+
     def test_strfry_not_saying_refuses_and_says_why(self):
         name = signed.name(x, self.secret(9), self.secret(1), self.EXIT, self.now - 60)
         answers = self.answers(self.report(1), name, strfry="false")
         self.assertEqual([a["action"] for a in answers], ["reject", "reject"])
         self.assertIn("cannot look up its certificates now", answers[0]["msg"])
         self.assertIn("cannot look up the report now", answers[1]["msg"])
+        answers = self.answers(self.proof(), strfry="false")
+        self.assertIn("this relay cannot look up the certificate now: try again later", answers[0]["msg"])
 
     def decide(self, event, now=None):
         return policy.decide({"type": "new", "event": event, "sourceType": "IP6"}, now or self.now)
@@ -480,19 +560,32 @@ class Prune(unittest.TestCase):
             noted = read(pruned).splitlines() if os.path.exists(pruned) else []
             return done.stderr, done.returncode, json.loads(read(db)), noted
 
-    def test_certificates_older_than_the_last_four_periods_go(self):
+    def test_certificates_older_than_the_last_four_periods_go_where_their_exit_is_gone_and_their_proofs_too(self):
         current = int(time.time()) // PERIOD
-        events = [certificate(current - n, pubkey=key) for n in (0, 3, 4, 9) for key in (EXIT, OTHER)]
+        # EXIT has a current advert; OTHER and OPERATOR have none.
+        certificates = {(n, key): certificate(current - n, pubkey=key) for n in (0, 3, 4, 9) for key in (EXIT, OTHER)}
+        events = list(certificates.values())
         # The host's own, under the same `t`, is no certificate: it stays.
         events.append(event(OPERATOR, [["d", "something else"], ["t", "fips-exit-tokens"], ["period", "1"]]))
         events.append(advert())
-        said, ended, left, noted = self.prune(events)
+        proof = lambda of, by=None: event(by or of["pubkey"], [["e", of["id"]], ["k", "30078"]], kind=1040,
+                                         content="AA==")
+        proofs = {"kept": proof(certificates[(9, EXIT)]), "recent": proof(certificates[(0, OTHER)]),
+                  "gone": proof(certificates[(4, OTHER)]), "another's": proof(certificates[(0, EXIT)], OTHER),
+                  "of nothing": proof({"id": "ab" * 32, "pubkey": EXIT})}
+        # The host's own proof of something else stays.
+        own = event(OPERATOR, [["e", "cd" * 32], ["k", "1"]], kind=1040, content="AA==")
+        said, ended, left, noted = self.prune(events + list(proofs.values()) + [own])
         self.assertEqual(ended, 0, said)
         self.assertEqual(noted, [], "nothing is noted of certificates")
-        self.assertIn("pruned 4 certificate(s)", said)
-        periods = sorted(int(e["tags"][2][1]) for e in left if e["tags"][0][1].startswith("fips-exit-tokens:"))
-        self.assertEqual(periods, [current - 3, current - 3, current, current])
-        self.assertEqual(len(left), 6, "the advert and the host's own stay")
+        self.assertIn("pruned 2 certificate(s)", said)
+        self.assertIn("pruned 3 proof(s) of a certificate the relay does not have", said)
+        periods = sorted((int(e["tags"][2][1]), e["pubkey"]) for e in left
+                         if e["tags"][0][1].startswith("fips-exit-tokens:"))
+        self.assertEqual(periods, sorted([(current - n, EXIT) for n in (0, 3, 4, 9)]
+                                         + [(current - n, OTHER) for n in (0, 3)]))
+        self.assertEqual(sorted(e["id"] for e in left if e["kind"] == 1040),
+                         sorted([proofs["kept"]["id"], proofs["recent"]["id"], own["id"]]))
 
     def test_expired_reports_and_names_to_no_report_go(self):
         now = int(time.time())

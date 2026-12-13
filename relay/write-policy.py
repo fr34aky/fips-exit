@@ -21,11 +21,21 @@ exits and clients need, and nothing else from strangers:
   from any key; its content empty, not dated more than ten minutes ahead,
   at most 8 tags and 4 KiB of them, exactly as payd/proto's
   `Certificate::read` reads one (five token keys or none, dated by its
-  period, no expiration: it is never meant to go away), and of one of the
-  last four periods, or the next: older ones are pruned. At most three key
-  sets of a period from one key, since the policy started: an exit has one,
-  or none and then one, and the `d` of each is its own, so that one key
-  could otherwise fill the relay with certificates kept for months.
+  period, no expiration: it is never meant to go away), and of period 693,
+  the first exits signed, or later: those older than the last four periods
+  are pruned where their exit has no current advert here. At most three
+  key sets of a period from one key, since the policy started: an exit has
+  one, or none and then one, and the `d` of each is its own, so that one
+  key could otherwise fill the relay with certificates kept for months.
+- The proof of a certificate's stamp (docs/reputation.md, *Stamps*): kind
+  1040 (NIP-03), from the author of a certificate this relay keeps, its
+  tags that certificate's id as `e` and `k` = 30078, nothing else, not
+  dated more than ten minutes ahead, its content an .ots file in base64
+  of at most 4096 bytes, as fips-exit advert keeps one: of that id, one
+  path of SHA-256, append and prepend to one Bitcoin attestation, and
+  nothing else. Its block is not checked: the relay has no internet, and
+  a client checks it. At most three proofs of one certificate, since the
+  policy started. Pruned once the relay no longer has its certificate.
 - A buyer's report of a problem with an exit (docs/reputation.md, *The
   report*): kind 30078, `d` = `fips-exit-report:<exit>`, from any key (the
   report key of a purchase); its content empty, at most 56 tags and 32 KiB
@@ -50,11 +60,12 @@ in (`strfry import`, `stream`, `router` and `sync`). Everything else is
 refused, with a reason.
 
 The checks are fips-exit's own (payd/proto: `Advert::read`, `operator`,
-`tokens`, `report`), as loose as a client's where a client would cut
+`tokens`, `report`, and fips-exit's stamps), as loose as a client's where a client would cut
 instead of refuse; strfry has checked each event's id and signature before
 it gets here. What this relay holds, a report's certificates and a name's
-report, it asks strfry (`strfry scan`, RELAY_STRFRY), at most 120 times a
-minute for reports and as many for names: an exit's certificates' keys,
+report, and a proof's certificate, it asks strfry (`strfry scan`,
+RELAY_STRFRY), at most 120 times a minute for reports and as many for
+names, and for proofs: an exit's certificates' keys,
 again after ten minutes, or sooner, but not within five seconds, where a
 report's are not among them; a report, for a name to a report not taken
 here since the policy started.
@@ -101,7 +112,8 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 TOKENS = "fips-exit-tokens"
 PERIOD = 2_592_000          # a period of the token keys, in seconds
 TOKEN_AHEAD = 7 * 86400     # a certificate is dated this long before its period
-PERIODS_KEPT = 4            # certificates of this many periods, the current one among them
+PERIODS_KEPT = 4            # certificates of this many periods, the current one among them, for reports
+FIRST_PERIOD = 693          # the first period exits signed certificates of (fips-exit 0.15.0)
 DENOMINATIONS = (1, 10, 100, 1000, 10000)
 # A token key: a SubjectPublicKeyInfo as RFC 9578 writes it (RSASSA-PSS,
 # SHA-384), of a modulus of exactly 2048 bits and the exponent 65537, and so
@@ -139,7 +151,18 @@ _taken = {}                 # exit: (when taken, {key id: (sat, modulus)}), of t
 _reporters = {}             # (exit, day): the report keys whose reports of it were taken that day
 _reports = {}               # (report key, exit): of the reports taken
 _names = {}                 # report key: the authors of the names to its reports taken
-_scans = {"reports": [], "names": []}  # when (time.monotonic) each scan of the last minute was
+_scans = {"reports": [], "names": [], "proofs": []}  # when (time.monotonic) each scan of the last minute was
+
+# The proof of a certificate's stamp, as fips-exit advert keeps one
+# (OpenTimestamps's .ots file, one path to one Bitcoin attestation), in an
+# event as NIP-03 writes one.
+STAMP_KIND = 1040
+STAMP_MOST = 4096
+OTS_MAGIC = b"\x00OpenTimestamps\x00\x00Proof\x00\xbf\x89\xe2\xe8\x84\xe8\x92\x94"
+OTS_BITCOIN = bytes.fromhex("0588960d73d71901")
+PROOFS_A_CERTIFICATE = 3
+_certified = {}             # certificate id: (when taken, its author), of the certificates taken here
+_proofs = {}                # certificate id: the ids of the proofs of it taken
 
 
 def newer(a, b):
@@ -314,8 +337,8 @@ def certificate(event, now):
     if read is None:
         return "a certificate as payd/proto writes one: five token keys or none, dated by its period, nothing else"
     period = read[0]
-    if period <= now // PERIOD - PERIODS_KEPT:
-        return "a certificate of a period this relay keeps no more"
+    if period < FIRST_PERIOD:
+        return f"a certificate of period {FIRST_PERIOD}, the first exits signed, or later"
     global _sets_now
     if _sets_now != now // PERIOD:
         for old in [key for key in _sets if key[1] <= now // PERIOD - PERIODS_KEPT]:
@@ -333,6 +356,10 @@ def certificate(event, now):
         del _taken[exit]
     keys = {**_taken[event["pubkey"]][1]} if event["pubkey"] in _taken else {}
     _taken[event["pubkey"]] = (at, {**keys, **certificate_keys(read[1])})
+    # And its author, for the proof of its stamp that follows it.
+    for id_ in [id_ for id_, (when, _) in _certified.items() if when <= at - WRITTEN]:
+        del _certified[id_]
+    _certified[event["id"]] = (at, event["pubkey"])
     return None
 
 
@@ -684,13 +711,117 @@ def name(event, now):
     return None
 
 
+def _varuint(data, at):
+    """(the number OpenTimestamps writes at `at` in `data`, where it ends);
+    ValueError where there is none, or one of more than nine bytes."""
+    value = 0
+    for shift in range(0, 63, 7):
+        if at >= len(data):
+            raise ValueError("cut short")
+        value |= (data[at] & 0x7F) << shift
+        at += 1
+        if not data[at - 1] & 0x80:
+            return value, at
+    raise ValueError("a number of more than 9 bytes")
+
+
+def stamp_read(data):
+    """(the digest, the block's height) of an .ots file as fips-exit advert
+    keeps one: of a SHA-256 digest, one path of SHA-256, append and prepend
+    to one Bitcoin attestation, nothing after it; None for anything else."""
+    head = OTS_MAGIC + b"\x01\x08"
+    if not data.startswith(head) or len(data) < len(head) + 32:
+        return None
+    at = len(head) + 32
+    digest = msg = data[len(head):at]
+    try:
+        while at < len(data):
+            tag = data[at]
+            at += 1
+            if tag == 0x00:
+                if data[at:at + 8] != OTS_BITCOIN:
+                    return None
+                n, at = _varuint(data, at + 8)
+                payload = data[at:at + n]
+                height, used = _varuint(payload, 0)
+                if len(payload) != n or used != n or height > 2**32 - 1 or at + n != len(data):
+                    return None
+                return digest, height
+            if tag == 0x08:
+                msg = hashlib.sha256(msg).digest()
+            elif tag in (0xF0, 0xF1):
+                n, at = _varuint(data, at)
+                arg = data[at:at + n]
+                if not 1 <= n <= 4096 or len(arg) != n:
+                    return None
+                at += n
+                msg = msg + arg if tag == 0xF0 else arg + msg
+            else:
+                return None
+            if len(msg) > 4096:
+                return None
+    except ValueError:
+        return None
+    return None
+
+
+def certified_by(certificate, author, now):
+    """Does this relay keep the certificate `certificate` (an id) by
+    `author`: one taken here a moment ago, or one strfry holds? None where
+    strfry does not say."""
+    taken = _certified.get(certificate)
+    if taken is not None and taken[1] == author and taken[0] > time.monotonic() - WRITTEN:
+        return True
+    events = held({"ids": [certificate]}, "proofs")
+    if events is None:
+        return None
+    for event in events:
+        try:
+            if (event["id"] == certificate and event["pubkey"] == author and event["kind"] == KIND
+                    and event.get("content") == "" and certificate_read(event["tags"], event["created_at"])):
+                return True
+        except (KeyError, TypeError):
+            continue
+    return False
+
+
+def proof(event, now):
+    """Why the proof of a certificate's stamp is refused, or None."""
+    tags = event["tags"]
+    if event["created_at"] > now + AHEAD:
+        return "dated ahead"
+    certificate = next((tag[1] for tag in tags if isinstance(tag, list) and len(tag) == 2 and tag[0] == "e"), None)
+    if (len(tags) != 2 or ["k", str(KIND)] not in tags or not isinstance(certificate, str)
+            or not HEX64.fullmatch(certificate)):
+        return "the proof of a certificate's stamp: its id as e, and k = 30078, nothing else"
+    data = from_base64(event.get("content")) if isinstance(event.get("content"), str) else None
+    read = stamp_read(data) if data is not None and len(data) <= STAMP_MOST else None
+    if read is None or read[0].hex() != certificate:
+        return (f"a proof as fips-exit advert keeps one: an .ots file of the certificate's id, of at most "
+                f"{STAMP_MOST} bytes, one path to one Bitcoin attestation")
+    proofs = _proofs.get(certificate, set())
+    if event["id"] not in proofs and len(proofs) >= PROOFS_A_CERTIFICATE:
+        return f"{PROOFS_A_CERTIFICATE} proofs of one certificate at most"
+    has = certified_by(certificate, event["pubkey"], now)
+    if has is None:
+        return "this relay cannot look up the certificate now: try again later"
+    if not has:
+        return "a proof of a certificate of its author this relay does not have"
+    if certificate not in _proofs:
+        forgotten(_proofs)
+    _proofs.setdefault(certificate, set()).add(event["id"])
+    return None
+
+
 def decide(request, now):
     """("accept" or "reject", the reason) for a new event."""
     event = request["event"]
     if request.get("sourceType") in OWN_SOURCES or event["pubkey"] in read(AUTHORS, authors_of):
         return "accept", ""
     d = marked(event)
-    if d == ADVERT:
+    if event.get("kind") == STAMP_KIND:
+        why = proof(event, now)
+    elif d == ADVERT:
         why = advert(event, now)
     elif d == LIST:
         why = operator_list(event, now)
@@ -701,8 +832,8 @@ def decide(request, now):
     elif isinstance(d, str) and d.startswith(NAMED + ":"):
         why = name(event, now)
     else:
-        why = ("this relay on the mesh takes fips-exit's adverts, operators' lists, exits' certificates, and "
-               "buyers' reports and the names put to them")
+        why = ("this relay on the mesh takes fips-exit's adverts, operators' lists, exits' certificates and the "
+               "proofs of their stamps, and buyers' reports and the names put to them")
     return ("reject", f"blocked: {why}") if why else ("accept", "")
 
 

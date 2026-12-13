@@ -32,7 +32,7 @@ They are all in `/opt/fips-relay`, and the steps below expect them there:
 | `start` | runs strfry in Docker, at port 80 of the node's fips address |
 | `strfry.conf` | strfry's settings: the relay's name, and the write policy |
 | `write-policy.py` | what the relay takes, and what it refuses |
-| `prune-operator-lists` | the daily clean-up: operators' lists, old certificates, expired reports |
+| `prune-operator-lists` | the daily clean-up: operators' lists, old certificates of exits gone and their stamps' proofs, expired reports |
 | `fips-relay.service`, `fips-relay-prune.service`, `fips-relay-prune.timer` | the systemd units for those |
 | `fips-relay.nft` | the rule that lets the mesh in on port 80 |
 
@@ -115,9 +115,19 @@ event as a client reads it, and refuses the rest with its reason:
   `fips-exit-tokens:<period>:<key set>`, exactly as `fips-exit advert`
   signs them ([Reputation](reputation.md), *The certificate*): five token
   keys or none, dated by their period, no expiration, at most 8 tags and
-  4 KiB, of one of the last four periods or the next, and at most three
-  of a period from one key (counted since the relay started). The prune
-  job deletes older ones once a day.
+  4 KiB, of period 693 (the first exits signed) or later, and at most
+  three of a period from one key (counted since the relay started). The
+  prune job deletes, once a day, those older than the last four periods
+  whose exit has no current advert here: each exit sends all of its own
+  again when it is back.
+- **The proofs of the certificates' stamps:** kind 1040 (NIP-03), by the
+  author of a certificate kept here, whose `e` is that certificate and
+  `k` is 30078, nothing else, its content an `.ots` file as `fips-exit
+  advert` keeps one ([Reputation](reputation.md), *Stamps*): of that
+  certificate's id, at most 4096 bytes, one path to one Bitcoin
+  attestation. The relay cannot check the block (it has no internet);
+  clients do. At most three of a certificate (counted since the relay
+  started). The prune job deletes those whose certificate has gone.
 - **Buyers' reports of exits:** kind 30078, `d` =
   `fips-exit-report:<exit>`, exactly as `fips-exit-pay report` signs them
   ([Reputation](reputation.md), *The report*): one to 50 tokens, an
@@ -132,7 +142,8 @@ event as a client reads it, and refuses the rest with its reason:
   only while the report is here; at most three to a report (counted since
   the relay started). The prune job deletes those whose report has gone.
 
-The policy asks strfry which certificates and reports it holds, with
+The policy asks strfry which certificates and reports it holds (and
+which certificate a proof is of), with
 `strfry scan` in strfry's container: `/app/strfry`, with strfry's own
 config (`/etc/strfry.conf`, or `./strfry.conf` beside it). Where strfry
 is elsewhere, `RELAY_STRFRY` in the container's environment names the
@@ -177,10 +188,11 @@ pruned lists' record and `authors` stay as they are.
 
 - *address already in use:* something else listens on port 80 of the fips
   address.
-- *this relay cannot look up its certificates now* (or *the report*), in
-  what it answers a report or a name: the policy could not run `strfry
-  scan` (`write policy: strfry scan: …` in the log says why), or asked it
-  120 times in the last minute for reports, or for names. Where strfry is not `/app/strfry` with its
+- *this relay cannot look up its certificates now* (or *the report*, or
+  *the certificate*), in what it answers a report, a name or a proof: the
+  policy could not run `strfry scan` (`write policy: strfry scan: …` in
+  the log says why), or asked it 120 times in the last minute for
+  reports, for names, or for proofs. Where strfry is not `/app/strfry` with its
   config found by default, set `RELAY_STRFRY` (*What it takes*).
 - Another node's `curl` waits and gives up: the firewall (step 2).
 - What strfry holds is in `/opt/fips-relay/db`. To start it empty:

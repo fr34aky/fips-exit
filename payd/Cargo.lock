@@ -1224,6 +1224,7 @@ version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
  "blind-rsa-signatures",
+ "secp256k1",
  "serde_json",
 ]
 

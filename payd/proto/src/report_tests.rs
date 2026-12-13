@@ -1,0 +1,145 @@
+use super::*;
+use crate::tokens::{Certificate, from_base64};
+use serde_json::Value;
+
+const VECTORS: &str = include_str!("../vectors/reports.json");
+const TOKEN_VECTORS: &str = include_str!("../vectors/tokens.json");
+
+fn vectors() -> Value {
+    serde_json::from_str(VECTORS).expect("vectors/reports.json is JSON")
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().expect("a string")
+}
+
+fn bytes32(value: &Value) -> [u8; 32] {
+    hex32(text(value)).expect("32 bytes in hex")
+}
+
+fn tags_of(value: &Value) -> Vec<Vec<String>> {
+    let tag = |tag: &Value| tag.as_array().expect("a tag").iter().map(|word| text(word).to_string()).collect();
+    value.as_array().expect("tags").iter().map(tag).collect()
+}
+
+fn report_of(value: &Value) -> Report {
+    let token = |token: &Value| Token {
+        key: bytes32(&token["key"]),
+        nonce: bytes32(&token["nonce"]),
+        signature: from_base64(text(&token["signature"])).expect("base64"),
+    };
+    Report {
+        exit: bytes32(&value["exit"]),
+        problem: Problem::from_word(text(&value["problem"])).expect("a word"),
+        tokens: value["tokens"].as_array().unwrap().iter().map(token).collect(),
+    }
+}
+
+/// tokens.json's five keys, as the certificate of the vectors' exit.
+fn certificate() -> Certificate {
+    let vectors: Value = serde_json::from_str(TOKEN_VECTORS).unwrap();
+    let keys = vectors["keys"].as_array().unwrap().iter().map(|key| from_base64(text(&key["der"])).unwrap());
+    Certificate { period: 700, keys: keys.collect() }
+}
+
+fn number_of(value: &Value) -> u64 {
+    value.as_u64().expect("a number")
+}
+
+#[test]
+fn a_report_is_written_as_the_vectors_say() {
+    for case in vectors()["write"].as_array().unwrap() {
+        let name = text(&case["case"]);
+        let tags = report_of(&case["report"]).tags(number_of(&case["created_at"]));
+        let want = (!case["tags"].is_null()).then(|| tags_of(&case["tags"]));
+        assert_eq!(tags, want, "{name}");
+    }
+}
+
+#[test]
+fn a_report_is_read_as_the_vectors_say() {
+    for case in vectors()["read"].as_array().unwrap() {
+        let name = text(&case["case"]);
+        let read = Report::read(&tags_of(&case["tags"]), number_of(&case["created_at"]));
+        let want = (!case["report"].is_null()).then(|| report_of(&case["report"]));
+        assert_eq!(read, want, "{name}");
+    }
+}
+
+#[test]
+fn what_a_report_carries_weighs_as_the_vectors_say() {
+    let vectors = vectors();
+    let certified = [certificate()];
+    for case in vectors["weight"].as_array().unwrap() {
+        let name = text(&case["case"]);
+        let report = Report::read(&tags_of(&case["tags"]), 1797033600).expect(name);
+        let certificates: &[Certificate] = if case["certified"].as_bool().unwrap() { &certified } else { &[] };
+        assert_eq!(report.weight(&bytes32(&case["author"]), certificates), number_of(&case["weight"]), "{name}");
+    }
+}
+
+#[test]
+fn a_name_is_written_and_read_as_the_vectors_say() {
+    let names = &vectors()["names"];
+    let name_of = |value: &Value| Name {
+        report: bytes32(&value["report"]),
+        exit: bytes32(&value["exit"]),
+        proof: hex64(text(&value["proof"])).unwrap(),
+    };
+    for case in names["write"].as_array().unwrap() {
+        assert_eq!(name_of(&case["name"]).tags(), tags_of(&case["tags"]), "{}", text(&case["case"]));
+    }
+    for case in names["read"].as_array().unwrap() {
+        let want = (!case["name"].is_null()).then(|| name_of(&case["name"]));
+        assert_eq!(Name::read(&tags_of(&case["tags"])), want, "{}", text(&case["case"]));
+    }
+    // What the proof signs, as hashlib computes it.
+    let digest = Name::digest(&bytes32(&names["report"]), &bytes32(&names["exit"]));
+    assert_eq!(tokens::hex(&digest), text(&names["digest"]));
+}
+
+#[test]
+fn a_report_is_one_of_each_report_key_and_exit_and_goes_after_90_days() {
+    let exit = [0x5a; 32];
+    assert_eq!(Report::d_tag(&exit), format!("fips-exit-report:{}", "5a".repeat(32)));
+    assert_eq!(expiration(1797033600), Some(1797033600 + 90 * 86_400));
+    assert_eq!(expiration(u64::MAX), None);
+    let report = Report { exit, problem: Problem::Broken, tokens: report_of(&vectors()["write"][0]["report"]).tokens };
+    assert_eq!(report.tags(u64::MAX), None, "no date it cannot expire from");
+    assert_eq!(day_of(1797033600 + 86_399), 1797033600);
+    assert_eq!(day_of(1797033600 + 86_400), 1797033600 + 86_400);
+    for problem in Problem::ALL {
+        assert_eq!(Problem::from_word(problem.word()), Some(problem));
+    }
+    assert_eq!(Problem::from_word("Broken"), None);
+}
+
+#[test]
+fn a_token_is_counted_once_however_often_it_is_shown_across_reports_keys() {
+    // A report shows a token once; one read from tags never holds it twice,
+    // but one made in memory is weighed with each token once all the same.
+    let vectors = vectors();
+    let mut report = Report::read(&tags_of(&vectors["weight"][0]["tags"]), 1797033600).unwrap();
+    report.tokens.push(report.tokens[0].clone());
+    assert_eq!(report.weight(&bytes32(&vectors["author"]), &[certificate()]), 100);
+    assert_eq!(report.tags(1797033600), None, "and it is not written");
+}
+
+#[test]
+fn a_names_proof_checks_as_the_vectors_say() {
+    let names = &vectors()["names"];
+    let secp = secp256k1::Secp256k1::verification_only();
+    for case in names["proofs"].as_array().unwrap() {
+        let name = text(&case["case"]);
+        let report = secp256k1::XOnlyPublicKey::from_slice(&bytes32(&case["report"])).expect(name);
+        let proof = secp256k1::schnorr::Signature::from_slice(&hex64(text(&case["proof"])).unwrap()).expect(name);
+        let digest = Name::digest(&bytes32(&case["report"]), &bytes32(&case["exit"]));
+        let checks = secp.verify_schnorr(&proof, &secp256k1::Message::from_digest(digest), &report).is_ok();
+        assert_eq!(checks, case["valid"].as_bool().unwrap(), "{name}");
+    }
+    // The secret the vectors name is the report key's.
+    let secp = secp256k1::Secp256k1::new();
+    let secret: [u8; 32] = hex32(text(&names["secret"])).unwrap();
+    let keypair = secp256k1::Keypair::from_seckey_slice(&secp, &secret).unwrap();
+    assert_eq!(tokens::hex(&keypair.x_only_public_key().0.serialize()), text(&names["report"]));
+}

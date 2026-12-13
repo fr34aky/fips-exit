@@ -5,8 +5,8 @@ exit, `find` and `fips-exit-pay operator`) and in place on the relay on the
 mesh; phase 1b released in 0.13.0, phase 1c in 0.14.0; phase 2 released in
 fips2go 0.20.0; phases 3 and 4 designed, proposed (2026-12-11); how phase 3
 is to be built, decided with the user (2026-12-12); phase 3a, the exits'
-side, released in 0.15.0; 3b and 3c, the buyers' side and the reports
-shown, not built yet.**
+side, released in 0.15.0; 3b, the buyers' side, being built; 3c, the
+reports shown, not built yet.**
 Decided with the user that day: what a client measures, states rather than a
 score, and no probing; for what is published, reports weighted by what was
 paid, anonymous unless the reporter puts their name to one, never the
@@ -783,6 +783,15 @@ content     ""
   purchase of more than 500,000 sat reports with 500,000.
 - Under 1 KB with one token, some 25 KB with 50. *To be tried:* that the
   default public relays take an event of that size.
+- *As built* (3b, part 1): fips-exit-proto writes and reads it
+  (`report::Report`, behind `tokens`), held to `vectors/reports.json`. A
+  reader takes the tags in any order, each once, and the tokens in the
+  order shown; it refuses a token shown twice (the same key id and
+  nonce), a key id or nonce not 64 lowercase hex digits, a signature not
+  256 bytes in base64 written one way, a word it does not know, an
+  expiration not 90 days after the report's date, and any other tag. The
+  report's date is any second of the day: the start of it, or a second
+  more for each replacement. `Report::weight` counts each token once.
 
 ### A name to a report
 
@@ -809,6 +818,11 @@ weight is the report's.
   report, as `operator` does with a list. The client refuses the node's
   own fips npub. fips2go asks a NIP-55 signer (Amber) where there is one,
   and offers no name otherwise.
+- *As built* (3b, part 1): `report::Name` in fips-exit-proto writes and
+  reads its tags, and `Name::digest` is what the proof signs; the proof
+  itself is checked where secp256k1 is (`fips-exit-pay`, the relay on the
+  mesh, `fips-exit advert`). A name has exactly these five tags, no
+  expiration: a reader shows a name only beside a report it holds.
 
 ### Sending
 

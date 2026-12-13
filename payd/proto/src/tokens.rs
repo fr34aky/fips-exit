@@ -172,6 +172,14 @@ pub fn from_base64(text: &str) -> Option<Vec<u8>> {
     (BASE64.encode(&bytes) == text).then_some(bytes)
 }
 
+/// 32 random bytes, from where blinding takes its randomness: a token's
+/// nonce, or a report key's secret.
+pub fn random() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    blind_rsa_signatures::reexports::rand::fill(&mut bytes);
+    bytes
+}
+
 /// A message blinded for a key: what is sent to be signed, and what turns
 /// the blind signature into the token, which the client keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]

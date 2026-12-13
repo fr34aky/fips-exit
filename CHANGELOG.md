@@ -21,6 +21,14 @@ its version, and that section becomes the release's notes
 - `fips-exit advert` sends every certificate it keeps to its relays, not
   those of the last four periods: a client counts the exit's age from the
   first.
+- The exit's own figures in its advert (*The exit's own figures*):
+  `UPLINK_MBIT=` in the config says the uplink's speed (`["uplink",
+  "100"]`), and `["up", "995"]` how much of the last 30 days the exit was
+  up, in per mille, as the advert's hourly runs found it, kept in
+  `/var/lib/fips-exit/up.json`; said once that record is a week old. Both
+  the operator's word. `fips-exit-proto` 0.10.0 reads them, as optional
+  (`Advert::uplink_mbit`, `Advert::up_permille`), and passes over one out
+  of bounds rather than the advert; its vectors have the cases.
 - The relay on the mesh (`relay/`) takes the proofs of the certificates'
   stamps (kind 1040, by the certificate's author, one path to one Bitcoin
   attestation), and certificates of any period from 693 on. Its daily

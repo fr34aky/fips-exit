@@ -183,7 +183,11 @@ IPv4 address derived from the client's fips address.
    did in `/var/lib/fips-exit/advert.json` (0644, written whole and renamed
    into place): the advert's id, `access` and expiry, each relay's answer
    (cut, as printed), the operator's newest list's name, note, date and
-   whether it names the exit. All of it is public already; a relay's words
+   whether it names the exit. Each also keeps when it ran, and whether it
+   found the exit running, in `/var/lib/fips-exit/up.json` (0644, written
+   whole and renamed into place, the last 30 days of runs), from which the
+   advert's `up` is counted; read back only as a list of pairs of a whole
+   number and 0 or 1, anything else read as no runs. All of it is public already; a relay's words
    in it are data, for a program that shows them to escape.
 8. **Requests to the payment service.** Anyone on the mesh may connect to
    `PAY_PORT` in paid mode; the firewalls are opened for that. A peer whose

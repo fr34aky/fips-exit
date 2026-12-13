@@ -617,7 +617,7 @@ fn no_name_goes_where_no_report_of_it_does() {
     // to give it up. As made, with none of it gone, nothing can be named.
     kept.change_reports(&npub, now, |reports| reports[0]["sent_dated"] = Value::Null).unwrap();
     let (ended, out, err) = run(&state, &format!("report {npub} --name {}", find::npub_of(&key_of(10))));
-    assert!(ended == crate::FAILED && out.is_empty() && err.contains("its report did not go out"), "{out}{err}");
+    assert!(ended == crate::FAILED && out.is_empty() && err.contains("its report does not go out"), "{out}{err}");
     // A name kept to go with a report given up, with none gone: given up.
     kept.change_reports(&npub, now, |reports| reports[0]["due"] = json!(now - 1)).unwrap();
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -662,7 +662,7 @@ fn no_name_goes_with_a_report_the_next_send_gives_up() {
     // Still waiting, but expired, and none of it went: no name.
     kept.change_reports(&npub, now, |reports| reports[0]["reported"]["created_at"] = json!(now - LIFETIME)).unwrap();
     let (ended, out, err) = run(&state, &format!("report {npub} --name {}", find::npub_of(&key_of(9))));
-    assert!(ended == crate::FAILED && out.is_empty() && err.contains("its report did not go out"), "{out}{err}");
+    assert!(ended == crate::FAILED && out.is_empty() && err.contains("its report does not go out"), "{out}{err}");
     // Given up by 0.16.0 as made while one went, unmarked: by itself.
     kept.change_reports(&npub, now, |reports| {
         reports[0]["reported"]["created_at"] = json!(now - DAY);
@@ -673,4 +673,61 @@ fn no_name_goes_with_a_report_the_next_send_gives_up() {
     assert!(report_waits(&entry) && entry["due"].is_u64() && !goes(&entry, now) && nameable(&entry, now));
     let (ended, out, err) = named(&state, 9);
     assert!(ended == DONE && !out.contains("with the report"), "{out}{err}");
+}
+
+#[test]
+fn a_name_is_judged_by_when_it_goes() {
+    let state = scratch("name-when");
+    let npub = exit().1;
+    bought(&state, 350, DAY);
+    assert_eq!(run(&state, &format!("report {npub} unreachable")).0, DONE);
+    let kept = Kept::at(state.to_str(), &|_| None);
+    let now = now();
+    // Refused by relays until its time is past, and within two hours of
+    // expiring: the timer would send it no sooner than that, nor a name.
+    kept.change_reports(&npub, now, |reports| {
+        reports[0]["reported"]["created_at"] = json!(now + SEND_LATE - 1 - LIFETIME);
+        reports[0]["due"] = json!(now - DAY);
+    })
+    .unwrap();
+    let entry = entry_of(&state);
+    assert!(goes(&entry, now) && !with_report(&entry, now) && !nameable(&entry, now));
+    let (ended, out, err) = run(&state, &format!("report {npub} --name {}", find::npub_of(&key_of(9))));
+    assert!(ended == crate::FAILED && out.is_empty() && err.contains("not before it expires"), "{out}{err}");
+    let mut sooner = entry.clone();
+    sooner["reported"]["created_at"] = json!(now + SEND_LATE + 1 - LIFETIME);
+    assert!(with_report(&sooner, now) && nameable(&sooner, now));
+    // No time to go at, as 0.16.0 left one it gave up: none with it.
+    sooner["due"] = Value::Null;
+    assert!(goes(&sooner, now) && !with_report(&sooner, now) && !nameable(&sooner, now));
+
+    // By itself, to one that went: relays keep that until it is sent.
+    let mut alone = entry.clone();
+    alone["given_up"] = alone["reported"]["id"].clone();
+    let edge = now;
+    alone["sent_dated"] = json!(edge + LATEST + SEND_LATE - LIFETIME);
+    assert!(!nameable(&alone, edge) && nameable(&alone, edge - 1));
+}
+
+#[test]
+fn a_name_goes_with_its_report_up_to_the_report_expiring() {
+    let state = scratch("name-near-expiry");
+    let npub = exit().1;
+    bought(&state, 350, DAY);
+    assert_eq!(run(&state, &format!("report {npub} unreachable")).0, DONE);
+    let (ended, out, err) = named(&state, 9);
+    assert!(ended == DONE && out.contains("with the report"), "{out}{err}");
+    let kept = Kept::at(state.to_str(), &|_| None);
+    let now = now();
+    // Sent an hour before the report expires: both go, the name with it.
+    kept.change_reports(&npub, now, |reports| {
+        reports[0]["reported"]["created_at"] = json!(now + 3600 - LIFETIME);
+        reports[0]["due"] = json!(now - 1);
+    })
+    .unwrap();
+    let due = due(&kept, now);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let going = given_up_in(&kept, &npub, due[0].1.clone(), now, &mut around(&mut out, &mut err));
+    assert_eq!(going.len(), 1, "{}", String::from_utf8(err).unwrap());
+    assert!(going[0]["named"].is_object() && name_waits(&going[0]));
 }

@@ -42,6 +42,9 @@ const SOONEST: u64 = 2 * 3600;
 const LATEST: u64 = 26 * 3600;
 /// `report --send` waits up to this long before it sends, drawn afresh.
 const SEND_WAIT: u64 = 3600;
+/// What is due goes this long after its time at the latest, as the user
+/// timer runs it: each hour, a fresh wait of up to an hour after.
+const SEND_LATE: u64 = 2 * 3600;
 /// A report made now goes out a day later at the latest, and is to be
 /// taken then: what it says is dated at least this much less than its
 /// lifetime ago.
@@ -410,9 +413,9 @@ impl At<'_> {
             return Err(Stop::Failed(NOT_SENT.into()));
         }
         // With the report, where it is still to go; on its own otherwise.
-        let with_report = goes(&entry, now) && entry["due"].is_u64();
+        let together = with_report(&entry, now);
         let due = match entry["due"].as_u64() {
-            Some(due) if with_report => due,
+            Some(due) if together => due,
             _ => now + drawn(SOONEST, LATEST),
         };
         let kept = self.kept.change_reports(self.npub, now, |reports| {
@@ -426,7 +429,7 @@ impl At<'_> {
             Ok(None) => return Err(Stop::Failed(format!("{} is no longer kept", label(&entry)))),
             Err(why) => return Err(Stop::Failed(format!("the name could not be kept: {why}"))),
         }
-        let with = if with_report { "with the report, " } else { "" };
+        let with = if together { "with the report, " } else { "" };
         say!(
             around,
             "the name of {} to the report of {}: it goes to the relays {with}from {} on",
@@ -540,8 +543,8 @@ const NODES_OWN: &str = "that npub is this node's own fips key, which the exit k
 
 /// Why no name can be put to a report: none of the purchase goes, and none
 /// that went is still read.
-const NOT_SENT: &str =
-    "its report did not go out, and no earlier one of it is still kept by relays: report again, then name it";
+const NOT_SENT: &str = "its report does not go out, or not before it expires, and no earlier one of it is kept by \
+                        relays long enough: report again, then name it";
 
 /// Can `entry` report a problem: tokens, all of them had?
 fn reportable(entry: &Value) -> bool {
@@ -778,14 +781,29 @@ fn given_up(entry: &Value, now: u64) -> Option<String> {
 /// Can the name `entry` has still to go out no longer go at `now`: no
 /// report of it goes with it, or went and is still read?
 fn name_given_up(entry: &Value, now: u64) -> bool {
-    name_waits(entry) && !nameable(entry, now)
+    name_waits(entry) && !(entry["reported"].is_object() && (goes(entry, now) || read(entry, now)))
 }
 
-/// Can a name be put to the report kept in `entry` at `now`: it goes with
-/// it, or one of the purchase went and is still read?
+/// Can a name be put, at `now`, to the report kept in `entry`: it goes with
+/// that report ([`with_report`]), or by itself to one of the purchase that
+/// went, which relays still keep when it goes, 2 to 26 hours on and as the
+/// timer runs after?
 fn nameable(entry: &Value, now: u64) -> bool {
-    let read = entry["sent_dated"].as_u64().is_some_and(|at| at.saturating_add(LIFETIME) > now);
-    entry["reported"].is_object() && (goes(entry, now) || read)
+    entry["reported"].is_object() && (with_report(entry, now) || read(entry, now + LATEST + SEND_LATE))
+}
+
+/// Does a name kept at `now` go with the report kept in `entry`: it is still
+/// to go, and is not given up when it goes, at its time (or now, where that
+/// is past) and as the timer runs after?
+fn with_report(entry: &Value, now: u64) -> bool {
+    let Some(due) = entry["due"].as_u64() else { return false };
+    goes(entry, due.max(now) + SEND_LATE)
+}
+
+/// Does a report of the purchase kept in `entry` that went still count at
+/// `at`: relays keep it until 90 days after its date?
+fn read(entry: &Value, at: u64) -> bool {
+    entry["sent_dated"].as_u64().is_some_and(|dated| dated.saturating_add(LIFETIME) > at)
 }
 
 /// Is the report kept in `entry` still to go, and not one the next send

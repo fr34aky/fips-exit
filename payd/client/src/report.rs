@@ -17,7 +17,9 @@
 //! report as signed, the newest made; `named`, a name to it, as signed;
 //! `due`, when what of those is not sent yet goes; and of what was sent,
 //! `sent` (when), `sent_id` and `sent_dated` (the report's id and date: a
-//! report that replaces it is never dated before it) and `name_sent_id`.
+//! report that replaces it is never dated before it) and `name_sent_id`;
+//! and `given_up`, the id of a report that can no longer go, which is
+//! said as not sent.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -401,9 +403,13 @@ impl At<'_> {
             return Err(Stop::Failed(NODES_OWN.into()));
         }
         let now = now();
+        if !nameable(&entry, now) {
+            return Err(Stop::Failed(NOT_SENT.into()));
+        }
         // With the report, where it is still to go; on its own otherwise.
+        let with_report = report_waits(&entry) && entry["due"].is_u64();
         let due = match entry["due"].as_u64() {
-            Some(due) if report_waits(&entry) => due,
+            Some(due) if with_report => due,
             _ => now + drawn(SOONEST, LATEST),
         };
         let kept = self.kept.change_reports(self.npub, now, |reports| {
@@ -417,7 +423,7 @@ impl At<'_> {
             Ok(None) => return Err(Stop::Failed(format!("{} is no longer kept", label(&entry)))),
             Err(why) => return Err(Stop::Failed(format!("the name could not be kept: {why}"))),
         }
-        let with = if report_waits(&entry) { "with the report, " } else { "" };
+        let with = if with_report { "with the report, " } else { "" };
         say!(
             around,
             "the name of {} to the report of {}: it goes to the relays {with}from {} on",
@@ -437,7 +443,8 @@ impl At<'_> {
             for entry in &entries {
                 let reported = entry["reported"].as_object().map(|_| {
                     json!({ "problem": problem_of(&entry["reported"]), "created_at": entry["reported"]["created_at"],
-                            "sat": report_sat(entry), "sent": !report_waits(entry), "named": entry["named"].is_object() })
+                            "sat": report_sat(entry), "sent": !report_waits(entry) && !given_up_said(entry),
+                            "given_up": given_up_said(entry), "named": entry["named"].is_object() })
                 });
                 let line = json!({
                     "order": entry["order"], "channel": entry["channel"], "package": entry["package"],
@@ -468,7 +475,13 @@ impl At<'_> {
             );
             if entry["reported"].is_object() {
                 let sent = match (report_waits(entry), entry["due"].as_u64()) {
+                    _ if given_up_said(entry) => {
+                        "not sent: it expired, or the one before went out while it was made (report again to replace \
+                         it)"
+                        .to_string()
+                    }
                     (true, Some(due)) => format!("goes out from {} on", date(due)),
+                    (true, None) => "not sent".to_string(),
                     _ => format!("sent {}", date(entry["sent"].as_u64().unwrap_or(0))),
                 };
                 let named = match &entry["named"]["pubkey"] {
@@ -521,6 +534,11 @@ pub(crate) fn not_served(kept: &Kept, npub: &str, unserved: &[(String, u64)], no
 
 const NODES_OWN: &str = "that npub is this node's own fips key, which the exit knows: a name is the reporter's own \
                          Nostr key, never the node's";
+
+/// Why no name can be put to a report: none of the purchase goes, and none
+/// that went is still read.
+const NOT_SENT: &str =
+    "its report did not go out, and no earlier one of it is still kept by relays: report again, then name it";
 
 /// Can `entry` report a problem: tokens, all of them had?
 fn reportable(entry: &Value) -> bool {
@@ -677,7 +695,13 @@ fn signed(secret: &[u8; 32], created_at: u64, tags: &[Vec<String>]) -> Option<Va
 
 /// Is the report kept in `entry` still to go out?
 fn report_waits(entry: &Value) -> bool {
-    entry["reported"]["id"].is_string() && entry["reported"]["id"] != entry["sent_id"]
+    let id = &entry["reported"]["id"];
+    id.is_string() && *id != entry["sent_id"] && *id != entry["given_up"]
+}
+
+/// Is the report kept in `entry` one given up?
+fn given_up_said(entry: &Value) -> bool {
+    entry["given_up"].is_string() && entry["given_up"] == entry["reported"]["id"]
 }
 
 /// Is the name kept in `entry` still to go out?
@@ -727,22 +751,80 @@ fn machine_exit(client_config: &str) -> Option<Ipv6Addr> {
     field("exit=")?.parse().ok()
 }
 
-/// Why what `entry` has to go out is given up, at `now`, if it is: its
-/// report expired, which relays drop; or it is dated no later than one
-/// that went out while it was made, which relays would keep instead.
+/// Why the report `entry` has still to go out is given up, at `now`, if it
+/// is: it expired, which relays drop; or it is dated no later than one that
+/// went out while it was made, which relays would keep instead.
 fn given_up(entry: &Value, now: u64) -> Option<String> {
+    if !report_waits(entry) {
+        return None;
+    }
     let created_at = entry["reported"]["created_at"].as_u64().unwrap_or(0);
     if created_at.saturating_add(LIFETIME) <= now {
         return Some("it expired before a relay took it".into());
     }
     let sent = entry["sent_dated"].as_u64().unwrap_or(0);
-    (report_waits(entry) && created_at <= sent).then(|| {
+    (created_at <= sent).then(|| {
         format!(
             "it was made while the one before went out, which is dated {} and would stay: report it again to replace \
              that",
             date(sent)
         )
     })
+}
+
+/// Can the name `entry` has still to go out no longer go at `now`: no
+/// report of it goes with it, or went and is still read?
+fn name_given_up(entry: &Value, now: u64) -> bool {
+    name_waits(entry) && !nameable(entry, now)
+}
+
+/// Can a name be put to the report kept in `entry` at `now`: it goes with
+/// it, or one of the purchase went and is still read?
+fn nameable(entry: &Value, now: u64) -> bool {
+    let read = entry["sent_dated"].as_u64().is_some_and(|at| at.saturating_add(LIFETIME) > now);
+    entry["reported"].is_object() && (report_waits(entry) || read)
+}
+
+/// Of `entries`, those still to go at `now`, at the exit `npub`: what can no
+/// longer go is given up, said, and kept so. Only what was given up: what
+/// was made meanwhile is kept, with its time; a name that still goes, by
+/// itself, goes the next time.
+fn given_up_in(kept: &Kept, npub: &str, entries: Vec<Value>, now: u64, around: &mut Around) -> Vec<Value> {
+    let mut going = Vec::new();
+    for entry in entries {
+        let why = given_up(&entry, now);
+        if why.is_none() && !name_given_up(&entry, now) {
+            going.push(entry);
+            continue;
+        }
+        let (key, given, name) = (&entry["report"], &entry["reported"]["id"], &entry["named"]["id"]);
+        let _ = kept.change_reports(npub, now, |reports| {
+            let Some(kept) = reports.iter_mut().find(|kept| kept["report"] == *key) else { return };
+            if why.is_some() && kept["reported"]["id"] == *given {
+                kept["given_up"] = given.clone();
+            }
+            if kept["named"]["id"] == *name && name_given_up(kept, now) {
+                kept["named"] = Value::Null;
+            }
+            if !report_waits(kept) && !name_waits(kept) {
+                kept["due"] = Value::Null;
+            }
+        });
+        let report = format!(
+            "{}, of {}",
+            problem_of(&entry["reported"]),
+            day_said(entry["reported"]["created_at"].as_u64().unwrap_or(0))
+        );
+        match why {
+            Some(why) => note!(around, "fips-exit-pay: the report of {npub} ({report}) is not sent: {why}"),
+            None => note!(
+                around,
+                "fips-exit-pay: the name to the report of {npub} ({report}) is not sent: no report of it went out \
+                 that relays still keep"
+            ),
+        }
+    }
+    going
 }
 
 /// Of every exit `kept` keeps, the entries with a report or a name to go
@@ -787,23 +869,8 @@ pub(crate) fn send(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     let now = now();
     let machine = machine_exit(around.client_config);
     let (mut sending, mut waiting) = (Vec::new(), 0);
-    for (npub, mut entries) in due(&kept, now) {
-        entries.retain(|entry| {
-            let Some(why) = given_up(entry, now) else { return true };
-            let key = &entry["report"];
-            let _ = kept.change_reports(&npub, now, |reports| {
-                if let Some(kept) = reports.iter_mut().find(|kept| kept["report"] == *key) {
-                    kept["due"] = Value::Null;
-                }
-            });
-            note!(
-                around,
-                "fips-exit-pay: the report of {npub} ({}, of {}) is not sent: {why}",
-                problem_of(&entry["reported"]),
-                day_said(entry["reported"]["created_at"].as_u64().unwrap_or(0))
-            );
-            false
-        });
+    for (npub, entries) in due(&kept, now) {
+        let entries = given_up_in(&kept, &npub, entries, now, around);
         let its = identity::npub_key(&npub).map(|key| identity::key_address(&key));
         if entries.is_empty() {
             continue;

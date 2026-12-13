@@ -728,8 +728,12 @@ impl Run {
             let sent = self.channel_sent(&closing);
             #[cfg(feature = "find")]
             let sent = if asks { self.channel_closed_tokens(around, &id, &closing, sent) } else { sent };
+            // Only where the exit was reached: else closing waits on no
+            // more questions to it.
             #[cfg(feature = "find")]
-            self.channel_tokens_left(around, &record);
+            if sent.is_ok() {
+                self.channel_tokens_left(around, &record);
+            }
             #[cfg(not(feature = "find"))]
             let _ = asks;
             let mut view = match sent {

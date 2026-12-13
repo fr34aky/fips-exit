@@ -6,7 +6,8 @@ mesh; phase 1b released in 0.13.0, phase 1c in 0.14.0; phase 2 released in
 fips2go 0.20.0; phases 3 and 4 designed, proposed (2026-12-11); how phase 3
 is to be built, decided with the user (2026-12-12); phase 3a, the exits'
 side, released in 0.15.0; 3b, the buyers' side, released in 0.16.0,
-fips2go's part being built; 3c, the reports shown, not built yet.**
+fips2go's part built (fips2go #180 to #183, 2026-12-13), not released yet;
+3c, the reports shown, not built yet.**
 Decided with the user that day: what a client measures, states rather than a
 score, and no probing; for what is published, reports weighted by what was
 paid, anonymous unless the reporter puts their name to one, never the
@@ -510,8 +511,9 @@ by fips-exit-payd, the certificate signed, kept and sent by `fips-exit
 advert`, and the relay on the mesh taking certificates. The buyers' side,
 3b, released in 0.16.0: tokens kept at purchase and in payment channels,
 `report`, names and sending in `fips-exit-pay`, the exits carrying reports
-and the relay on the mesh taking them; fips2go's part is being built. The
-reports shown in `find` and fips2go, 3c, are not built yet.**
+and the relay on the mesh taking them; fips2go's part is built (fips2go
+#180 to #183), not released yet. The reports shown in `find` and fips2go,
+3c, are not built yet.**
 *Reports* and *Tokens at purchase* above say what phase 3 is for. This is
 how it is to be built: the token scheme, what the payment service and the
 advert do, the events and their tags, what a client keeps and sends, what
@@ -927,7 +929,9 @@ weight is the report's.
   connection to the relays carries the reports alone. Never by a run that
   talks to an exit (`buy`, `package`), whose request the exit would see a
   moment before the report appears. fips2go sends from a periodic job of
-  its own, with the same fresh wait, never at its start or connect.
+  its own, with the same fresh wait, never at its start or connect; until
+  a relay takes a report or a name, fips2go can withdraw it, back to the
+  newest a relay took.
 - **With the report go** the certificate its tokens are of (*The
   certificate*) and its name, if any: the certificate first, so that a
   relay that checks tokens has its keys, and the name last.
@@ -957,7 +961,12 @@ weight is the report's.
     replaced it meanwhile); one no relay took goes again with the next
     run. It gives up, and says so, on a report that expired, and on one
     dated no later than one that went out while it was made (relays would
-    keep that). An entry with something still to go is kept past its 90
+    keep that): only the report it read, not one made meanwhile, which
+    keeps its time. A report given up is kept so (`given_up`, its id) and
+    listed as not sent; a name to it goes by itself where a report of the
+    purchase went and relays still keep it (`sent_dated` within its 90
+    days), and is given up with it otherwise. No name can be made where
+    neither holds. An entry with something still to go is kept past its 90
     days until its report expires, and is the last the 100 at most drop.
     `--relays` names others, but never one on the mesh (`ws://`).
   - It waits a random time of up to an hour first, but with `--no-wait`;
@@ -1099,7 +1108,7 @@ advert's other work.
 | | What | Where |
 | --- | --- | --- |
 | 3a | Token keys, `tokens` in the terms, blinded messages in orders and channel payments, signatures in the answers, `token-keys`; the certificate signed, kept and published; the relay on the mesh takes certificates (released in 0.15.0) | fips-exit-payd, `fips-exit advert`, fips-exit-proto, the relay |
-| 3b | Blinding and checking at purchase, kept tokens, *gave no tokens* in the history; `report`, sending; the exits carry reports; the relay on the mesh takes reports and names (released in 0.16.0, fips2go's part to come) | fips-exit-pay, fips2go, `fips-exit advert`, fips-exit-proto, the relay |
+| 3b | Blinding and checking at purchase, kept tokens, *gave no tokens* in the history; `report`, sending; the exits carry reports; the relay on the mesh takes reports and names (released in 0.16.0; fips2go's part built, not released yet) | fips-exit-pay, fips2go, `fips-exit advert`, fips-exit-proto, the relay |
 | 3c | Reports, names, *gives no tokens* and *changed its token keys* in `find` and fips2go's balloon | fips-exit-pay, fips2go, fips-ui |
 
 3a has to be on the exits before a single token exists, so it is released

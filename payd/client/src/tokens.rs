@@ -60,7 +60,7 @@ pub fn current(period: u64, now: u64) -> bool {
     let current = tokens::period_of(now);
     period == current
         || (period == current + 1 && now.saturating_add(DAY) >= tokens::begins(period))
-        || (current > 0 && period + 1 == current && now < tokens::begins(current).saturating_add(DAY))
+        || (period.checked_add(1) == Some(current) && now < tokens::begins(current).saturating_add(DAY))
 }
 
 /// The exit's certificate, as the relays have it.

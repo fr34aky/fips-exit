@@ -7,6 +7,21 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+- `fips-exit advert` stamps the certificates of the token keys with
+  OpenTimestamps (phase 4 of the reputation of exits, *Stamps*): each of
+  the current period and the next goes, hashed with a nonce, to
+  OpenTimestamps's public aggregators; later runs ask their calendars until
+  a Bitcoin block holds it, check that block's header with mempool.space
+  and blockstream.info, keep the proof beside the certificate, and send it
+  with the certificates, as a NIP-03 event (kind 1040) by the exit's key.
+  The run's state says where each stamp is (`stamps`). Clients will count
+  an exit's age from these proofs: a certificate counts only where a block
+  no later than a day after its period holds it, so period 693's, the
+  current one, has to be stamped by 2027-01-03.
+- `fips-exit advert` sends every certificate it keeps to its relays, not
+  those of the last four periods: a client counts the exit's age from the
+  first.
+
 ## [0.16.0] - 2026-12-13
 
 The buyers' side of reports, in fips-exit: phase 3b of the [reputation of

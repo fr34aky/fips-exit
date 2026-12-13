@@ -54,24 +54,39 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   stopping a run that took too long). With `OPERATOR`, the organization's
   newest list too: its name, note, date and exits, whether it names this
   exit, and what each relay had or was given. The certificates of the
-  token keys too (below): which the run signed, why it signed none, and
-  what each relay had or was given; and the buyers' reports it carried
+  token keys too (below): which the run signed, why it signed none, where
+  their stamps are (`stamps`: `waiting` for a block, say), and what each
+  relay had or was given; and the buyers' reports it carried
   (below), as `reports`. fips-ui shows it. `advert show` keeps nothing.
 - **Each run signs the certificate of the token keys** for the current
   30-day period, and for the next once its keys are made a week ahead
   ([Reputation](reputation.md), *The certificate*): an event by the exit's
   key that names the keys its payment service signs buyers' tokens with,
   or none, for an exit that sells nothing. It keeps every one it signs in
-  `/var/lib/fips-exit/certificates/`, readable by anyone, and sends those
-  of the last four periods to the relays in `ADVERT_RELAYS` that do not
-  have them. A certificate is dated by its period, so a lost directory
-  signs the same ones again; the older ones are the exit's record of its
-  months (phase 4 counts them), worth a copy beside the seed. A run that
+  `/var/lib/fips-exit/certificates/`, readable by anyone, and sends every
+  one, with the proofs of their stamps (below), to the relays in
+  `ADVERT_RELAYS` that do not have them. A certificate is dated by its
+  period, so a lost directory signs the same ones again; the older ones,
+  and their proofs, are the exit's record of its months (phase 4 counts
+  them), worth a copy beside the seed: a lost proof cannot be made again
+  once its period is over. A run that
   cannot reach a selling exit's payment service signs none, and an exit
   whose service says for a while that it sells nothing signs no
   certificate without keys where it has one with keys: either would show
   buyers a second key set for the period, *changed its token keys*. So
   does `fips-exit token-keys renew`, which is what it is.
+- **Each run stamps the certificates** of the current period and the next
+  with OpenTimestamps ([Reputation](reputation.md), *Stamps*), on an exit
+  with relays in `ADVERT_RELAYS`: it sends a hash of each, once, to
+  OpenTimestamps's public aggregators, which put it in a Bitcoin block
+  within hours, for nothing; later runs ask their calendars until a block
+  holds it, check that block's header with mempool.space and
+  blockstream.info, and keep the proof beside the certificate, as
+  `<period>-<key set>.stamp`, an event by the exit's key that is sent with
+  the certificates. Clients will count the exit's age from it: a
+  certificate counts only where a block no later than a day after its
+  period holds it. Those are the hosts the run reaches over HTTPS, besides
+  the relays: what they learn is that this machine stamps something.
 - **Each run carries buyers' reports** of every exit to the relays on the
   mesh in `ADVERT_RELAYS`, from the public ones there (`default` has
   both): a buyer sends a report of a problem with an exit to public relays

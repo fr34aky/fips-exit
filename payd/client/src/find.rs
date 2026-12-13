@@ -1172,7 +1172,7 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
             say!(around, "  {said}");
         }
         let unserved = summary.as_ref().map_or(&[][..], |summary| &summary.unserved_packages[..]);
-        if let Some(command) = crate::report::not_served(&kept, &exit.npub, unserved) {
+        if let Some(command) = crate::report::not_served(&kept, &exit.npub, unserved, at) {
             say!(around, "  report it: {command}");
         }
         // Not on the day it was first listed: that says nothing yet.

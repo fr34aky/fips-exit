@@ -81,7 +81,7 @@ impl Asked {
             }
             (None, true) => self.takes(&["--publish-name"], 0, 0)?,
             (None, false) if self.words.len() > 2 => {
-                self.takes(&["--day", "--sat", "--order", "--relays"], 1, 1)?;
+                self.takes(&["--day", "--sat", "--order"], 1, 1)?;
                 if Problem::from_word(&self.words[2]).is_none() {
                     return usage(format!("report: {} is no problem: {PROBLEMS}", plain(&self.words[2], 40)));
                 }
@@ -161,12 +161,14 @@ impl At<'_> {
             ),
         )?;
         if tokens::waits(&entry) {
-            return Err(Stop::Failed(format!(
-                "the tokens of {} are not signed yet: fips-exit-pay order {} {} asks for them",
-                label(&entry),
-                self.npub,
-                entry["order"].as_str().unwrap_or("<order>")
-            )));
+            let again = match entry["order"].as_str() {
+                Some(order) => format!("fips-exit-pay order {} {order} asks for them", self.npub),
+                None if entry["channel"].is_string() => {
+                    "the channel's next payment, or its close, asks for them".into()
+                }
+                None => "the same purchase again asks for them".into(),
+            };
+            return Err(Stop::Failed(format!("the tokens of {} are not signed yet: {again}", label(&entry))));
         }
         let held = entry["tokens"].as_array().cloned().unwrap_or_default();
         if held.is_empty() {
@@ -200,19 +202,19 @@ impl At<'_> {
         }
         // Relays keep the later of two reports of one key, and of two of a
         // second the lower id: one that replaces a report sent is dated
-        // its day or later, and a second later on its day.
-        let created_at = match entry["sent_dated"].as_u64() {
-            Some(sent) if day < day_of(sent) => {
-                return Err(Stop::Failed(format!(
-                    "the report of {} sent before is of {}: one that replaces it is dated that day or later, as \
-                     relays keep the later one",
-                    label(&entry),
-                    day_said(sent)
-                )));
-            }
-            Some(sent) if day == day_of(sent) => sent + 1,
-            _ => day,
-        };
+        // its day or later; and a second after the one it replaces on its
+        // day, sent or not, as that one may be going out right now.
+        if let Some(sent) = entry["sent_dated"].as_u64().filter(|&sent| day < day_of(sent)) {
+            return Err(Stop::Failed(format!(
+                "the report of {} sent before is of {}: one that replaces it is dated that day or later, as relays \
+                 keep the later one",
+                label(&entry),
+                day_said(sent)
+            )));
+        }
+        let earlier = [entry["sent_dated"].as_u64(), entry["reported"]["created_at"].as_u64()];
+        let created_at =
+            earlier.into_iter().flatten().filter(|&at| day_of(at) == day).map(|at| at + 1).fold(day, u64::max);
         let price = entry["sat"].as_u64().unwrap_or(0);
         let most = match asked.value("--sat").and_then(|sat| sat.parse::<u64>().ok()) {
             Some(sat) if sat > price => {
@@ -497,11 +499,20 @@ impl At<'_> {
 /// history says the exit `npub` did not serve, each with when) that a
 /// purchase kept in `kept` can report and has not: what `find` suggests
 /// (docs/reputation.md, *Sending*).
-pub(crate) fn not_served(kept: &Kept, npub: &str, unserved: &[(String, u64)]) -> Option<String> {
+pub(crate) fn not_served(kept: &Kept, npub: &str, unserved: &[(String, u64)], now: u64) -> Option<String> {
     let entries = kept.reports(npub);
     unserved.iter().find_map(|(package, at)| {
+        // As `report` takes it: late enough in a report's days, and of a
+        // purchase made by then.
+        let day = day_of(*at);
+        if day.saturating_add(LIFETIME) <= now.saturating_add(SENT_WITHIN) {
+            return None;
+        }
         let entry = entries.iter().rev().find(|entry| {
-            entry["package"] == package.as_str() && reportable(entry) && !entry["reported"].is_object()
+            entry["package"] == package.as_str()
+                && reportable(entry)
+                && !entry["reported"].is_object()
+                && day_of(entry["at"].as_u64().unwrap_or(u64::MAX)) <= day
         })?;
         let id = entry["order"].as_str().or(entry["channel"].as_str())?;
         Some(format!("fips-exit-pay report {npub} not-served --order {id} --day {}", day_said(*at)))
@@ -692,28 +703,46 @@ fn own_addresses(text: &str) -> Vec<Ipv6Addr> {
         .collect()
 }
 
-/// The exit the whole machine goes through now, as fips-exit-client says:
-/// its npub, where its config (`client_config`) says `MODE=machine` and its
-/// status names an exit. Its daemon's status is there while it runs.
-fn machine_exit(client_config: &str) -> Option<String> {
-    let text = std::fs::read_to_string(client_config).ok()?;
-    let (mut mode, mut status) = (String::new(), STATUS.to_string());
-    for line in text.lines().map(str::trim).filter(|line| !line.starts_with('#')) {
+/// The address of the exit the whole machine goes through now, as
+/// fips-exit-client's daemon says in its status (`mode=machine`, and
+/// `exit=`, which it writes however its config names the exit): where its
+/// config (`client_config`) puts that (`STATUS`), or the usual place. The
+/// status is there while the daemon runs.
+fn machine_exit(client_config: &str) -> Option<Ipv6Addr> {
+    let mut status = STATUS.to_string();
+    let config = std::fs::read_to_string(client_config).unwrap_or_default();
+    for line in config.lines().map(str::trim).filter(|line| !line.starts_with('#')) {
         let Some((key, value)) = line.split_once('=') else { continue };
         let value = value.trim();
         let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
-        match key.trim() {
-            "MODE" if !value.is_empty() => mode = value.to_string(),
-            "STATUS" if !value.is_empty() => status = value.to_string(),
-            _ => {}
+        if key.trim() == "STATUS" && !value.is_empty() {
+            status = value.to_string();
         }
     }
-    if mode != "machine" {
+    let status = std::fs::read_to_string(status).ok()?;
+    let field = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).map(str::trim);
+    if field("mode=")? != "machine" {
         return None;
     }
-    let status = std::fs::read_to_string(status).ok()?;
-    let npub = status.lines().find_map(|line| line.strip_prefix("exit_npub="))?.trim().to_ascii_lowercase();
-    (!npub.is_empty()).then_some(npub)
+    field("exit=")?.parse().ok()
+}
+
+/// Why what `entry` has to go out is given up, at `now`, if it is: its
+/// report expired, which relays drop; or it is dated no later than one
+/// that went out while it was made, which relays would keep instead.
+fn given_up(entry: &Value, now: u64) -> Option<String> {
+    let created_at = entry["reported"]["created_at"].as_u64().unwrap_or(0);
+    if created_at.saturating_add(LIFETIME) <= now {
+        return Some("it expired before a relay took it".into());
+    }
+    let sent = entry["sent_dated"].as_u64().unwrap_or(0);
+    (report_waits(entry) && created_at <= sent).then(|| {
+        format!(
+            "it was made while the one before went out, which is dated {} and would stay: report it again to replace \
+             that",
+            date(sent)
+        )
+    })
 }
 
 /// Of every exit `kept` keeps, the entries with a report or a name to go
@@ -758,8 +787,28 @@ pub(crate) fn send(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
     let now = now();
     let machine = machine_exit(around.client_config);
     let (mut sending, mut waiting) = (Vec::new(), 0);
-    for (npub, entries) in due(&kept, now) {
-        if machine.as_deref() == Some(npub.as_str()) {
+    for (npub, mut entries) in due(&kept, now) {
+        entries.retain(|entry| {
+            let Some(why) = given_up(entry, now) else { return true };
+            let key = &entry["report"];
+            let _ = kept.change_reports(&npub, now, |reports| {
+                if let Some(kept) = reports.iter_mut().find(|kept| kept["report"] == *key) {
+                    kept["due"] = Value::Null;
+                }
+            });
+            note!(
+                around,
+                "fips-exit-pay: the report of {npub} ({}, of {}) is not sent: {why}",
+                problem_of(&entry["reported"]),
+                day_said(entry["reported"]["created_at"].as_u64().unwrap_or(0))
+            );
+            false
+        });
+        let its = identity::npub_key(&npub).map(|key| identity::key_address(&key));
+        if entries.is_empty() {
+            continue;
+        }
+        if machine.is_some() && machine == its {
             note!(
                 around,
                 "fips-exit-pay: the reports of {npub} wait: the whole machine goes through that exit, which would see \
@@ -771,7 +820,7 @@ pub(crate) fn send(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
         sending.extend(entries.into_iter().map(|entry| (npub.clone(), entry)));
     }
     if sending.is_empty() {
-        return Ok(WAITING);
+        return Ok(if waiting == 0 { DONE } else { WAITING });
     }
     let (asking, missed) = find::reachable(&relays, around);
     for (url, why) in &missed {
@@ -820,26 +869,17 @@ fn going(npub: &str, entry: &Value) -> Going {
     Going { npub: npub.to_string(), key: entry["report"].clone(), events, report, name }
 }
 
-/// Send what is due in `sending` (an exit's npub, and its entry) to each
-/// relay of `asking`, all of it on one connection to each, and keep what
-/// one relay or more took as sent, at `now`. How many entries have their
-/// report still to go.
-fn sent(
-    kept: &Kept,
-    sending: &[(String, Value)],
-    asking: &[(&Relay, Vec<SocketAddr>)],
-    now: u64,
-    json: bool,
-    around: &mut Around,
-) -> Result<usize, Stop> {
-    let goings: Vec<Going> = sending.iter().map(|(npub, entry)| going(npub, entry)).collect();
-    let events: Vec<&Value> = goings.iter().flat_map(|going| going.events.iter()).collect();
-    let tls = find::tls_config().map_err(Stop::Failed)?;
-    let said: Vec<(&Relay, Said)> = std::thread::scope(|scope| {
+/// What `events` come to at each relay of `asking`, sent on a connection
+/// of their own to each.
+fn sent_to<'r>(
+    events: &[Value],
+    asking: &[(&'r Relay, Vec<SocketAddr>)],
+    tls: &std::sync::Arc<rustls::ClientConfig>,
+) -> Vec<(&'r Relay, Said)> {
+    std::thread::scope(|scope| {
         let threads: Vec<_> = asking
             .iter()
             .map(|(relay, at)| {
-                let (tls, events) = (&tls, &events);
                 let thread = scope.spawn(move || {
                     let mut socket = find::connect(relay, at, tls)?;
                     let said = events.iter().map(|event| find::send(&mut socket, event)).collect();
@@ -853,17 +893,37 @@ fn sent(
             .into_iter()
             .map(|(relay, thread)| (relay, thread.join().unwrap_or_else(|_| Err("failed".into()))))
             .collect()
-    });
-    for (relay, said) in &said {
-        if let Err(why) = said {
-            note!(around, "fips-exit-pay: {}: {}", plain(&relay.url, 80), plain(why, 160));
+    })
+}
+
+/// Send what is due in `sending` (an exit's npub, and its entry) to each
+/// relay of `asking`, each entry's on connections of its own, so that a
+/// relay is not shown two report keys together; and keep what one relay or
+/// more took as sent, at `now`. How many entries have something still to
+/// go.
+fn sent(
+    kept: &Kept,
+    sending: &[(String, Value)],
+    asking: &[(&Relay, Vec<SocketAddr>)],
+    now: u64,
+    json: bool,
+    around: &mut Around,
+) -> Result<usize, Stop> {
+    let tls = find::tls_config().map_err(Stop::Failed)?;
+    let (mut left, mut unreached) = (0, Vec::new());
+    for (npub, entry) in sending {
+        let going = going(npub, entry);
+        let said = sent_to(&going.events, asking, &tls);
+        for (relay, said) in &said {
+            if let Err(why) = said
+                && !unreached.contains(&relay.url)
+            {
+                note!(around, "fips-exit-pay: {}: {}", plain(&relay.url, 80), plain(why, 160));
+                unreached.push(relay.url.clone());
+            }
         }
-    }
-    let mut first = 0;
-    let mut left = 0;
-    for (going, (_, entry)) in goings.iter().zip(sending) {
         let taken = |at: Option<usize>| -> Option<(usize, Option<String>)> {
-            let at = first + at?;
+            let at = at?;
             let mut why = None;
             let count = said
                 .iter()
@@ -879,17 +939,20 @@ fn sent(
             Some((count, why))
         };
         let (report, name) = (taken(going.report), taken(going.name));
-        first += going.events.len();
         let report_sent = report.as_ref().is_some_and(|(count, _)| *count > 0);
         let name_sent = name.as_ref().is_some_and(|(count, _)| *count > 0);
         let (report_id, name_id) = (entry["reported"]["id"].clone(), entry["named"]["id"].clone());
-        let created_at = entry["reported"]["created_at"].clone();
-        let _ = kept.change_reports(&going.npub, now, |reports| {
+        let created_at = entry["reported"]["created_at"].as_u64().unwrap_or(0);
+        let changed = kept.change_reports(&going.npub, now, |reports| {
             let Some(kept) = reports.iter_mut().find(|kept| kept["report"] == going.key) else { return };
-            if report_sent && kept["reported"]["id"] == report_id {
+            if report_sent {
+                // Taken, whatever replaced it meanwhile: what replaces it
+                // is dated after it.
                 kept["sent"] = json!(now);
-                kept["sent_id"] = report_id.clone();
-                kept["sent_dated"] = created_at.clone();
+                kept["sent_dated"] = json!(kept["sent_dated"].as_u64().unwrap_or(0).max(created_at));
+                if kept["reported"]["id"] == report_id {
+                    kept["sent_id"] = report_id.clone();
+                }
             }
             if name_sent && kept["named"]["id"] == name_id {
                 kept["name_sent_id"] = name_id.clone();
@@ -898,7 +961,13 @@ fn sent(
                 kept["due"] = Value::Null;
             }
         });
-        if report.is_some() && !report_sent {
+        if let Err(why) = changed {
+            note!(
+                around,
+                "fips-exit-pay: what went out could not be kept as sent ({why}): the next run sends it again"
+            );
+        }
+        if (report.is_some() && !report_sent) || (name.is_some() && !name_sent) {
             left += 1;
         }
         let of = format!(

@@ -941,29 +941,38 @@ weight is the report's.
     order, or a channel). `--day` is the problem's: not to come, not
     before the purchase, and late enough in the report's 90 days that it
     is still taken when it goes. A replacement of one that was sent
-    (`sent_dated`) is dated its day or later, a second later on its day;
-    one not sent yet is replaced here alone. `--sat` takes the tokens
-    largest first, which comes as close as any choice of powers of ten.
+    (`sent_dated`) is dated its day or later; on the day of the one it
+    replaces, sent or not (it may be going out right then), a second
+    after it. `--sat` takes the tokens largest first, which comes as close
+    as any choice of powers of ten.
   - `report <exit>` lists what is kept there, and what was reported.
-  - `report --send` sends what is due at every exit kept here, each to
-    every relay on one connection of its own: the certificates its
-    tokens are of, the report, then the name. A report or name one relay
-    took is kept as sent (`sent`, `sent_id`, `name_sent_id`); one no relay
-    took goes again with the next run. An entry with something still to
-    go is kept past its 90 days. `--relays` names others, but never one
-    on the mesh (`ws://`).
+  - `report --send` sends what is due at every exit kept here, each
+    purchase's on connections of its own, one to each relay, so that no
+    relay is shown two report keys together: the certificates its tokens
+    are of, the report, then the name. A report or name one relay took is
+    kept as sent (`sent`, `sent_id`, `name_sent_id`; `sent_dated` whatever
+    replaced it meanwhile); one no relay took goes again with the next
+    run. It gives up, and says so, on a report that expired, and on one
+    dated no later than one that went out while it was made (relays would
+    keep that). An entry with something still to go is kept past its 90
+    days until its report expires, and is the last the 100 at most drop.
+    `--relays` names others, but never one on the mesh (`ws://`).
   - It waits a random time of up to an hour first, but with `--no-wait`;
     the user timer (`fips-exit-pay-report.timer`, `OnCalendar=hourly`,
     `RandomizedDelaySec=1h`) has systemd draw that wait afresh each hour
-    and passes `--no-wait`, so that no process sleeps for an hour.
-  - *The whole machine:* `MODE=machine` in fips-exit-client's config, and
-    its status (`STATUS`, `/run/fips-exit-client/status` by default, there
-    while its daemon runs) naming the exit by `exit_npub`. The reports of
-    that exit wait; the others go.
+    and passes `--no-wait`, so that no process sleeps for an hour. A run
+    that leaves something waiting ends with 3, which the unit takes as
+    success.
+  - *The whole machine:* the daemon's status (`STATUS` in fips-exit-client's
+    config, `/run/fips-exit-client/status` by default, there while it
+    runs) saying `mode=machine`, and the exit by its address (`exit=`,
+    written however the config names it), which is matched to each
+    exit's key. The reports of that exit wait; the others go.
   - `find` prints `report it: fips-exit-pay report <npub> not-served
     --order <id> --day <date>` under an exit, for the newest package the
     history judged not served (`Summary::unserved_packages`, each with
-    when) of which a purchase kept here has tokens and no report yet.
+    when) of which a purchase kept here has tokens and no report yet, and
+    that `report` would take: bought by that day, and not too long ago.
 
 ### Reading reports
 

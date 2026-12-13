@@ -194,27 +194,32 @@ fn a_name_is_printed_to_be_signed_and_taken_back_signed() {
     assert!(name_waits(&entry) && report_waits(&entry));
 }
 
-/// A relay on 127.0.0.1 that takes every event sent to it on one
-/// connection, but reports where `refuses` says so. What it was sent.
-fn relay_taking(refuses: bool) -> (SocketAddr, std::thread::JoinHandle<Vec<Value>>) {
+/// A relay on 127.0.0.1 that takes every event sent to it, on
+/// `connections` connections, but reports where `refuses` says so. What it
+/// was sent on each.
+fn relay_taking(refuses: bool, connections: usize) -> (SocketAddr, std::thread::JoinHandle<Vec<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
     let served = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut socket = tungstenite::accept(stream).unwrap();
-        let mut sent = Vec::new();
-        while let Ok(message) = socket.read() {
-            let Message::Text(text) = message else { continue };
-            let message: Value = serde_json::from_str(text.as_str()).unwrap();
-            if message[0] != "EVENT" {
-                continue;
+        let mut each = Vec::new();
+        for _ in 0..connections {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = tungstenite::accept(stream).unwrap();
+            let mut sent = Vec::new();
+            while let Ok(message) = socket.read() {
+                let Message::Text(text) = message else { continue };
+                let message: Value = serde_json::from_str(text.as_str()).unwrap();
+                if message[0] != "EVENT" {
+                    continue;
+                }
+                let report = message[1]["tags"].as_array().unwrap().contains(&json!(["t", "fips-exit-report"]));
+                let (taken, said) = if refuses && report { (false, "blocked: not today") } else { (true, "") };
+                sent.push(message[1].clone());
+                socket.send(Message::text(json!(["OK", message[1]["id"], taken, said]).to_string())).unwrap();
             }
-            let report = message[1]["tags"].as_array().unwrap().contains(&json!(["t", "fips-exit-report"]));
-            let (taken, said) = if refuses && report { (false, "blocked: not today") } else { (true, "") };
-            sent.push(message[1].clone());
-            socket.send(Message::text(json!(["OK", message[1]["id"], taken, said]).to_string())).unwrap();
+            each.push(sent);
         }
-        sent
+        each
     });
     (at, served)
 }
@@ -269,16 +274,16 @@ fn what_is_due_goes_out_in_its_order_and_is_kept_sent() {
     let relay = find::relay(&format!("ws://{npub}.fips")).unwrap();
 
     // A relay that refuses it: it is still due.
-    let (at, served) = relay_taking(true);
+    let (at, served) = relay_taking(true, 1);
     let (left, _, err) = sending_to(&kept, &sending, &relay, at, now);
     served.join().unwrap();
     assert!(left == Ok(1) && err.contains("no relay took it (it refused: blocked: not today)"), "{err}");
     assert_eq!(due(&kept, now).len(), 1);
 
     // Taken: the certificate its token is of first, then the report.
-    let (at, served) = relay_taking(false);
+    let (at, served) = relay_taking(false, 1);
     let (left, out, _) = sending_to(&kept, &sending, &relay, at, now);
-    let events = served.join().unwrap();
+    let events = served.join().unwrap().remove(0);
     let entry = entry_of(&state);
     assert_eq!(events, vec![certificate_event(7, 700), entry["reported"].clone()]);
     assert_eq!(
@@ -292,33 +297,139 @@ fn what_is_due_goes_out_in_its_order_and_is_kept_sent() {
 #[test]
 fn reports_wait_while_the_whole_machine_goes_through_their_exit() {
     let state = scratch("machine");
-    let npub = exit().1;
+    let (key, npub) = exit();
     bought(&state, 350, DAY);
     assert_eq!(run(&state, &format!("report {npub} unreachable")).0, DONE);
     let kept = Kept::at(state.to_str(), &|_| None);
     kept.change_reports(&npub, now(), |reports| reports[0]["due"] = json!(now() - 1)).unwrap();
+    // The daemon's status, as it writes it where its config names the
+    // exit by its address: no npub in it.
     let status = state.join("status");
-    std::fs::write(&status, format!("pid=1\nexit=fd00::1\nexit_npub={npub}\n")).unwrap();
-    let config = state.join("client.conf");
+    let address = identity::key_address(&key);
     let write = |mode: &str| {
-        std::fs::write(&config, format!("EXIT={npub}\n{mode}\nSTATUS=\"{}\"\n", status.display())).unwrap();
+        std::fs::write(&status, format!("pid=1\nexit={address}\nexit_npub=\nmode={mode}\nupdated=1\n")).unwrap();
     };
-    write("MODE=machine");
-    assert_eq!(machine_exit(config.to_str().unwrap()), Some(npub.clone()));
-    let (ended, out, err) = run_in(&state, config.to_str().unwrap(), "report --send", "");
+    let config = state.join("client.conf");
+    std::fs::write(&config, format!("EXIT={address}\nMODE=apps\nSTATUS=\"{}\"\n", status.display())).unwrap();
+    let config = config.to_str().unwrap();
+    write("machine");
+    assert_eq!(machine_exit(config), Some(address));
+    let (ended, out, err) = run_in(&state, config, "report --send", "");
     assert!(ended == WAITING && out.is_empty() && err.contains("the whole machine goes through that exit"), "{err}");
     // Programs alone go through it: it goes, to relays not reached here.
-    write("MODE=apps");
-    assert_eq!(machine_exit(config.to_str().unwrap()), None);
-    let (ended, _, err) = run_in(&state, config.to_str().unwrap(), "report --send --no-wait", "");
+    write("apps");
+    assert_eq!(machine_exit(config), None);
+    let (ended, _, err) = run_in(&state, config, "report --send --no-wait", "");
     assert!(
         ended == WAITING && err.contains("no name is looked up in a test") && err.contains("no relay took it"),
         "{err}"
     );
     // No daemon, no status: it goes.
-    write("MODE=machine");
     std::fs::remove_file(&status).unwrap();
-    assert_eq!(machine_exit(config.to_str().unwrap()), None);
+    assert_eq!(machine_exit(config), None);
+}
+
+#[test]
+fn what_can_no_longer_go_out_is_given_up() {
+    let state = scratch("given-up");
+    let npub = exit().1;
+    bought(&state, 350, DAY);
+    assert_eq!(run(&state, &format!("report {npub} unreachable")).0, DONE);
+    let kept = Kept::at(state.to_str(), &|_| None);
+    let now = now();
+    let entry = entry_of(&state);
+    assert_eq!(given_up(&entry, now), None);
+    // Dated no later than one that went out while it was made.
+    let mut made_meanwhile = entry.clone();
+    made_meanwhile["sent_dated"] = made_meanwhile["reported"]["created_at"].clone();
+    assert!(given_up(&made_meanwhile, now).unwrap().contains("made while the one before went out"));
+    // Expired: relays drop it. Said once, and no relay is asked.
+    kept.change_reports(&npub, now, |reports| {
+        reports[0]["reported"]["created_at"] = json!(now - LIFETIME);
+        reports[0]["due"] = json!(now - 1);
+    })
+    .unwrap();
+    let (ended, _, err) = run(&state, "report --send --no-wait");
+    assert!(ended == DONE && err.contains("is not sent: it expired before a relay took it"), "{err}");
+    assert!(!err.contains("no name is looked up"), "{err}");
+    assert_eq!(entry_of(&state)["due"], Value::Null);
+    assert_eq!(run(&state, "report --send --no-wait"), (DONE, String::new(), String::new()));
+}
+
+#[test]
+fn a_report_replaced_while_it_goes_out_is_dated_after_it() {
+    let state = scratch("in-flight");
+    let npub = exit().1;
+    bought(&state, 350, DAY);
+    assert_eq!(run(&state, &format!("report {npub} unreachable")).0, DONE);
+    let kept = Kept::at(state.to_str(), &|_| None);
+    let now = now();
+    kept.change_reports(&npub, now, |reports| reports[0]["due"] = json!(now - 1)).unwrap();
+    let sending: Vec<(String, Value)> = vec![(npub.clone(), entry_of(&state))];
+    let first = sending[0].1["reported"].clone();
+    // Replaced on its day before it went out: a second after it.
+    assert_eq!(run(&state, &format!("report {npub} broken")).0, DONE);
+    let second = entry_of(&state)["reported"].clone();
+    assert_eq!(second["created_at"].as_u64(), first["created_at"].as_u64().map(|at| at + 1));
+    // The first goes out meanwhile: kept as dated, and the second waits.
+    let (at, served) = relay_taking(false, 1);
+    let relay = find::relay(&format!("ws://{npub}.fips")).unwrap();
+    let (left, _, _) = sending_to(&kept, &sending, &relay, at, now);
+    assert_eq!(served.join().unwrap()[0].last(), Some(&first));
+    let entry = entry_of(&state);
+    assert!(left == Ok(0) && report_waits(&entry) && entry["sent_id"].is_null(), "{entry}");
+    assert_eq!(entry["sent_dated"], first["created_at"]);
+    assert_eq!(given_up(&entry, now), None);
+}
+
+#[test]
+fn each_report_goes_out_on_connections_of_its_own() {
+    let state = scratch("apart");
+    let npub = exit().1;
+    bought(&state, 350, 2 * DAY);
+    let kept = Kept::at(state.to_str(), &|_| None);
+    let mut other = bought(&state, 120, DAY);
+    other["order"] = json!("o1111111111111111111111111111111");
+    kept.change_reports(&npub, now(), |reports| reports[1]["order"] = other["order"].clone()).unwrap();
+    assert_eq!(run(&state, &format!("report {npub} unreachable --order {ORDER}")).0, DONE);
+    assert_eq!(run(&state, &format!("report {npub} broken --order o1111111111111111111111111111111")).0, DONE);
+    let now = now();
+    kept.change_reports(&npub, now, |reports| reports.iter_mut().for_each(|kept| kept["due"] = json!(now - 1)))
+        .unwrap();
+    let sending: Vec<(String, Value)> = due(&kept, now)
+        .into_iter()
+        .flat_map(|(npub, entries)| entries.into_iter().map(move |e| (npub.clone(), e)))
+        .collect();
+    let (at, served) = relay_taking(false, 2);
+    let relay = find::relay(&format!("ws://{npub}.fips")).unwrap();
+    let (left, _, _) = sending_to(&kept, &sending, &relay, at, now);
+    let each = served.join().unwrap();
+    assert_eq!(left, Ok(0));
+    // One report key on each: its certificate, then its report.
+    for (connection, (_, entry)) in each.iter().zip(&sending) {
+        assert_eq!(connection, &vec![certificate_event(7, 700), entry["reported"].clone()]);
+    }
+}
+
+#[test]
+fn the_newest_100_purchases_are_kept_and_those_with_a_report_to_go() {
+    let state = scratch("cap");
+    let npub = exit().1;
+    let kept = Kept::at(state.to_str(), &|_| None);
+    let now = now();
+    kept.change_reports(&npub, now, |reports| {
+        for n in 0..101u64 {
+            let mut entry = json!({ "at": now - 101 + n, "order": format!("o{n}") });
+            if n == 0 {
+                entry["due"] = json!(now + 3600);
+                entry["reported"] = json!({ "created_at": now });
+            }
+            reports.push(entry);
+        }
+    })
+    .unwrap();
+    let orders: Vec<Value> = kept.reports(&npub).iter().map(|kept| kept["order"].clone()).collect();
+    assert_eq!((orders.len(), &orders[0], &orders[1]), (100, &json!("o0"), &json!("o2")));
 }
 
 #[test]
@@ -329,13 +440,19 @@ fn find_suggests_reporting_a_package_not_served() {
     let kept = Kept::at(state.to_str(), &|_| None);
     let at = now() - DAY;
     let unserved = vec![("p1111111111111111".to_string(), at), (PACKAGE.to_string(), at)];
+    let now = now();
     assert_eq!(
-        not_served(&kept, &npub, &unserved),
+        not_served(&kept, &npub, &unserved, now),
         Some(format!("fips-exit-pay report {npub} not-served --order {ORDER} --day {}", day_said(at)))
     );
+    // What report would refuse is not suggested: a day before the purchase,
+    // or too long ago.
+    let before = vec![(PACKAGE.to_string(), now - 4 * DAY)];
+    assert_eq!(not_served(&kept, &npub, &before, now), None);
+    assert_eq!(not_served(&kept, &npub, &unserved, now + 88 * DAY), None);
     // Reported already: nothing more to suggest.
     assert_eq!(run(&state, &format!("report {npub} not-served --day {}", day_said(at))).0, DONE);
-    assert_eq!(not_served(&kept, &npub, &unserved), None);
+    assert_eq!(not_served(&kept, &npub, &unserved, now), None);
 }
 
 #[test]

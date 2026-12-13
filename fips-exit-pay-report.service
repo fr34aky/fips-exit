@@ -7,3 +7,6 @@ Type=oneshot
 # The timer waits a random time first, drawn afresh each hour: so does
 # `report --send` without --no-wait, run by hand. It talks to no exit.
 ExecStart=/usr/local/bin/fips-exit-pay report --send --no-wait
+# 3: a report waits (no relay took it, or the whole machine goes through
+# its exit), which is no failure: the next run sends it.
+SuccessExitStatus=3

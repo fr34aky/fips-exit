@@ -562,7 +562,13 @@ fn command(args: &[String], around: &mut Around) -> Result<u8, Stop> {
     let npub = npub.ok_or_else(|| Stop::Usage(format!("{name} of which exit? Its npub is missing")))?;
     let exit = reach(&npub, &asked, around)?;
     let kept = Kept::at(asked.value("--state"), around.env);
-    let run = Run { exit, asked, kept };
+    let run = Run {
+        exit,
+        asked,
+        kept,
+        #[cfg(all(feature = "find", feature = "channels"))]
+        relays_again: Default::default(),
+    };
     match name.as_str() {
         "terms" => run.terms(around),
         "buy" => run.buy(around),
@@ -670,6 +676,9 @@ struct Run {
     exit: Exit,
     asked: Asked,
     kept: Kept,
+    /// When the relays may be read again for a channel's certificate.
+    #[cfg(all(feature = "find", feature = "channels"))]
+    relays_again: std::cell::Cell<u64>,
 }
 
 /// What the service said when it refused: its words, and its word for a

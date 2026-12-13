@@ -440,3 +440,27 @@ fn from_hex<const N: usize>(text: &str) -> [u8; N] {
         (0..text.len()).step_by(2).map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap()).collect();
     bytes.try_into().unwrap()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_signs_no_more_for_its_tokens_than_it_paid() {
+    let (_, npub) = exit_seven();
+    let shop = shop_as(0, &npub).await;
+    let set = crate::tokens::ensure(&shop.site).await.unwrap().remove(0);
+    *shop.certificates.lock().unwrap() = Some(vec![certificate_of(&set)]);
+    let token = shop.token_file(1000, "whole").await;
+    let (ended, _, err) = shop.run(&format!("channel open --token-file {}", token.display()), "").await;
+    assert_eq!(ended, DONE, "{err}");
+    let id = shop.kept_channel()["channel"].as_str().unwrap().to_string();
+    let (ended, out, err) = shop.run("channel pay 150", "").await;
+    assert!(ended == DONE && out.contains("given 6 tokens, for 150 sat"), "{out}{err}");
+
+    // The exit says the whole channel is paid: the payment's answer is not
+    // taken, and nothing is asked on it, nor signed for tokens.
+    shop.site.store.channel_balance_said(&id, 1000);
+    let (ended, out, err) = shop.run("channel pay 100", "").await;
+    assert!(ended == WAITING && err.contains("another balance than was sent"), "{out}{err}");
+    assert!(!out.contains("given") && !err.contains("tokens"), "{out}{err}");
+    assert_eq!(shop.site.store.channel_tokens_through(&id).unwrap(), 150);
+    let kept = shop.kept_channel();
+    assert_eq!((&kept["balance"], kept["signed"].as_array().unwrap().last()), (&250.into(), Some(&250.into())));
+}

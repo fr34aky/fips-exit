@@ -62,6 +62,12 @@ pub mod operator;
 #[cfg(feature = "tokens")]
 pub mod tokens;
 
+/// A buyer's report of a problem with an exit, and the name a reporter may
+/// put to it: in the programs that make or check them (the `tokens`
+/// feature).
+#[cfg(feature = "tokens")]
+pub mod report;
+
 /// NIP-78 application data: addressable, one per author and `d` tag.
 pub const KIND: u16 = 30078;
 /// The `d` tag that marks an exit's advert.

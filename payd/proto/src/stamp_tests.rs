@@ -59,7 +59,11 @@ fn a_proof_is_read_as_the_vectors_say() {
         let want = (!case["certificate"].is_null()).then(|| bytes32(&case["certificate"]));
         assert_eq!(read.as_ref().map(|proof| proof.certificate), want, "{name}");
         if let Some(proof) = read {
-            assert_eq!(Proof::tags(&proof.certificate), tags_of(&vectors["proof"][0]["tags"]), "{name}");
+            // As fips-exit advert writes them: `e` naming this case's
+            // certificate, then `k`.
+            let certificate = text(&case["certificate"]).to_string();
+            let written = vec![vec!["e".to_string(), certificate], vec!["k".to_string(), "30078".to_string()]];
+            assert_eq!(Proof::tags(&proof.certificate), written, "{name}");
         }
     }
 }

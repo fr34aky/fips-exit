@@ -55,7 +55,9 @@ its version, and that section becomes the release's notes
   module `stamp` reads the proofs of the certificates' stamps, checks a
   block's header and counts the exit's age. New vectors,
   `vectors/stamps.json`, which the relay on the mesh and the script are
-  held to as well.
+  held to as well; among them a real certificate's stamp, by
+  OpenTimestamps's calendars in Bitcoin block 980002, from the `.ots`
+  file to its age.
 - The relay on the mesh (`relay/`) takes the proofs of the certificates'
   stamps (kind 1040, by the certificate's author, one path to one Bitcoin
   attestation), and certificates of any period from 693 on. Its daily

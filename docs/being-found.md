@@ -93,7 +93,7 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   mesh in `ADVERT_RELAYS`, from the public ones there (`default` has
   both): a buyer sends a report of a problem with an exit to public relays
   alone, and a phone on the mesh alone asks only the relay on the mesh
-  ([Reputation](reputation.md), *Reports on the relay on the mesh*). It
+  ([Reputation](reputation.md), *The relay on the mesh*). It
   asks the public relays for the reports of the last 30 days, checks
   each as the relay on the mesh does (signed by its report key, and a
   token of it signed by a key of a certificate of its exit), and gives

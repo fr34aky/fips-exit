@@ -110,7 +110,7 @@ event as a client reads it, and refuses the rest with its reason:
   no current advert names, and notes them in
   `/opt/fips-relay/operator-lists-pruned`, so that the policy refuses an
   older list of the same operator sent again. Why, in
-  [the design](reputation.md#the-relay-on-the-mesh).
+  [the design](reputation.md#adverts-and-operators-lists).
 - **Exits' certificates of their token keys:** kind 30078, `d` =
   `fips-exit-tokens:<period>:<key set>`, exactly as `fips-exit advert`
   signs them ([Reputation](reputation.md), *The certificate*): five token

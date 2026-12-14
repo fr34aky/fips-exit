@@ -1,5 +1,5 @@
 //! The tokens a purchase is given, and the certificate that names their
-//! keys (docs/reputation.md, *Phase 3, as it is to be built*).
+//! keys (docs/reputation.md, *Tokens at purchase* and *The token scheme*).
 //!
 //! A token is a blind RSA signature, RSABSSA-SHA384-PSS-Deterministic
 //! (RFC 9474) with a 2048-bit key, as RFC 9578's token type 2, over a

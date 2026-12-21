@@ -28,6 +28,8 @@ pub struct ChangeKeys {
     pub fee_ppk: u64,
     /// The mint's key for each amount.
     pub keys: BTreeMap<u64, PublicKey>,
+    /// When the keyset ends, if it does: a version 2 id names it too.
+    pub final_expiry: Option<u64>,
 }
 
 /// One of the exit's own outputs of an order.
@@ -99,6 +101,7 @@ impl Mint {
             id: keyset.id,
             fee_ppk: keyset.input_fee_ppk,
             keys: keyset.keys.iter().map(|(amount, key)| (amount.to_u64(), *key)).collect(),
+            final_expiry: keyset.final_expiry,
         })
     }
 

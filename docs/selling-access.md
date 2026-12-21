@@ -194,6 +194,9 @@ the same for 7 days after the order was paid; then it is forgotten. Change
 is given only at a mint that proves its signatures (NUT-12), as the buyer
 checks its change by those proofs; the terms say `"change": true` where a
 token is taken at such a mint. The page's form gives no change.
+`GET /v1/mints/keys` gives the keyset each of those mints signs sat with
+now, as the mint gives it (NUT-01): a buyer with no internet whose wallet
+saw older keys makes its change outputs with these.
 
 - The token is of a mint in `MINTS`, in sat, and worth the package's price
   after the fee its mint takes for redeeming it. One that is worth less, or

@@ -1406,6 +1406,38 @@ pub fn change_given(site: &Site, id: &str) -> Option<serde_json::Value> {
     Some(serde_json::json!({"outputs": change["outputs"], "signatures": signatures}))
 }
 
+/// The keys each mint that gives change signs sat with now, as this exit's
+/// wallet has them from the mint (docs/paying-offline.md, *When the mint's
+/// keys changed*): for a buyer with no internet whose wallet saw other
+/// keys, which the mint would refuse its change outputs of. By the mint's
+/// address, as the terms name it: the keyset as the mint gives it (NUT-01),
+/// `{"id", "unit", "keys", "input_fee_ppk", "final_expiry"?}`. A buyer
+/// checks that they are the keys of that id (NUT-02: the id of version 2
+/// is of the unit, the fee and the expiry too); that they are the mint's it
+/// can check only with the mint.
+pub async fn mint_keys(site: &Site) -> Response<Full<Bytes>> {
+    let mut all = serde_json::Map::new();
+    if let Some(desk) = &site.desk {
+        for mint in desk.wallets.mints.iter().filter(|mint| mint.ready() && mint.gives_change()) {
+            if let Ok(keys) = mint.change_keys(None).await {
+                let by_amount: serde_json::Map<String, serde_json::Value> =
+                    keys.keys.iter().map(|(amount, key)| (amount.to_string(), key.to_hex().into())).collect();
+                let mut keyset = serde_json::json!({
+                    "id": keys.id,
+                    "unit": "sat",
+                    "keys": by_amount,
+                    "input_fee_ppk": keys.fee_ppk,
+                });
+                if let Some(expiry) = keys.final_expiry {
+                    keyset["final_expiry"] = expiry.into();
+                }
+                all.insert(mint.name.clone(), keyset);
+            }
+        }
+    }
+    json(StatusCode::OK, &serde_json::Value::Object(all))
+}
+
 /// A purchase as JSON.
 pub fn asked_json(body: &[u8]) -> Result<Asked, Fault> {
     if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
@@ -2731,5 +2763,27 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(w.still_good(&token).await);
+    }
+
+    /// The keys of the mints that give change, as a buyer checks them: they
+    /// are the keys of their id, and the ones the mint signs change with.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_mints_keys_are_given_for_change() {
+        let w = world(0, GIVE_UP).await;
+        let answer = mint_keys(&w.site).await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        let all: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let given = &all[&w.mint];
+        let keys = w.the_mint().change_keys(None).await.unwrap();
+        assert_eq!(given["id"], keys.id.to_string());
+        assert_eq!((given["unit"].as_str(), given["input_fee_ppk"].as_u64()), (Some("sat"), Some(0)));
+        let keyset: cdk::nuts::KeySet = serde_json::from_value(given.clone()).unwrap();
+        keyset.verify_id().expect("the keys are of their id");
+        assert_eq!(keyset.id, keys.id);
+        // None for a mint that gives no change.
+        w.the_mint().set_gives_change(false);
+        let body = mint_keys(&w.site).await.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({}));
     }
 }

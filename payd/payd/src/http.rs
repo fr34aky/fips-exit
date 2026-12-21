@@ -206,6 +206,9 @@ fn not_from_elsewhere<B>(site: &Site, request: &Request<B>) -> bool {
 pub enum Answer {
     Now(Response<Full<Bytes>>),
     Buy(orders::Asked, Kind),
+    /// The keys its mints sign with now, answered by
+    /// [`crate::orders::mint_keys`].
+    Keys,
     /// Something asked of a payment channel, answered by
     /// [`crate::channels::respond`].
     #[cfg(feature = "channels")]
@@ -219,6 +222,7 @@ pub fn respond<B>(site: &Site, peer: Ipv6Addr, request: &Request<B>, body: &[u8]
     match route(site, peer, request, body) {
         Answer::Now(response) => response,
         Answer::Buy(..) => plain(StatusCode::NOT_IMPLEMENTED, "a purchase: orders::respond answers it"),
+        Answer::Keys => plain(StatusCode::NOT_IMPLEMENTED, "the mints' keys: orders::mint_keys answers it"),
         #[cfg(feature = "channels")]
         Answer::Channel(_) => plain(StatusCode::NOT_IMPLEMENTED, "a channel: channels::respond answers it"),
     }
@@ -285,6 +289,11 @@ pub fn route<B>(site: &Site, peer: Ipv6Addr, request: &Request<B>, body: &[u8]) 
         });
     }
     // A HEAD is answered as a GET; hyper sends the head of it and not the body.
+    // The keys of its mints, for a buyer whose wallet has not seen the ones
+    // they sign with now: what it makes its change with.
+    if path == "/v1/mints/keys" {
+        return if reading { Answer::Keys } else { Answer::Now(refused("GET, HEAD")) };
+    }
     Answer::Now(match path {
         "/v1/terms" | "/" | "/style.css" if !reading => refused("GET, HEAD"),
         "/v1/terms" => match serde_json::to_vec(&terms()) {
@@ -623,6 +632,7 @@ pub async fn serve(listener: TcpListener, site: Arc<Site>, limits: Limits, admit
                                 Answer::Buy(asked, kind) => {
                                     orders::respond(&site, mesh_peer, &asked, kind, until).await
                                 }
+                                Answer::Keys => orders::mint_keys(&site).await,
                                 #[cfg(feature = "channels")]
                                 Answer::Channel(asked) => crate::channels::respond(&site, mesh_peer, &asked).await,
                             }
@@ -672,6 +682,22 @@ mod tests {
 
     fn get(path: &str, host: &str) -> Request<()> {
         Request::builder().uri(path).header(header::HOST, host).body(()).unwrap()
+    }
+
+    /// The mints' keys are read, by GET or HEAD, and answered by what asks
+    /// the wallet; anything else is refused.
+    #[test]
+    fn the_mints_keys_are_read_only() {
+        let site = site();
+        let peer = "fd99::2".parse().unwrap();
+        let host = "npub1example.fips:5170";
+        assert!(matches!(route(&site, peer, &get("/v1/mints/keys", host), b""), Answer::Keys));
+        let head = Request::builder().method(Method::HEAD).uri("/v1/mints/keys").header(header::HOST, host);
+        assert!(matches!(route(&site, peer, &head.body(()).unwrap(), b""), Answer::Keys));
+        assert_eq!(
+            respond(&site, peer, &post("/v1/mints/keys", "application/json", &[]), b"{}").status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
     }
 
     #[test]
@@ -811,6 +837,7 @@ mod tests {
         let buys = |request: Request<()>, body: &[u8]| match route(&site, peer, &request, body) {
             Answer::Buy(asked, kind) => Ok((asked.package, asked.token, asked.key, kind)),
             Answer::Now(response) => Err(response.status()),
+            Answer::Keys => Err(StatusCode::NOT_IMPLEMENTED),
             #[cfg(feature = "channels")]
             Answer::Channel(_) => Err(StatusCode::NOT_IMPLEMENTED),
         };
@@ -838,6 +865,7 @@ mod tests {
         let ways = |request: Request<()>, body: &[u8]| match route(&site, peer, &request, body) {
             Answer::Buy(asked, _) => Ok((asked.token, asked.method, asked.mint)),
             Answer::Now(response) => Err(response.status()),
+            Answer::Keys => Err(StatusCode::NOT_IMPLEMENTED),
             #[cfg(feature = "channels")]
             Answer::Channel(_) => Err(StatusCode::NOT_IMPLEMENTED),
         };

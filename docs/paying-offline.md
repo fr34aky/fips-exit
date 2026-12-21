@@ -166,10 +166,13 @@ If the mint has rotated its keyset since, the outputs are refused. So the
 exit, which is online, passes on the current keys of its mints:
 
 ```text
-GET /v1/mints/keys      {"<mint url>": {"id": "00ab…", "unit": "sat", "keys": {…}, "input_fee_ppk": n}, …}
+GET /v1/mints/keys      {"<mint url>": {"id": "01ab…", "unit": "sat", "keys": {…}, "input_fee_ppk": n, "final_expiry"?: t}, …}
 ```
 
-The buyer checks that the keys give their keyset id (NUT-02). It cannot
+Each is the keyset the mint signs sat with now, as the mint gives it
+(NUT-01), for each mint that gives change. The buyer checks that the keys
+give their keyset id (NUT-02: an id of version 2 is of the unit, the fee
+and the expiry too, so they are passed on as well). It cannot
 check offline that the keyset is the mint's: an exit that gave keys of its
 own could sign change that is worth nothing. That risk is the change's
 alone. The wallet checks those coins with the mint the next time it is

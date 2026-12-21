@@ -713,6 +713,26 @@ impl Store {
         Ok(ids.iter().filter_map(|id| Store::package_in(&db, id).ok().flatten()).collect())
     }
 
+    /// How many packages are live at `now` that somebody paid for: by an
+    /// order or a payment channel, which both leave a credit for the
+    /// package. A package the operator gave away counts once it is topped
+    /// up by a payment. What the advert says of it is a band of this
+    /// (`fips-exit`'s `active_band`), not the number.
+    pub fn active_paid(&self, now: u64) -> Result<usize, Refused> {
+        let db = self.db();
+        let ids: Vec<String> = {
+            let mut query = db.prepare_cached("SELECT DISTINCT package FROM credits")?;
+            query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut live = 0;
+        for id in &ids {
+            if Store::package_in(&db, id)?.is_some_and(|p| p.standing(now) == Standing::Live) {
+                live += 1;
+            }
+        }
+        Ok(live)
+    }
+
     /// Put `members` into package `id` and take every other address out of
     /// it. An address in another package that is live is refused, and
     /// nothing changes; one in a package that is not live any more is moved,
@@ -1838,6 +1858,12 @@ mod tests {
         store.revoke(&target).unwrap();
         let own = store.order_settle("o4", 10, NOW).unwrap();
         assert!(!own.added && own.package.id != target && own.key.is_some());
+        // Live and paid for: the o1 package and o4's own; the target was
+        // paid into, and then taken back; a package given away and never
+        // paid for does not count.
+        store.grant(500, 2, &[a(5)], "", NOW).unwrap();
+        assert_eq!(store.active_paid(NOW), Ok(2));
+        assert_eq!(store.active_paid(NOW + 3 * 86_400), Ok(0), "over");
         let again = store.order_new_key("o4").unwrap().unwrap();
         assert_eq!(store.package_with_key(&again).unwrap().unwrap().id, own.package.id);
         // An order that is not there, and one that came to nothing.

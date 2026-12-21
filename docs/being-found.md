@@ -117,7 +117,9 @@ sudo systemctl enable --now fips-exit-advert.timer   # and every hour
   advert, not the record. The time between two runs at most 90 minutes
   apart that both found the exit running was time it was up; an hour with
   no run, the timer stopped or the machine off, was not. Said once the first run kept is a week old; of
-  an exit younger than 30 days, the share of the time since then. `advert
+  an exit younger than 30 days, the share of the time since then. An exit
+  that sells also says how many packages bought there are live, by band
+  (`["active", "25"]`: 25 to 49), never under 5. `advert
   show` says what a run would, and keeps nothing.
 - fips2go lists exits that say `open`, `allow-list` or `paid` (`paid`
   since 0.14.0, with their price and country), and can search for exits

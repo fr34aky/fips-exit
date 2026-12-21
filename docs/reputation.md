@@ -21,7 +21,8 @@ carries.
 
 ## Status
 
-Every phase is built and released. What is not built is one proposal:
+Every phase is built and released but 4d, which is built and not
+released yet. What is not built is one proposal:
 *followed by N people you follow* beside a named report (*A name to a
 report*).
 
@@ -37,6 +38,7 @@ report*).
 | 4a | Certificates stamped with OpenTimestamps; the relay on the mesh keeps the proofs; the exit's own figures in its advert | 0.17.0 | |
 | 4b | The exit's age and its own figures in `find` | 0.17.0 | |
 | 4c | The same in fips2go, behind an (i); the uplink in fips2go's exit and fips-ui's exit page | | fips2go 0.21.0, fips-ui 0.22.0 |
+| 4d | *Active packages*, by band, in the advert and in `find` | Unreleased | not yet |
 | 5 | Operators that want to be known: the operator's list, *run by* | 0.11.0, and on the relay on the mesh's host | fips2go 0.20.0, fips-ui 0.21.0 |
 
 What is marked *to be tried* is something the design rests on that nobody
@@ -1152,15 +1154,27 @@ nothing else.
     was up, whatever kept its advert from being said.
   - A clock set back loses no run kept already; one that was ahead leaves
     runs that count for nothing until it is that time.
-- **Read** by fips-exit-proto as optional (`uplink_mbit`, `up_permille`):
-  a value out of bounds, or not written as the advert writes a number,
-  says nothing, and the exit is listed without it, as with an operator
-  that is not a key. The cases are in `payd/proto/vectors/advert.json`.
+- ***Active packages*** (4d), said by a paid exit only: how many packages
+  bought there are live, as the payment service counts them (its `active`:
+  live, and paid into by an order or a payment channel at least once; a
+  package the operator gave away counts once a buyer tops it up).
+  `["active", "<band>"]`, after `up`, by the lower bound of its band: 5,
+  10, 25, 50, 100, 250, 500, 1000, 2500, 5000 or 10000. Never the number,
+  and nothing under 5: the advert is said again every hour, and one that
+  went from 0 to 1 would show anyone watching the relays when a buyer
+  bought, at an exit with few of them (*Few buyers*, under *Open
+  questions*). Not said by a payment service from before it.
+- **Read** by fips-exit-proto as optional (`uplink_mbit`, `up_permille`,
+  `active_packages`): a value out of bounds, or not written as the advert
+  writes a number, says nothing, and the exit is listed without it, as with
+  an operator that is not a key; so does an `active` that is not a band, or
+  is said by an exit that does not sell. The cases are in
+  `payd/proto/vectors/advert.json`.
 - **Shown as the exit's word,** as its name and country are, beside the
   reports, which can contradict them (*advert wrong*):
 
   ```text
-    it says: 100 Mbit/s, up 99.5% of 30 days
+    it says: 100 Mbit/s, up 99.5% of 30 days, 25+ active packages
   ```
 
 ### fips2go's part (4c)
@@ -1608,6 +1622,10 @@ author.
   And for fips2go's part: the balloon behind an (i) after the exit's name,
   rather than lines in the list or the chip's balloon; the user's npub
   from a field in Settings, rather than from the signer or not at all.
+- **2026-12-21:** *active packages* in the advert (4d): by band, not the
+  number, and nothing under 5, so that one purchase does not show in the
+  next hourly advert; only packages somebody paid for, not those the
+  operator gave away.
 - **2026-12-14:** *followed by N people you follow* beside a named report,
   as a proposal to be designed, then built in `fips-exit-pay` first (*A
   name to a report*).

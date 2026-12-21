@@ -208,7 +208,8 @@ fips-exit-pay leave npub1…                       # take this node out of the p
   With `--json`: `reports` (`count`, `sat`, `by_problem`, `named`: each
   `npub` and `follow`), `token_keys` (`given`, `none` or `changed`), `age`
   (`since`, `first_period`, `certified`, `periods`), `age_not_shown`, and
-  `says` (`uplink_mbit`, `up_permille`).
+  `says` (`uplink_mbit`, `up_permille`, `active_packages`: the lower bound
+  of the band the exit says its live packages are in).
 - **For an organization:** `fips-exit-pay operator` shows its newest list
   of its exits, prints a new one to be signed elsewhere, and checks and
   publishes a signed one ([The organization's

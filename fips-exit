@@ -1014,6 +1014,11 @@ UP_RECORD = os.environ.get("FIPS_EXIT_UP_RECORD", "/var/lib/fips-exit/up.json")
 UP_WINDOW = 30 * 86400
 UP_GAP = 5400
 UP_FIRST = 7 * 86400
+# `active`, said by a paid exit: the band the number of live packages bought
+# there is in, by its lower bound (payd/proto's ACTIVE_BANDS). Never the
+# number, and nothing under the first band: an hourly advert that went from
+# 0 to 1 would show when one buyer bought.
+ACTIVE_BANDS = (5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000)
 MAX_RELAYS = 12
 # Where an advert goes when ADVERT_RELAYS says `default`, and what
 # `fips-exit-pay find` and fips2go ask unless told otherwise. First a relay
@@ -1256,9 +1261,9 @@ def advert_tags(advert, now):
     """The tags of an advert as written at `now`, in the one order every
     publisher writes them, or AdvertError for an advert no client would
     list. `advert` is as payd/proto/vectors/advert.json writes one: access,
-    name, about, optionally country, operator (a key, hex), uplink_mbit and
-    up_permille, expires, and terms, which is None unless the access is
-    paid."""
+    name, about, optionally country, operator (a key, hex), uplink_mbit,
+    up_permille and active_packages (paid only), expires, and terms, which
+    is None unless the access is paid."""
     access, terms = advert["access"], advert.get("terms")
     if access not in ACCESS_WORDS:
         raise AdvertError(f"access is one of {', '.join(ACCESS_WORDS)}")
@@ -1279,6 +1284,9 @@ def advert_tags(advert, now):
     uplink, up = advert.get("uplink_mbit"), advert.get("up_permille")
     if (uplink is not None and not _whole(uplink, 1, MAX_UPLINK_MBIT)) or (up is not None and not _whole(up, 0, 1000)):
         raise AdvertError(f"the uplink is 1 to {MAX_UPLINK_MBIT} Mbit/s, and up 0 to 1000 per mille")
+    active = advert.get("active_packages")
+    if active is not None and not (access == "paid" and _whole(active, 5, 10_000) and active in ACTIVE_BANDS):
+        raise AdvertError("active is one of the bands, said by a paid exit")
     tags = [["d", D_TAG], ["v", VERSION], ["access", access]]
     if advert["name"]:
         tags.append(["name", advert["name"]])
@@ -1292,6 +1300,8 @@ def advert_tags(advert, now):
         tags.append(["uplink", str(uplink)])
     if up is not None:
         tags.append(["up", str(up)])
+    if active is not None:
+        tags.append(["active", str(active)])
     if terms is not None:
         methods, mints, packages = terms["methods"], terms["mints"], terms["packages"]
         ids = [package["id"] for package in packages]
@@ -3223,6 +3233,19 @@ def up_permille(runs, now):
     return min(1000, round(1000 * up / (now - start)))
 
 
+def active_band():
+    """The band the live packages bought here are in, as the payment
+    service counts them (its `active`): the largest of ACTIVE_BANDS not
+    above their number. None under the first band, or when the service
+    does not say: the advert says nothing then."""
+    lines = payd("active", fatal=False, wait=5)
+    words = lines[-1].split() if lines else []
+    if len(words) != 2 or not (words[1].isascii() and words[1].isdigit()):
+        return None
+    under = [band for band in ACTIVE_BANDS if band <= int(words[1])]
+    return under[-1] if under else None
+
+
 def write_advert_state(state):
     """ADVERT_STATE, whole: what the run did. Readable by anyone, as all of
     it is public: the advert, where it went, and the operator's list."""
@@ -3344,6 +3367,7 @@ def advert(what, state):
             "uplink_mbit": uplink,
             # `show` says what a run would.
             "up_permille": up_permille(up_runs(now, True) if runs is None else runs, now),
+            "active_packages": active_band() if terms else None,
             "expires": now + ADVERT_TTL,
             "terms": terms,
         }, now)

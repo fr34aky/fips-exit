@@ -3358,7 +3358,7 @@ def advert(what, state):
             print("fips-exit: ACCESS=paid, but the payment service sells nothing now (not running, or no mint "
                   "in MINTS was ever reached: sudo journalctl -u fips-exit-payd): advertised as allow-list",
                   file=sys.stderr)
-        tags = advert_tags({
+        said = {
             "access": "paid" if terms else "allow-list",
             "name": " ".join(config.get("ADVERT_NAME", "").split()),
             "about": " ".join(config.get("ADVERT_ABOUT", "").split()),
@@ -3370,7 +3370,8 @@ def advert(what, state):
             "active_packages": active_band() if terms else None,
             "expires": now + ADVERT_TTL,
             "terms": terms,
-        }, now)
+        }
+        tags = advert_tags(said, now)
         event = build_event(key, tags, now)
     except AdvertError as error:
         # No advert to say: nor the last one, on the local network.
@@ -3395,7 +3396,9 @@ def advert(what, state):
         return
     # The exit's npub is the advert's key (FIPS_KEY), which need not be the node's: the one a list is to name.
     state["event"] = {"id": event["id"], "npub": npub_of(bytes.fromhex(event["pubkey"])), "created_at": event["created_at"],
-                      "expires": now + ADVERT_TTL, "access": "paid" if terms else "allow-list"}
+                      "expires": now + ADVERT_TTL, "access": "paid" if terms else "allow-list",
+                      # What it says of itself, as `fips-exit-pay find --json` has it: each null where not said.
+                      "says": {figure: said[figure] for figure in ("uplink_mbit", "up_permille", "active_packages")}}
     nowhere = False
     if lan:
         written, why = mdns_announce(config, event)

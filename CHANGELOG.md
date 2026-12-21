@@ -21,6 +21,10 @@ its version, and that section becomes the release's notes
   and `--json` as `says.active_packages`. fips-exit-proto reads it as
   optional: an `active` that is not a band, or at an exit that does not
   sell, says nothing. Clients before this list the exit as before.
+- The advert's run state (`/var/lib/fips-exit/advert.json`) keeps what
+  the advert said of the exit, under `event.says`: `uplink_mbit`,
+  `up_permille` and `active_packages`, as `find --json` has them, each
+  null where not said. fips-ui shows it on the *Last advert* card.
 
 ## [0.17.0] - 2026-12-14
 

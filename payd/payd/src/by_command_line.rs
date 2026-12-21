@@ -127,7 +127,7 @@ async fn the_terms_as_a_person_reads_them_and_as_a_program_does() {
     let (ended, out, err) = shop.run("terms", "").await;
     assert_eq!(ended, DONE, "{err}");
     assert!(out.contains(NPUB) && out.contains("price: 2000 sat for a GB"), "{out}");
-    assert!(out.contains("  small") && out.contains("10 MB     1 days       64 sat"), "{out}");
+    assert!(out.contains("  small") && out.contains("10 MB      1 day       64 sat"), "{out}");
     assert!(out.contains("  big") && out.contains("1 GB    30 days     1500 sat"), "{out}");
     assert!(
         out.contains(
@@ -154,7 +154,7 @@ async fn a_token_buys_a_package_from_the_command_line() {
     std::fs::write(&file, format!("{token}\n")).unwrap();
     let (ended, out, err) = shop.run(&format!("buy small --token-file {}", file.display()), "").await;
     assert_eq!(ended, DONE, "{err}");
-    assert!(out.contains("small (10 MB, 1 days) for 64 sat") && out.contains("paid: 64 sat arrived"), "{out}");
+    assert!(out.contains("small (10 MB, 1 day) for 64 sat") && out.contains("paid: 64 sat arrived"), "{out}");
     assert!(
         out.contains("live: 10 MB left, until ") && out.contains("in it: ::1") && out.contains("this node is in it"),
         "{out}"
@@ -232,7 +232,7 @@ async fn an_invoice_is_shown_paid_and_buys_a_package_from_the_command_line() {
     let order = shop.new_order(0).await;
     let invoice = order.request.clone().unwrap();
     assert!(
-        out.contains(&format!("order {}: pay this invoice of 64 sat, and small (10 MB, 1 days) is bought", order.id)),
+        out.contains(&format!("order {}: pay this invoice of 64 sat, and small (10 MB, 1 day) is bought", order.id)),
         "{out}"
     );
     assert!(out.contains(&format!("\n{invoice}\n")) && out.contains("What is paid after that is lost"), "{out}");

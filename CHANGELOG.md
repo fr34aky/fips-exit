@@ -48,6 +48,18 @@ mint, as for a channel this node locked. Elsewhere, or for a token worth
 more than 10 times what the channel locks, this node locks it at the mint
 as before.
 
+Selling internet on a local network (fips2go's `docs/selling-internet.md`),
+phase 1: package terms in seconds. A package's term in `PACKAGES` may be
+hours, minutes or seconds (`1gb-3h:1GB:150:3h`; 10 minutes and up) as
+well as days. Such packages are said apart from the others, so that a
+client from before them, which would read them as of no term, passes them
+over: a `package-seconds` tag in the advert (`vectors/advert.json`, which
+`fips-exit advert` is held to as well), and `packages_seconds` in `GET
+/v1/terms`; an order of one says `seconds` for `days`. The store keeps the
+term in seconds beside the days it reaches into, which a payment service
+from before reads. `fips-exit-pay` lists and buys them, and shows terms as
+`1 day`, `3 h`, `1 h 30 min`.
+
 ## [0.18.0] - 2026-12-21
 
 How busy an exit is, among its own figures: phase 4d of the [reputation of

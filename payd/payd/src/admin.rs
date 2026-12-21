@@ -31,6 +31,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fips_exit_proto::Term;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
@@ -381,7 +382,12 @@ pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
                 .config
                 .packages
                 .iter()
-                .map(|p| serde_json::json!({ "id": p.id, "bytes": p.bytes, "sat": p.sat, "days": p.days }))
+                .map(|p| match p.term {
+                    Term::Days(days) => serde_json::json!({ "id": p.id, "bytes": p.bytes, "sat": p.sat, "days": days }),
+                    Term::Seconds(seconds) => {
+                        serde_json::json!({ "id": p.id, "bytes": p.bytes, "sat": p.sat, "seconds": seconds })
+                    }
+                })
                 .collect();
             let terms = serde_json::json!({
                 "price_msat_per_gb": site.config.price_msat_per_gb,
@@ -559,7 +565,7 @@ mod tests {
             offer: "small",
             bytes: 10_000_000,
             sat: 64,
-            days: 1,
+            term: Term::Days(1),
             target: None,
             quote: "q",
             quote_key: None,
@@ -641,6 +647,20 @@ mod tests {
         assert_eq!(ok, "ok");
         assert_eq!(of_the_site(&w.site, "packages").await, None, "the store's commands are the store's");
         assert_eq!(answer(&w.site.store, "wallet now", NOW), "err arguments\n");
+    }
+
+    /// A package whose term is in seconds goes to the script with its
+    /// seconds, for the advert's tag of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_terms_say_a_term_in_seconds_as_seconds() {
+        let w = crate::orders::testing::world_with(0, Duration::from_secs(600), 3600, " hour:10MB:64:1h", "").await;
+        let terms = of_the_site(&w.site, "terms").await.unwrap();
+        let said: serde_json::Value =
+            serde_json::from_str(terms.lines().next().unwrap().strip_prefix("terms ").unwrap()).unwrap();
+        assert_eq!(
+            said["packages"][2],
+            serde_json::json!({"id": "hour", "bytes": 10000000, "sat": 64, "seconds": 3600})
+        );
     }
 
     #[test]

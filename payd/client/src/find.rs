@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use fips_exit_proto::history::{self, Session, Standing, Summary};
 use fips_exit_proto::report::Problem;
 use fips_exit_proto::tokens::Keys;
-use fips_exit_proto::{Access, Advert, D_TAG, KIND, bytes_shown, date, is_country, operator};
+use fips_exit_proto::{Access, Advert, D_TAG, KIND, Term, bytes_shown, date, is_country, operator};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tungstenite::Message;
@@ -724,7 +724,7 @@ fn described(advert: &Advert) -> String {
             let packages: Vec<String> = terms
                 .packages
                 .iter()
-                .map(|p| format!("{} for {} day(s) {} sat", bytes_shown(p.bytes), p.days, p.sat))
+                .map(|p| format!("{} for {} {} sat", bytes_shown(p.bytes), p.term, p.sat))
                 .collect();
             let packages =
                 if packages.is_empty() { String::new() } else { format!("; packages: {}", packages.join(", ")) };
@@ -1319,9 +1319,12 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
                     "methods": terms.methods.iter().map(|method| method.word()).collect::<Vec<_>>(),
                     "port": terms.port,
                     "mints": terms.mints,
-                    "packages": terms.packages.iter().map(|p| json!({
-                        "id": p.id, "bytes": p.bytes, "sat": p.sat, "days": p.days,
-                    })).collect::<Vec<_>>(),
+                    "packages": terms.packages.iter().map(|p| match p.term {
+                        Term::Days(days) => json!({ "id": p.id, "bytes": p.bytes, "sat": p.sat, "days": days }),
+                        Term::Seconds(seconds) => {
+                            json!({ "id": p.id, "bytes": p.bytes, "sat": p.sat, "seconds": seconds })
+                        }
+                    }).collect::<Vec<_>>(),
                 })
             });
             let line = json!({
@@ -1580,7 +1583,7 @@ pub(crate) mod tests {
         let (paid, _) = select(&events, NOW, Some("IE"), None, &|_| true, &|_| Standing::None);
         assert_eq!(paid[0].npub, npub_of(&unhex::<32>(&published()["pubkey"]).unwrap()));
         assert_eq!(paid[0].advert.terms.as_ref().unwrap().price_msat_per_gb, 50_000);
-        assert_eq!(described(&paid[0].advert), "paid, 50 sat a GB; packages: 1 GB for 1 day(s) 50 sat");
+        assert_eq!(described(&paid[0].advert), "paid, 50 sat a GB; packages: 1 GB for 1 day 50 sat");
     }
 
     #[test]

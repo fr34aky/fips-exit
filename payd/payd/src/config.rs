@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use fips_exit_proto::{MAX_ABOUT, MAX_MINTS, MAX_NAME, MAX_PACKAGES, MAX_PRICE, Package, is_country, is_mint_url};
+use fips_exit_proto::{
+    MAX_ABOUT, MAX_MINTS, MAX_NAME, MAX_PACKAGES, MAX_PRICE, Package, Term, is_country, is_mint_url,
+};
 
 /// The payment service's port when the config names none.
 pub const DEFAULT_PORT: u16 = 5170;
@@ -196,26 +198,42 @@ pub fn size(text: &str) -> Option<u64> {
     digits(number)?.checked_mul(factor)
 }
 
-/// A package as the config writes one: `id:size:sat:days`, for instance
-/// `1gb:1GB:1500:30`.
+/// A package as the config writes one: `id:size:sat:term`, for instance
+/// `1gb:1GB:1500:30`. The term is days, or hours, minutes or seconds with
+/// `h`, `m` or `s` after them (`1gb-3h:1GB:150:3h`): a term in seconds,
+/// which a client from before it does not see.
 fn package(text: &str) -> Result<Package, Wrong> {
-    let wrong = || Wrong(format!("PACKAGES: {text:?} is not id:size:sat:days (1gb:1GB:1500:30)"));
-    let [id, bytes, sat, days] = text.split(':').collect::<Vec<_>>()[..] else {
+    let wrong = || Wrong(format!("PACKAGES: {text:?} is not id:size:sat:term (1gb:1GB:1500:30, or 1h:1GB:100:1h)"));
+    let [id, bytes, sat, term] = text.split(':').collect::<Vec<_>>()[..] else {
         return Err(wrong());
     };
     let package = Package {
         id: id.to_string(),
         bytes: size(bytes).ok_or_else(wrong)?,
         sat: digits(sat).ok_or_else(wrong)?,
-        days: digits(days).and_then(|days| u32::try_from(days).ok()).ok_or_else(wrong)?,
+        term: term_of(term).ok_or_else(wrong)?,
     };
     if !package.is_valid() {
         return Err(Wrong(format!(
-            "PACKAGES: {text:?} is out of bounds: a name of 1 to 20 of A-Z a-z 0-9 . _ -, and a size, a \
-             price and days that are none of them nothing"
+            "PACKAGES: {text:?} is out of bounds: a name of 1 to 20 of A-Z a-z 0-9 . _ -, a size and a price \
+             that are not nothing, and a term of 1 to 3660 days, or of 10 minutes and up"
         )));
     }
     Ok(package)
+}
+
+/// A package's term as the config writes it: days, or a number of hours,
+/// minutes or seconds (`3h`, `90m`, `5400s`).
+fn term_of(text: &str) -> Option<Term> {
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len()));
+    let number = u32::try_from(digits(number)?).ok()?;
+    match unit {
+        "" => Some(Term::Days(number)),
+        "h" => number.checked_mul(3600).map(Term::Seconds),
+        "m" => number.checked_mul(60).map(Term::Seconds),
+        "s" => Some(Term::Seconds(number)),
+        _ => None,
+    }
 }
 
 impl Config {
@@ -426,12 +444,20 @@ mod tests {
         assert_eq!(
             c.packages,
             vec![
-                Package { id: "1gb".into(), bytes: 1_000_000_000, sat: 1500, days: 30 },
-                Package { id: "5gb".into(), bytes: 5_000_000_000, sat: 6000, days: 90 },
+                Package { id: "1gb".into(), bytes: 1_000_000_000, sat: 1500, term: Term::Days(30) },
+                Package { id: "5gb".into(), bytes: 5_000_000_000, sat: 6000, term: Term::Days(90) },
             ]
         );
         assert_eq!(c.mints, vec!["https://mint.example.org", "http://mintonion.onion"]);
         assert_eq!((c.name.as_str(), c.about.as_str(), c.country.as_deref()), ("An exit", "", Some("CH")));
+        // Terms in seconds, beside those in days.
+        let hours = config(
+            "ACCESS=paid\nPRICE_MSAT_PER_GB=1\nPACKAGES=\"3h:1GB:100:3h 90m:1GB:60:90m s:1GB:9:600s d:1GB:1:1\"\n",
+        )
+        .unwrap()
+        .unwrap();
+        let terms: Vec<Term> = hours.packages.iter().map(|package| package.term).collect();
+        assert_eq!(terms, [Term::Seconds(10_800), Term::Seconds(5400), Term::Seconds(600), Term::Days(1)]);
         let least = config("ACCESS=paid\nPRICE_MSAT_PER_GB=1\n").unwrap().unwrap();
         assert_eq!((least.port, least.mesh_if.as_str()), (DEFAULT_PORT, "fips0"));
         assert!(least.packages.is_empty() && least.mints.is_empty() && least.country.is_none());
@@ -463,6 +489,16 @@ mod tests {
             "1gb:1GB:1500:3661",
             "1gb:1PB:1500:30",
             "a:1:1:1 a:2:2:2",
+            "a:1:1:1 a:2:2:2h",
+            "1h:1GB:100:9m",
+            "1h:1GB:100:599s",
+            "1h:1GB:100:1H",
+            "1h:1GB:100:1d",
+            "1h:1GB:100:h",
+            "1h:1GB:100:01h",
+            "1h:1GB:100:1h30m",
+            "1h:1GB:100:87841h",
+            "1h:1GB:100:99999999999h",
         ] {
             wrong(&format!("PACKAGES=\"{packages}\""), "PACKAGES");
         }

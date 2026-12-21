@@ -50,7 +50,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use fips_exit_proto::{bytes_shown, date};
+use fips_exit_proto::{Term, bytes_shown, date};
 use serde_json::{Value, json};
 
 use http::{Answer, Exit, Failed, ask};
@@ -757,12 +757,24 @@ fn sat_of(msat: u64) -> String {
 
 /// A package on offer, as a person reads it.
 fn offer_shown(offer: &Value) -> String {
-    format!(
-        "{} ({}, {} days)",
-        text(offer, "id", 64),
-        bytes_shown(offer["bytes"].as_u64().unwrap_or(0)),
-        offer["days"].as_u64().unwrap_or(0)
-    )
+    format!("{} ({}, {})", text(offer, "id", 64), bytes_shown(offer["bytes"].as_u64().unwrap_or(0)), term_shown(offer))
+}
+
+/// The term of a package on offer, or of an order: its `seconds`, where it
+/// says them, else its `days`.
+fn term_shown(of: &Value) -> String {
+    let number = |key: &str| of[key].as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+    match number("seconds") {
+        Some(seconds) => Term::Seconds(seconds).to_string(),
+        None => Term::Days(number("days").unwrap_or(0)).to_string(),
+    }
+}
+
+/// The packages an exit's terms offer: those whose term is in days, and
+/// those whose term is in seconds (`packages_seconds`), in that order.
+fn offers_in(terms: &Value) -> Vec<Value> {
+    let list = |key: &str| terms[key].as_array().cloned().unwrap_or_default();
+    [list("packages"), list("packages_seconds")].concat()
 }
 
 /// The ways of paying, as a person names them.
@@ -781,7 +793,7 @@ fn way_shown(word: &str) -> String {
 
 /// The price of the package `id` in an exit's terms, in sat.
 fn price_in(terms: &Value, id: &str) -> Option<u64> {
-    let offers = terms["packages"].as_array()?;
+    let offers = offers_in(terms);
     offers.iter().find(|offer| offer["id"].as_str() == Some(id))?["sat"].as_u64().filter(|sat| *sat > 0)
 }
 
@@ -838,7 +850,7 @@ impl Run {
         }
         say!(around, "  {}", self.exit.npub);
         say!(around, "price: {} for a GB", sat_of(terms["price_msat_per_gb"].as_u64().unwrap_or(0)));
-        let offers = terms["packages"].as_array().cloned().unwrap_or_default();
+        let offers = offers_in(&terms);
         if offers.is_empty() {
             say!(around, "packages: none");
         } else {
@@ -846,10 +858,10 @@ impl Run {
             for offer in offers.iter().take(16) {
                 say!(
                     around,
-                    "  {:<20} {:>10} {:>5} days {:>12}",
+                    "  {:<20} {:>10} {:>10} {:>12}",
                     text(offer, "id", 64),
                     bytes_shown(offer["bytes"].as_u64().unwrap_or(0)),
-                    offer["days"].as_u64().unwrap_or(0),
+                    term_shown(offer),
                     format!("{} sat", offer["sat"].as_u64().unwrap_or(0))
                 );
             }
@@ -960,7 +972,7 @@ impl Run {
         let key = if self.asked.has("--add") { Some(self.key_to_use(around)?.0) } else { None };
         // What the exit itself says it sells, and for how much.
         let terms = self.terms_of()?;
-        let offers = terms["packages"].as_array().cloned().unwrap_or_default();
+        let offers = offers_in(&terms);
         let wanted = &self.asked.words[2];
         let offer = offers.iter().find(|offer| offer["id"].as_str() == Some(wanted)).ok_or_else(|| {
             let there: Vec<String> = offers.iter().take(16).map(|offer| text(offer, "id", 64)).collect();
@@ -1607,10 +1619,10 @@ impl Run {
         let request = order["request"].as_str().unwrap_or_default();
         let ends = date(ends);
         let what = format!(
-            "{} ({}, {} days)",
+            "{} ({}, {})",
             text(order, "offer", 64),
             bytes_shown(order["bytes"].as_u64().unwrap_or(0)),
-            order["days"].as_u64().unwrap_or(0)
+            term_shown(order)
         );
         let draw = around.tty && !self.asked.has("--no-qr");
         if order["method"] == "onchain" {
@@ -2408,6 +2420,29 @@ mod tests {
     fn paid_order() -> Value {
         json!({ "order": ORDER, "state": "paid", "method": "bolt11", "offer": "1gb", "bytes": 1_000_000_000u64, "days": 30,
                 "sat": 1500, "mint": "https://mint.example", "paid_sat": 1500, "added": false, "package": { "id": PACKAGE } })
+    }
+
+    /// An exit selling packages of hours (`packages_seconds`) is shown
+    /// them, and one is bought by its name, its order shown with its term.
+    #[test]
+    fn a_package_of_hours_is_shown_and_bought() {
+        let state = scratch("hours");
+        let mut terms = terms_of(NPUB, "An exit");
+        terms["packages_seconds"] = json!([{ "id": "3h", "bytes": 1_000_000_000u64, "sat": 15, "seconds": 10_800 }]);
+        let (ended, out, err, _) = against(&format!("terms {NPUB}"), vec![ok(&terms)], &state);
+        assert_eq!(ended, DONE, "{err}");
+        assert!(out.contains("  1gb") && out.contains("1 GB    30 days     1500 sat"), "{out}");
+        assert!(out.contains("  3h") && out.contains("1 GB        3 h       15 sat"), "{out}");
+        let mut order = waiting("lnbc150n1p5qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq", 15);
+        order["offer"] = json!("3h");
+        order.as_object_mut().unwrap().remove("days");
+        order["seconds"] = json!(10_800);
+        let created = http::testing::json("201 Created", &order.to_string());
+        let line = format!("buy {NPUB} 3h --invoice --no-wait");
+        let (ended, out, err, asked) = against(&line, vec![ok(&terms), created], &state);
+        assert_eq!(ended, DONE, "{err}");
+        assert!(asked[1].ends_with("{\"method\":\"bolt11\",\"package\":\"3h\"}"), "{}", asked[1]);
+        assert!(out.contains("3h (1 GB, 3 h) is bought"), "{out}");
     }
 
     const RIGHT: &str = "lnbc15u1p5qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";

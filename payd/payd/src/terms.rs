@@ -3,7 +3,7 @@
 
 use std::net::Ipv6Addr;
 
-use fips_exit_proto::{BYTES_PER_GB, Package};
+use fips_exit_proto::{BYTES_PER_GB, Package, Term};
 // For a person, as a client's own program shows them too.
 pub use fips_exit_proto::{bytes_shown, date};
 use serde::Serialize;
@@ -27,12 +27,36 @@ pub struct Exit {
     pub country: Option<String>,
 }
 
+/// A package on offer, as the terms say it: its term in `days`, or in
+/// `seconds` (in `packages_seconds`, where a client from before it does not
+/// look).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PackageTerms {
     pub id: String,
     pub bytes: u64,
     pub sat: u64,
-    pub days: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u32>,
+}
+
+impl PackageTerms {
+    pub fn of(package: &Package) -> PackageTerms {
+        let (days, seconds) = match package.term {
+            Term::Days(days) => (Some(days), None),
+            Term::Seconds(seconds) => (None, Some(seconds)),
+        };
+        PackageTerms { id: package.id.clone(), bytes: package.bytes, sat: package.sat, days, seconds }
+    }
+
+    pub fn package(&self) -> Package {
+        let term = match (self.days, self.seconds) {
+            (_, Some(seconds)) => Term::Seconds(seconds),
+            (days, None) => Term::Days(days.unwrap_or(0)),
+        };
+        Package { id: self.id.clone(), bytes: self.bytes, sat: self.sat, term }
+    }
 }
 
 /// The caller, as the mesh says it is: the source address of its
@@ -67,7 +91,12 @@ pub struct Terms {
     pub exit: Exit,
     /// Millisatoshi per gigabyte of 10^9 bytes.
     pub price_msat_per_gb: u64,
+    /// The packages whose term is in days.
     pub packages: Vec<PackageTerms>,
+    /// Those whose term is in seconds: apart, so that a client from before
+    /// them, which would read them as of no term, passes them over.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub packages_seconds: Vec<PackageTerms>,
     /// Mints accepted.
     pub mints: Vec<String>,
     /// The ways of paying that work now: `cashu`, a token of an accepted
@@ -103,12 +132,14 @@ pub fn terms(
     package: Option<YourPackage>,
     methods: Vec<String>,
 ) -> Terms {
-    let offered = |p: &Package| PackageTerms { id: p.id.clone(), bytes: p.bytes, sat: p.sat, days: p.days };
+    let (in_days, in_seconds): (Vec<&Package>, Vec<&Package>) =
+        config.packages.iter().partition(|package| matches!(package.term, Term::Days(_)));
     Terms {
         version: VERSION,
         exit: exit.clone(),
         price_msat_per_gb: config.price_msat_per_gb,
-        packages: config.packages.iter().map(offered).collect(),
+        packages: in_days.into_iter().map(PackageTerms::of).collect(),
+        packages_seconds: in_seconds.into_iter().map(PackageTerms::of).collect(),
         mints: config.mints.clone(),
         change: methods.iter().any(|method| method == crate::store::CASHU),
         methods,
@@ -175,9 +206,9 @@ pub fn buy_form(offers: &[Package], key: Option<&str>, methods: &[String]) -> St
         .iter()
         .map(|p| {
             format!(
-                "<option value=\"{id}\">{id}: {}, {} days, {} sat</option>",
+                "<option value=\"{id}\">{id}: {}, {}, {} sat</option>",
                 bytes_shown(p.bytes),
-                p.days,
+                p.term,
                 p.sat,
                 id = escape(&p.id)
             )
@@ -241,14 +272,14 @@ pub fn page(terms: &Terms) -> String {
     let exit = &terms.exit;
     let title = if exit.name.is_empty() { "A fips exit".to_string() } else { escape(&exit.name) };
     let mut rows = String::new();
-    for p in &terms.packages {
+    for p in terms.packages.iter().chain(&terms.packages_seconds).map(PackageTerms::package) {
         let per_gb = u128::from(p.sat) * u128::from(BYTES_PER_GB) / u128::from(p.bytes.max(1));
         rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{} sat</td><td>{} days</td><td>{per_gb} sat</td></tr>\n",
+            "<tr><td>{}</td><td>{}</td><td>{} sat</td><td>{}</td><td>{per_gb} sat</td></tr>\n",
             escape(&p.id),
             bytes_shown(p.bytes),
             p.sat,
-            p.days
+            p.term
         ));
     }
     let packages = if rows.is_empty() {
@@ -320,11 +351,8 @@ pub fn page(terms: &Terms) -> String {
         per_gb = sat_shown(terms.price_msat_per_gb),
         you = terms.you.address,
         buy = if !terms.methods.is_empty() {
-            let offers: Vec<Package> = terms
-                .packages
-                .iter()
-                .map(|p| Package { id: p.id.clone(), bytes: p.bytes, sat: p.sat, days: p.days })
-                .collect();
+            let offers: Vec<Package> =
+                terms.packages.iter().chain(&terms.packages_seconds).map(PackageTerms::package).collect();
             buy_form(&offers, None, &terms.methods)
         } else {
             "<p class=\"note\">Nothing can be bought here right now: this exit takes no payment at the moment.</p>\n"
@@ -375,8 +403,8 @@ mod tests {
             mesh_if: "fips0".into(),
             price_msat_per_gb: 2_000_000,
             packages: vec![
-                Package { id: "1gb".into(), bytes: 1_000_000_000, sat: 1500, days: 30 },
-                Package { id: "500mb".into(), bytes: 500_000_000, sat: 900, days: 7 },
+                Package { id: "1gb".into(), bytes: 1_000_000_000, sat: 1500, term: Term::Days(30) },
+                Package { id: "500mb".into(), bytes: 500_000_000, sat: 900, term: Term::Days(7) },
             ],
             mints: vec!["https://mint.example.org/<x>".into()],
             name: String::new(),
@@ -407,6 +435,37 @@ mod tests {
                 "you": {"address": "fd99::2", "package": null}
             })
         );
+    }
+
+    /// Packages whose term is in seconds are listed apart, where a client
+    /// from before them does not look, and shown with their term.
+    #[test]
+    fn a_term_in_seconds_is_said_apart() {
+        let mut config = config();
+        config
+            .packages
+            .insert(0, Package { id: "3h".into(), bytes: 1_000_000_000, sat: 100, term: Term::Seconds(10_800) });
+        config.packages.push(Package { id: "90m".into(), bytes: 500_000_000, sat: 60, term: Term::Seconds(5400) });
+        let said = terms(&config, &exit(), "fd99::2".parse().unwrap(), None, Vec::new());
+        let json = serde_json::to_value(&said).unwrap();
+        assert_eq!(
+            json["packages"],
+            serde_json::json!([{"id": "1gb", "bytes": 1000000000, "sat": 1500, "days": 30},
+                               {"id": "500mb", "bytes": 500000000, "sat": 900, "days": 7}])
+        );
+        assert_eq!(
+            json["packages_seconds"],
+            serde_json::json!([{"id": "3h", "bytes": 1000000000, "sat": 100, "seconds": 10800},
+                               {"id": "90m", "bytes": 500000000, "sat": 60, "seconds": 5400}])
+        );
+        let page = page(&said);
+        assert!(page.contains("<td>3h</td><td>1 GB</td><td>100 sat</td><td>3 h</td><td>100 sat</td>"), "{page}");
+        assert!(page.contains("<td>90m</td><td>500 MB</td><td>60 sat</td><td>1 h 30 min</td><td>120 sat</td>"));
+        let form = buy_form(&config.packages, None, &["cashu".to_string()]);
+        assert!(form.contains("<option value=\"3h\">3h: 1 GB, 3 h, 100 sat</option>"), "{form}");
+        // None in seconds: not said at all.
+        let days = serde_json::to_value(terms(&self::config(), &exit(), "fd99::2".parse().unwrap(), None, vec![]));
+        assert!(days.unwrap().get("packages_seconds").is_none());
     }
 
     #[test]

@@ -1257,6 +1257,16 @@ def _mint_in_order(url):
     return len(url.encode()) <= MAX_MINT_BYTES and in_an_address
 
 
+def _term_in_order(package):
+    """A package's term as payd/proto/src/lib.rs bounds it: days, or
+    seconds (`package-seconds`), one of them."""
+    if ("days" in package) == ("seconds" in package):
+        return False
+    if "days" in package:
+        return _whole(package["days"], 1, 3660)
+    return _whole(package["seconds"], 600, 3660 * 86400)
+
+
 def advert_tags(advert, now):
     """The tags of an advert as written at `now`, in the one order every
     publisher writes them, or AdvertError for an advert no client would
@@ -1313,7 +1323,7 @@ def advert_tags(advert, now):
             and len(packages) <= MAX_PACKAGES and len(set(ids)) == len(ids)
             and all(re.fullmatch(r"[A-Za-z0-9._-]{1,20}", package["id"])
                     and _whole(package["bytes"], 1, 10**15) and _whole(package["sat"], 1, 10**11)
-                    and _whole(package["days"], 1, 3660) for package in packages)
+                    and _term_in_order(package) for package in packages)
         )
         if not in_order:
             raise AdvertError("the terms are out of bounds (payd/proto/src/lib.rs has them)")
@@ -1321,7 +1331,9 @@ def advert_tags(advert, now):
         tags.append(["pay", *methods])
         tags.append(["port", str(terms["port"])])
         tags += [["mint", mint] for mint in mints]
-        tags += [["package", p["id"], str(p["bytes"]), str(p["sat"]), str(p["days"])] for p in packages]
+        tags += [["package", p["id"], str(p["bytes"]), str(p["sat"]), str(p["days"])] if "days" in p
+                 else ["package-seconds", p["id"], str(p["bytes"]), str(p["sat"]), str(p["seconds"])]
+                 for p in packages]
     tags.append(["expiration", str(advert["expires"])])
     return tags
 
@@ -3684,13 +3696,16 @@ def offered():
         isinstance(said, dict) and texts(said.get("methods")) and texts(said.get("mints"))
         and isinstance(said.get("packages"), list)
         and all(isinstance(package, dict) and isinstance(package.get("id"), str)
-                and all(key in package for key in ("bytes", "sat", "days")) for package in said["packages"])
+                and all(key in package for key in ("bytes", "sat")) and ("days" in package) != ("seconds" in package)
+                for package in said["packages"])
     )
     if not in_shape or not said["methods"]:
         return None
+    term = lambda package: "days" if "days" in package else "seconds"
     return {"price_msat_per_gb": said.get("price_msat_per_gb"), "methods": said["methods"],
             "port": said.get("port"), "mints": said["mints"],
-            "packages": [{key: package[key] for key in ("id", "bytes", "sat", "days")} for package in said["packages"]]}
+            "packages": [{key: package[key] for key in ("id", "bytes", "sat", term(package))}
+                         for package in said["packages"]]}
 
 
 def sat_of(text):

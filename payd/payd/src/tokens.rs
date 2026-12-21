@@ -742,7 +742,7 @@ mod tests {
             offer: "small",
             bytes: 1,
             sat: 1,
-            days: 0,
+            term: fips_exit_proto::Term::Days(0),
             target: None,
             receipt,
             value: 1,

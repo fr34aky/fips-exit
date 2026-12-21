@@ -96,11 +96,21 @@ A client talks to it with JSON, from the address it is carried at:
 GET  /v1/terms          "methods" names "channel", and "channel" says the revision of the draft, the
                         key a channel is opened to, the mints, and how long and how large one may be
 POST /v1/channel        {"params", "funding", "balance", "signature", "key"?}    open one
+                        {"params", "fund": {"token", "change"}, "key"?}         or have the exit fund it
                         {"channel", "balance", "signature", "tokens"?}           pay more
                         {"channel", "close": true, "balance"?, "tokens"?}        ask for it to be closed
 GET  /v1/channel/<id>   what it is now; once it is closed, what the mint signed, of which the payer
                         makes its own share
 ```
+
+A payer with ecash and no internet cannot lock a channel itself: it
+sends a token and outputs for its change instead (`fund`), and the exit
+swaps it for what the channel locks and the change ([Paying with no
+internet](paying-offline.md), *Opening a channel*). The answer is the
+channel as `GET` gives it, with `funding`, the proofs of what is locked,
+and `change`, the mint's signatures on the change (7 days). The channel is
+open, with nothing signed to close it with: the payer checks what is
+locked, signs a balance of 0 and sends it as a payment, or pays.
 
 A payment, or the request that closes the channel, may ask for tokens
 ([Reputation](reputation.md), *Payment channels*) for what the channel

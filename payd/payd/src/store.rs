@@ -274,6 +274,16 @@ const SCHEMA: &[&str] = &[
     ALTER TABLE orders ADD COLUMN change TEXT;
     ALTER TABLE orders ADD COLUMN change_signed TEXT;
 ",
+    "
+    -- A channel funded by the exit from a buyer's token, with change
+    -- (docs/paying-offline.md): what the swap was, as JSON (the token's
+    -- proofs as the mint knows them, \"inputs\"; the keyset and the buyer's
+    -- blinded messages for its change, \"keyset\" and \"outputs\"), written
+    -- before it is sent, while the channel is 'funding'; and the mint's
+    -- signatures on the change once it is known that it signed.
+    ALTER TABLE channels ADD COLUMN fund TEXT;
+    ALTER TABLE channels ADD COLUMN change_signed TEXT;
+",
 ];
 
 /// What an order's change (as [`Order::change`] keeps it) adds up to, in

@@ -134,16 +134,20 @@ capacity, with the fees of paying it out and of closing). So in check 3
 the change is the token's value, less the mint's fee, less that amount; and
 the 10 times of check 5 are of that amount too.
 
-The channel is written down, with its funding outputs and the buyer's
-change outputs, before the swap goes to the mint (*State*). The swap is:
-the coins in; the funding outputs and the change out. The answer is the
-channel's id, the funding signatures and the change signatures, each with
-its DLEQ proof. The channel is now *funded*.
+The channel is written down, *funding*, with the token's proofs and the
+buyer's change outputs, before the swap goes to the mint (*State*). The
+swap is: the coins in; the funding outputs and the change out. The answer
+is the channel as `GET /v1/channel/<id>` gives it, with `funding`, the
+proofs of what is locked (the exit unblinds them: both ends know the
+blinding), and `change`, the mint's signatures on the change, each with its
+DLEQ proof. The payer checks the funding as a payee checks what is locked
+(`check_funding`). The channel is now open, with nothing signed to close it
+with, as a channel opened at a balance of nothing is now.
 
-**2. Opening.** The payer unblinds the funding, signs balance 0, and
-sends what it sends now to pay: `{"channel", "balance": 0, "signature"}`.
-The exit checks the signature against the funding it made, and the channel
-is open. From then on it is as any channel.
+**2. Opening.** The payer signs balance 0 and sends what it sends now to
+pay: `{"channel", "balance": 0, "signature"}`. The exit checks the
+signature against the funding and keeps it. Or the payer pays at once.
+From then on it is as any channel. (Built: `channels.rs`, `fund`.)
 
 A funded channel that is never signed is carried for nothing, since
 nothing was paid on it. The exit cannot close it either, as it has no

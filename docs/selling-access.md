@@ -178,6 +178,22 @@ messages first sent with it, and an invoice or an address asked for again
 is that order only with the same messages, or none as before, and else a
 new one. The page's form gives none.
 
+A program may pay with a token worth more than the price and get the rest
+back, as a buyer with no internet must ([Paying with no
+internet](paying-offline.md)): `"change": {"outputs": [{"amount", "id",
+"B_"}, …]}`, blinded messages (NUT-00) for the rest, after the mint's fee
+for redeeming the token, in the keyset its mint signs sat with now. Each
+amount is a power of two, at most 64 of them, and a token worth more than
+10 times the price is not taken this way (`400`, code `change`, where any
+of that is not so, the token untouched). The exit sends the mint one swap,
+its own outputs for the price and the buyer's for the change, and the
+answer carries `"change": {"outputs", "signatures"}`: the outputs as they
+were sent, and the mint's signatures on them with their DLEQ proofs, in the
+same order. The same token sent again, or `GET /v1/orders/<order>`, gives
+the same for 7 days after the order was paid; then it is forgotten. The
+terms say `"change": true` where a token is taken. The page's form gives
+no change.
+
 - The token is of a mint in `MINTS`, in sat, and worth the package's price
   after the fee its mint takes for redeeming it. One that is worth less, or
   over a tenth more, is refused, and so is one of any other mint: such a

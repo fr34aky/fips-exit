@@ -88,6 +88,11 @@ pub struct Terms {
     /// this against.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens: Option<crate::tokens::Terms>,
+    /// A token worth more than the price is taken, and the rest given back
+    /// as change (`orders`, docs/paying-offline.md): wherever `methods`
+    /// names `cashu`. Not said where it is not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub change: bool,
     pub you: You,
 }
 
@@ -105,6 +110,7 @@ pub fn terms(
         price_msat_per_gb: config.price_msat_per_gb,
         packages: config.packages.iter().map(offered).collect(),
         mints: config.mints.clone(),
+        change: methods.iter().any(|method| method == crate::store::CASHU),
         methods,
         #[cfg(feature = "channels")]
         channel: None,

@@ -1094,8 +1094,18 @@ impl Mint {
 #[cfg(feature = "channels")]
 #[path = "wallet_channels.rs"]
 mod channels;
-#[cfg(feature = "channels")]
-pub use channels::NotSwapped;
+
+/// Swaps sent as they are, in every build.
+#[path = "wallet_swap.rs"]
+mod swap;
+pub use swap::NotSwapped;
+
+/// The exit's own outputs of an order that gives change.
+#[path = "wallet_change.rs"]
+mod change;
+#[cfg(test)]
+pub use change::split as split_for_tests;
+pub use change::{ChangeKeys, Own};
 
 /// The wallets, one for each accepted mint.
 pub struct Wallets {

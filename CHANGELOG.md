@@ -22,13 +22,15 @@ card shows. fips2go shows active packages from its next release.
 (`fips-exit-payd`, which counts them) and the `fips-exit` script changed;
 the exit's daemon (`fips-exitd`), the client's (`fips-exit-client`) and
 `relay/` did not, and the daemons' versions move with the release. On an
-exit: install 0.18.0, or update it from fips-ui (an exit whose payment
-service takes channels runs `./install.sh channels` from a checkout of
-`v0.18.0` instead, as an archive's is built without them). Nothing needs
-setting or restarting beyond what the install restarts: the next hourly
-run of the advert asks the payment service for the count. An exit whose
-payment service is older says no active packages, and is listed as
-before. On a Linux machine that buys: install 0.18.0 to see them in
+exit that sells access: install 0.18.0, or update it from fips-ui (an exit
+whose payment service takes channels runs `./install.sh channels` from a
+checkout of `v0.18.0` instead, as an archive's is built without them),
+then `sudo systemctl restart fips-exit-payd`: until it runs again, the
+payment service that ran before does not know `active`, and the adverts
+say no active packages, with nothing to warn of it. Nothing needs
+setting: the next hourly run of the advert after the restart asks the
+payment service for the count. An exit that sells nothing need not be
+updated. On a Linux machine that buys: install 0.18.0 to see them in
 `find`; clients before this list an updated exit as before, without them.
 
 ### Added

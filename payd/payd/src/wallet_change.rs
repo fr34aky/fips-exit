@@ -45,17 +45,24 @@ impl Own {
     }
 
     /// The proof this output is, of the mint's `signature` on it: which
-    /// must be of its amount and keyset, and prove (NUT-12) that the
-    /// mint's key for the amount made it.
+    /// must be of its amount and keyset, and, where it carries a proof
+    /// (NUT-12), prove that the mint's key for the amount made it. One
+    /// without is taken all the same: the mint signed the swap, the token
+    /// is spent, and a signature of a wrong key shows when it is spent.
     pub fn proof(&self, signature: &BlindSignature, keys: &ChangeKeys) -> Result<Proof, String> {
         if u64::from(signature.amount) != self.amount || signature.keyset_id != keys.id {
             return Err("the mint signed another amount, or with another keyset, than was asked".into());
         }
         let key = keys.keys.get(&self.amount).ok_or("the keyset has no key for an amount")?;
-        signature
-            .verify_dleq(*key, self.blinded)
-            .map_err(|_| "a signature of the mint's does not prove that its key made it")?;
-        let dleq = signature.dleq.as_ref().ok_or("a signature of the mint's has no proof")?;
+        let dleq = match &signature.dleq {
+            Some(dleq) => {
+                signature
+                    .verify_dleq(*key, self.blinded)
+                    .map_err(|_| "a signature of the mint's does not prove that its key made it")?;
+                Some(ProofDleq::new(dleq.e.clone(), dleq.s.clone(), self.blinding.clone()))
+            }
+            None => None,
+        };
         let c = unblind_message(&signature.c, &self.blinding, key)
             .map_err(|_| "a signature of the mint's cannot be unblinded")?;
         Ok(Proof {
@@ -64,7 +71,7 @@ impl Own {
             secret: Secret::new(self.secret.clone()),
             c,
             witness: None,
-            dleq: Some(ProofDleq::new(dleq.e.clone(), dleq.s.clone(), self.blinding.clone())),
+            dleq,
             p2pk_e: None,
         })
     }
@@ -133,14 +140,18 @@ impl Mint {
     }
 
     /// Put `proofs`, the exit's own of an order, into the wallet: those it
-    /// does not have already. The caller holds [`Mint::turn`].
+    /// does not have already, and the mint has not as spent. An order is
+    /// settled after its proofs are put in, and one that could not be is
+    /// put in again: what was spent in between is not put back. The caller
+    /// holds [`Mint::turn`], so that nothing is spent here meanwhile.
     pub async fn keep_own(&self, proofs: Vec<Proof>) -> Result<(), String> {
         let ys: Vec<PublicKey> = proofs.iter().map(|proof| proof.y()).collect::<Result<_, _>>().map_err(said)?;
         let there: Vec<PublicKey> =
             self.db.get_proofs_by_ys(ys.clone()).await.map_err(said)?.into_iter().map(|info| info.y).collect();
+        let spent = self.spent_each(&proofs).await?;
         let mut added = Vec::new();
-        for (proof, y) in proofs.into_iter().zip(ys) {
-            if !there.contains(&y) {
+        for ((proof, y), spent) in proofs.into_iter().zip(ys).zip(spent) {
+            if !there.contains(&y) && !spent {
                 added.push(ProofInfo::new(proof, self.url.clone(), State::Unspent, CurrencyUnit::Sat).map_err(said)?);
             }
         }

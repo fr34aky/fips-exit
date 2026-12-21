@@ -237,6 +237,13 @@ pub fn route<B>(site: &Site, peer: Ipv6Addr, request: &Request<B>, body: &[u8]) 
     let terms = || {
         let terms = terms::terms(&site.config, &site.exit, peer, site.package_of(peer), site.methods());
         let terms = terms::Terms { tokens: crate::tokens::terms(site, crate::sync::unix_now()), ..terms };
+        // Change is given where a token is taken, at a mint that proves its
+        // signatures.
+        let gives_change = site
+            .desk
+            .as_ref()
+            .is_some_and(|desk| desk.wallets.mints.iter().any(|mint| mint.ready() && mint.gives_change()));
+        let terms = terms::Terms { change: terms.change && gives_change, ..terms };
         #[cfg(feature = "channels")]
         let terms = terms::Terms { channel: crate::channels::terms(site), ..terms };
         terms

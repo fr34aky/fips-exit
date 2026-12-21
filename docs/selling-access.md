@@ -190,9 +190,10 @@ its own outputs for the price and the buyer's for the change, and the
 answer carries `"change": {"outputs", "signatures"}`: the outputs as they
 were sent, and the mint's signatures on them with their DLEQ proofs, in the
 same order. The same token sent again, or `GET /v1/orders/<order>`, gives
-the same for 7 days after the order was paid; then it is forgotten. The
-terms say `"change": true` where a token is taken. The page's form gives
-no change.
+the same for 7 days after the order was paid; then it is forgotten. Change
+is given only at a mint that proves its signatures (NUT-12), as the buyer
+checks its change by those proofs; the terms say `"change": true` where a
+token is taken at such a mint. The page's form gives no change.
 
 - The token is of a mint in `MINTS`, in sat, and worth the package's price
   after the fee its mint takes for redeeming it. One that is worth less, or

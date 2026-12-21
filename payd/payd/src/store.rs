@@ -1237,12 +1237,23 @@ impl Store {
         if changed == 0 { Err(Refused::NoOrder) } else { Ok(()) }
     }
 
+    /// The paid orders at `mint` that gave change: what they paid is in
+    /// outputs of the exit's own, which follow from the seed and the order
+    /// and its keyset, kept for that when the change is forgotten.
+    pub fn orders_paid_giving_change(&self, mint: &str) -> Result<Vec<Order>, Refused> {
+        Ok(Store::orders_where(
+            &self.db(),
+            "WHERE paid = 1 AND change IS NOT NULL AND mint = ?1 ORDER BY created, id",
+            &[&mint],
+        )?)
+    }
+
     /// Forget the change of the orders settled before `before`: the buyer
-    /// has had it, or will not ask any more. How many.
+    /// has had it, or will not ask any more. Its keyset is kept. How many.
     pub fn orders_forget_change(&self, before: u64) -> Result<usize, Refused> {
         Ok(self.db().execute(
-            "UPDATE orders SET change = NULL, change_signed = NULL
-             WHERE change IS NOT NULL AND paid = 1 AND settled > 0 AND settled < ?1",
+            "UPDATE orders SET change = json_object('keyset', json_extract(change, '$.keyset')), change_signed = NULL
+             WHERE change_signed IS NOT NULL AND paid = 1 AND settled > 0 AND settled < ?1",
             params![as_i64(before)],
         )?)
     }

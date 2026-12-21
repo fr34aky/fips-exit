@@ -43,7 +43,6 @@ impl Mint {
         }
     }
 
-    #[cfg_attr(not(feature = "channels"), allow(dead_code))]
     /// Which of `proofs` the mint has as spent (NUT-07), in their order:
     /// one question, however many they are.
     pub async fn spent_each(&self, proofs: &[Proof]) -> Result<Vec<bool>, String> {

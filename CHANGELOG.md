@@ -39,6 +39,15 @@ compute alike (the mint's fee, what is due, the amounts, the 10 times
 and the 64 outputs) are in `fips_exit_proto::change`, held to
 `vectors/change.json`.
 
+Part five: `fips-exit-pay channel open`, where the exit gives change, has
+the exit lock the channel (`fund`): the token goes to the exit with outputs
+for what the channel does not lock, in the keyset the exit passes on, and
+what is locked and the change are checked by the mint's DLEQ proofs. No
+mint is asked to open a channel. An answer that was lost is found at the
+mint, as for a channel this node locked. Elsewhere, or for a token worth
+more than 10 times what the channel locks, this node locks it at the mint
+as before.
+
 ## [0.18.0] - 2026-12-21
 
 How busy an exit is, among its own figures: phase 4d of the [reputation of

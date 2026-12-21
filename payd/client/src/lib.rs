@@ -2337,7 +2337,17 @@ mod tests {
         state: &std::path::Path,
         certificates: Option<&[Value]>,
     ) -> (u8, String, String, Vec<String>) {
-        let (exit, served) = http::testing::service(answers);
+        against_service(line, http::testing::service(answers), state, certificates)
+    }
+
+    /// The same, against `service`.
+    fn against_service(
+        line: &str,
+        service: (http::Exit, std::thread::JoinHandle<Vec<String>>),
+        state: &std::path::Path,
+        certificates: Option<&[Value]>,
+    ) -> (u8, String, String, Vec<String>) {
+        let (exit, served) = service;
         let line = format!("{line} --connect {} --state {}", exit.at, state.display());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let ended = run(
@@ -2579,6 +2589,119 @@ mod tests {
                 .unwrap();
             let id = proofs[0].keyset_id;
             mint.swap(&cashu::nuts::SwapRequest::new(proofs, change::tests::anyones(id, 500))).unwrap();
+            let _ = std::fs::remove_dir_all(&state);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A channel the exit locks where it gives change: the keys it passes
+    /// on, the token sent to it with the change's outputs, the funding and
+    /// the change checked and kept, and the first signature sent.
+    #[cfg(feature = "channels")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_channel_is_locked_by_the_exit_where_it_gives_change() {
+        let url = fips_exit_test_mint::start("127.0.0.1:0".parse().unwrap(), 100).await.unwrap();
+        let token = fips_exit_test_mint::new_token(&url, 400, false).await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            let state = scratch("channel-fund");
+            std::fs::create_dir_all(&state).unwrap();
+            let file = state.join("token");
+            std::fs::write(&file, &token).unwrap();
+            let payee = cashu::nuts::SecretKey::generate();
+            let mut terms = terms_of(NPUB, "x");
+            terms["change"] = json!(true);
+            terms["methods"] = json!(["cashu", "channel"]);
+            terms["channel"] = json!({ "draft": fips_exit_channel::DRAFT, "unit": "sat",
+                                       "pubkey": payee.public_key().to_hex(), "mints": [url],
+                                       "life_least": 3600, "life_most": 7 * 86_400, "capacity_most": 100_000 });
+            let passed_on = change::tests::passed_on(&url);
+            let at = url.clone();
+            let exit = move |request: &str| -> Vec<u8> {
+                let body: Value =
+                    serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap_or("null")).unwrap_or_default();
+                if request.starts_with("GET /v1/terms") {
+                    return ok(&terms);
+                }
+                if request.starts_with("GET /v1/mints/keys") {
+                    return ok(&passed_on);
+                }
+                if body.get("fund").is_none() {
+                    return ok(&json!({ "channel": body["channel"], "state": "open", "balance": body["balance"] }));
+                }
+                // The exit's swap: the token in, the funding and the change out.
+                let mint = mint::Mint::at(&at).unwrap();
+                let params = fips_exit_channel::Params::from_json(&body["params"]).unwrap();
+                let theirs = fips_exit_channel::Channel::between(params, mint.active().unwrap(), &payee).unwrap();
+                let mut outputs = theirs.funding_messages().unwrap();
+                let locked = outputs.len();
+                let change: Vec<cashu::nuts::BlindedMessage> =
+                    serde_json::from_value(body["fund"]["change"]["outputs"].clone()).unwrap();
+                outputs.extend(change.iter().cloned());
+                let read = <cashu::nuts::Token as std::str::FromStr>::from_str(body["fund"]["token"].as_str().unwrap())
+                    .unwrap();
+                let inputs = read.proofs(&mint.keysets().unwrap()).unwrap();
+                let signatures = mint.swap(&cashu::nuts::SwapRequest::new(inputs, outputs)).unwrap();
+                let funding = theirs.funded(&signatures[..locked]).unwrap();
+                ok(&json!({ "channel": theirs.id(), "state": "open", "balance": 0, "funding": funding,
+                            "change": { "outputs": change, "signatures": &signatures[locked..] } }))
+            };
+            let line = format!("channel {NPUB} open --token-file {} --sat 200", file.display());
+            let (ended, out, err, asked) = against_service(&line, http::testing::service_by(4, exit), &state, None);
+            assert_eq!(ended, DONE, "{out}\n{err}");
+            assert!(out.contains("locked at the mint by the exit"), "{out}");
+            assert!(asked[1].starts_with("GET /v1/mints/keys") && asked[2].contains("\"fund\""), "{asked:?}");
+            assert!(asked[3].contains("\"balance\":0") && asked[3].contains("\"signature\""), "{}", asked[3]);
+            let kept = kept::Kept::at(Some(state.to_str().unwrap()), &|_| None);
+            let record = payer::Record::read(&kept.channel(NPUB).unwrap()).unwrap();
+            assert!(record.by_exit && record.state == payer::State::Open);
+            assert_eq!(payer::worth_of(&record.funding), record.params.funding);
+            assert_eq!(payer::worth_of(&record.change), record.over);
+            assert!(record.over > 0);
+            let _ = std::fs::remove_dir_all(&state);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A channel the exit turned away before anything went to the mint is
+    /// not kept; one whose locking is under way is, to be run again.
+    #[cfg(feature = "channels")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_channel_the_exit_did_not_lock_is_kept_only_where_it_may_have() {
+        let url = fips_exit_test_mint::start("127.0.0.1:0".parse().unwrap(), 0).await.unwrap();
+        let token = fips_exit_test_mint::new_token(&url, 400, false).await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            let state = scratch("channel-fund-not");
+            std::fs::create_dir_all(&state).unwrap();
+            let file = state.join("token");
+            std::fs::write(&file, &token).unwrap();
+            let mut terms = terms_of(NPUB, "x");
+            terms["change"] = json!(true);
+            terms["methods"] = json!(["cashu", "channel"]);
+            terms["channel"] = json!({ "draft": fips_exit_channel::DRAFT, "unit": "sat",
+                                       "pubkey": cashu::nuts::SecretKey::generate().public_key().to_hex(),
+                                       "mints": [url], "life_least": 3600, "life_most": 7 * 86_400,
+                                       "capacity_most": 100_000 });
+            let passed_on = change::tests::passed_on(&url);
+            let line = format!("channel {NPUB} open --token-file {} --sat 200", file.display());
+            let kept = kept::Kept::at(Some(state.to_str().unwrap()), &|_| None);
+            let refused =
+                http::testing::json("400 Bad Request", "{\"error\":\"Not that change.\",\"code\":\"change\"}");
+            let (ended, _, err, _) = against(&line, vec![ok(&terms), ok(&passed_on), refused], &state);
+            assert!(ended == FAILED && err.contains("nothing is kept of the channel"), "{err}");
+            assert!(kept.channel(NPUB).is_none());
+            let not_yet =
+                http::testing::json("503 Service Unavailable", "{\"error\":\"Not known yet.\",\"code\":\"not-yet\"}");
+            let (ended, _, err, _) = against(&line, vec![ok(&terms), ok(&passed_on), not_yet], &state);
+            assert_eq!(ended, WAITING, "{err}");
+            let record = payer::Record::read(&kept.channel(NPUB).unwrap()).unwrap();
+            assert!(record.by_exit && record.state == payer::State::Locking);
+            // Turned away now, after a run that may have had it locked: kept.
+            let refused = http::testing::json("400 Bad Request", "{\"error\":\"No.\",\"code\":\"change\"}");
+            let (ended, _, err, _) = against(&format!("channel {NPUB} open"), vec![refused], &state);
+            assert!(ended == FAILED && err.contains("what is kept of it stays"), "{err}");
+            assert!(kept.channel(NPUB).is_some());
             let _ = std::fs::remove_dir_all(&state);
         })
         .await

@@ -81,6 +81,10 @@ pub struct Record {
     /// opened for one: the exit is told with every offer, since it fixes
     /// that when it takes the channel.
     pub add: Option<String>,
+    /// Locked by the exit, which swaps the token at the mint for the
+    /// channel's funding and this node's change (`fund`), and not by this
+    /// node: no mint is asked to lock it.
+    pub by_exit: bool,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -122,6 +126,7 @@ impl Record {
             "balance": self.balance,
             "signed": self.signed,
             "add": self.add,
+            "by_exit": self.by_exit,
         })
     }
 
@@ -152,6 +157,7 @@ impl Record {
                 Value::String(key) => Some(key.clone()),
                 _ => return Err(odd("package's key")),
             },
+            by_exit: of["by_exit"].as_bool().unwrap_or(false),
         };
         let channel = record.channel()?;
         if of["channel"].as_str() != Some(channel.id()) {
@@ -225,6 +231,28 @@ struct Outputs {
 }
 
 impl Outputs {
+    /// The proofs of `signatures` on these, by the keys of `keyset`, each
+    /// proven to be of the key of its amount (DLEQ, NUT-12): signatures
+    /// that come from the exit and not from the mint.
+    fn proofs_by(&self, keyset: &Keyset, signatures: &[BlindSignature]) -> Result<Vec<Proof>, String> {
+        if signatures.len() != self.messages.len() {
+            return Err("more or fewer signatures than outputs".into());
+        }
+        for (signature, message) in signatures.iter().zip(&self.messages) {
+            if signature.amount != message.amount || signature.keyset_id != message.keyset_id {
+                return Err("a signature of another amount or keyset than its output".into());
+            }
+            let key = keyset.keys.get(&signature.amount.to_u64()).ok_or("a signature of an amount with no key")?;
+            if signature.dleq.is_none() || signature.verify_dleq(*key, message.blinded_secret).is_err() {
+                return Err("a signature is not proven to be of the mint's key (NUT-12)".into());
+            }
+        }
+        let keys = Keys::new(keyset.keys.iter().map(|(amount, key)| (Amount::from(*amount), *key)).collect());
+        construct_proofs(signatures.to_vec(), self.blindings.clone(), self.secrets.clone(), &keys)
+            .map(|proofs| proofs.into_iter().map(|proof| Proof { dleq: None, ..proof }).collect())
+            .map_err(|e| e.to_string())
+    }
+
     /// The proofs of the mint's `signatures` on these, in their order. A
     /// signature is unblinded with the keys of the keyset it names.
     fn proofs(&self, mint: &Mint, signatures: &[BlindSignature]) -> Result<Vec<Proof>, String> {
@@ -295,6 +323,49 @@ pub fn plan(mint: &Mint, text: &str, wanted: &Wanted) -> Result<Record, String> 
     let brought = worth(&inputs);
     let fee = mint.fee(&inputs)?;
     let keyset = mint.active()?;
+    planned(&mint.url, keyset, text, brought, fee, wanted)
+}
+
+/// A channel of the token `text`, locked by the exit (`fund`), in the
+/// keyset `keyset` that the token's mint signs with as the exit passed it
+/// on (checked to be of its id): nothing is asked of the mint. The
+/// token's proofs are to be of that keyset, whose fee is the one known.
+pub fn plan_by_exit(keyset: &cashu::nuts::KeySet, text: &str, wanted: &Wanted) -> Result<Record, String> {
+    let token = Token::from_str(text).map_err(|_| "what was given is no Cashu token this program reads")?;
+    let mint = name(&token.mint_url().map_err(|_| "the token names no one mint")?.to_string())?;
+    if token.unit().unwrap_or_default() != CurrencyUnit::Sat {
+        return Err("the token is not in sat".into());
+    }
+    let info = cashu::nuts::KeySetInfo {
+        id: keyset.id,
+        unit: CurrencyUnit::Sat,
+        active: true,
+        input_fee_ppk: keyset.input_fee_ppk,
+        final_expiry: keyset.final_expiry,
+    };
+    let inputs = token.proofs(&[info]).map_err(|_| "the token is of an older keyset of its mint")?;
+    if inputs.is_empty() || inputs.iter().any(|proof| proof.keyset_id != keyset.id) {
+        return Err("the token is of an older keyset of its mint".into());
+    }
+    let brought = worth(&inputs);
+    let fee = fips_exit_proto::change::fee(inputs.iter().map(|_| keyset.input_fee_ppk));
+    let keys = keyset.keys.iter().map(|(amount, key)| (amount.to_u64(), *key)).collect();
+    let ours = Keyset { id: keyset.id, unit: "sat".into(), fee_ppk: keyset.input_fee_ppk, keys };
+    let mut record = planned(&mint, ours, text, brought, fee, wanted)?;
+    // The exit gives change for a token worth this much at the most.
+    if fips_exit_proto::change::due(brought, fee, record.params.funding).is_err() {
+        return Err(format!(
+            "the exit locks a channel of a token worth at most {} times what it locks",
+            fips_exit_proto::change::MOST_TIMES_THE_PRICE
+        ));
+    }
+    record.by_exit = true;
+    Ok(record)
+}
+
+/// A channel of the token `text` at the mint `mint`, in `keyset`: the
+/// token is worth `brought`, and spending it costs `fee`.
+fn planned(mint: &str, keyset: Keyset, text: &str, brought: u64, fee: u64, wanted: &Wanted) -> Result<Record, String> {
     let too_little = || {
         format!(
             "the token is worth too little for a channel: {brought} sat, before the mint's fees (at {fee} sat for it)"
@@ -321,7 +392,7 @@ pub fn plan(mint: &Mint, text: &str, wanted: &Wanted) -> Result<Record, String> 
     let key = SecretKey::generate();
     let record = Record {
         params: Params {
-            mint: mint.url.clone(),
+            mint: mint.to_string(),
             unit: "sat".into(),
             capacity,
             funding,
@@ -343,6 +414,7 @@ pub fn plan(mint: &Mint, text: &str, wanted: &Wanted) -> Result<Record, String> 
         balance: 0,
         signed: vec![0],
         add: None,
+        by_exit: false,
     };
     // Refused here, where it would be refused by the exit: before
     // anything is locked.
@@ -383,6 +455,50 @@ pub fn lock(mint: &Mint, record: &mut Record) -> Result<(), NotLocked> {
     channel.check_funding(&funding).map_err(|e| after(format!("what the mint signed: {e}")))?;
     record.change = change.proofs(mint, &signatures[locked..]).map_err(after)?;
     record.funding = funding;
+    record.state = State::Locked;
+    Ok(())
+}
+
+/// What asks the exit to lock `record` (`fund`): its parameters, the
+/// token, and the outputs of its change. Sent again, it is the same.
+pub fn fund_asked(record: &Record) -> Result<Value, String> {
+    let change = record.outputs("change", &record.keyset, record.over)?;
+    let mut asked = json!({
+        "params": record.params.to_json(),
+        "fund": { "token": record.token, "change": { "outputs": change.messages } },
+    });
+    if let Some(key) = &record.add {
+        asked["key"] = json!(key);
+    }
+    Ok(asked)
+}
+
+/// What the exit says it locked, in its view of the channel: the proofs
+/// of what is locked, each checked to be the channel's and signed by the
+/// mint's key (DLEQ, NUT-12); and the mint's signatures on the change,
+/// checked the same way and unblinded. `record` is then locked.
+pub fn funded(record: &mut Record, view: &Value) -> Result<(), String> {
+    let channel = record.channel()?;
+    let funding: Vec<Proof> = serde_json::from_value(view["funding"].clone())
+        .map_err(|_| "the exit's answer carries no proofs of what is locked")?;
+    channel.check_funding(&funding).map_err(|e| format!("what the exit says is locked: {e}"))?;
+    let change = record.outputs("change", &record.keyset, record.over)?;
+    let proofs = match change.messages.is_empty() {
+        true => Vec::new(),
+        false => {
+            let given = &view["change"];
+            let theirs: Vec<BlindedMessage> = serde_json::from_value(given["outputs"].clone())
+                .map_err(|_| "the exit's answer names no outputs of the change")?;
+            if theirs != change.messages {
+                return Err("the exit gave change for other outputs than this channel's".into());
+            }
+            let signatures: Vec<BlindSignature> = serde_json::from_value(given["signatures"].clone())
+                .map_err(|_| "the exit's answer carries no signatures of the change")?;
+            change.proofs_by(&record.keyset, &signatures)?
+        }
+    };
+    record.funding = funding;
+    record.change = proofs;
     record.state = State::Locked;
     Ok(())
 }
@@ -671,6 +787,98 @@ mod tests {
             assert_eq!(spendable(&mint, &record, &home), 100);
             let token = token_of(&record, again).unwrap();
             assert_eq!(mint_of(&token).unwrap(), mint.url);
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The exit's view of a channel it locked from `record`'s request, as
+    /// the exit makes it: the token swapped at the mint for the funding and
+    /// the change. `lost`: its answer never came, and is not made.
+    pub(crate) fn exit_funds(mint: &Mint, record: &Record, payee: &SecretKey) -> Value {
+        let asked = fund_asked(record).unwrap();
+        let theirs = Channel::between(record.params.clone(), record.keyset.clone(), payee).unwrap();
+        let mut outputs = theirs.funding_messages().unwrap();
+        let locked = outputs.len();
+        let change: Vec<BlindedMessage> = serde_json::from_value(asked["fund"]["change"]["outputs"].clone()).unwrap();
+        outputs.extend(change.iter().cloned());
+        let inputs = token_proofs(mint, asked["fund"]["token"].as_str().unwrap()).unwrap();
+        let signatures = mint.swap(&SwapRequest::new(inputs, outputs)).unwrap();
+        let funding = theirs.funded(&signatures[..locked]).unwrap();
+        json!({ "state": "open", "balance": 0, "funding": funding,
+                "change": { "outputs": change, "signatures": &signatures[locked..] } })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_channel_the_exit_locks_is_the_same_channel_and_its_change_comes_home() {
+        for fee_ppk in [0, 100] {
+            let (url, token) = mint_and_token(fee_ppk, 400).await;
+            tokio::task::spawn_blocking(move || {
+                let mint = Mint::at(&url).unwrap();
+                let payee = SecretKey::generate();
+                let active = mint.active().unwrap();
+                let info = mint.keysets().unwrap().into_iter().find(|info| info.id == active.id).unwrap();
+                let keyset = cashu::nuts::KeySet {
+                    id: active.id,
+                    unit: CurrencyUnit::Sat,
+                    active: Some(true),
+                    keys: Keys::new(active.keys.iter().map(|(amount, key)| (Amount::from(*amount), *key)).collect()),
+                    input_fee_ppk: info.input_fee_ppk,
+                    final_expiry: info.final_expiry,
+                };
+                let mut record = plan_by_exit(&keyset, &token, &wanted(&payee, 200, 3600)).unwrap();
+                // The same channel the mint would be asked to lock.
+                let at_mint = plan(&mint, &token, &wanted(&payee, 200, 3600)).unwrap();
+                assert_eq!(
+                    (record.params.capacity, record.params.funding, record.over),
+                    (at_mint.params.capacity, at_mint.params.funding, at_mint.over)
+                );
+                assert!(record.by_exit && Record::read(&record.written()).unwrap().by_exit);
+                let view = exit_funds(&mint, &record, &payee);
+                // Signatures not proven, or a lock that is not the channel's, are not taken.
+                let mut bare = view.clone();
+                for signature in bare["change"]["signatures"].as_array_mut().unwrap() {
+                    signature.as_object_mut().unwrap().remove("dleq");
+                }
+                assert!(funded(&mut record.clone(), &bare).is_err());
+                let mut short = view.clone();
+                short["funding"].as_array_mut().unwrap().pop();
+                assert!(funded(&mut record.clone(), &short).is_err());
+                funded(&mut record, &view).unwrap();
+                assert_eq!(record.state, State::Locked);
+                assert_eq!((worth(&record.funding), worth(&record.change)), (record.params.funding, record.over));
+                // The change is any wallet's, and the channel closes as any.
+                assert_eq!(
+                    spendable(&mint, &record, &record.change.clone()),
+                    record.over - mint.fee(&record.change).unwrap()
+                );
+                let signatures = closes(&mint, &record, &payee, 50, record.keyset.id);
+                record.state = State::Open;
+                let Back::Home(home, how) = back(&mint, &mut record, Some(&(50, signatures)), now()).unwrap() else {
+                    panic!("not home")
+                };
+                assert_eq!(how, How::Closed(50));
+                assert!(worth(&home) > 0);
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    /// An answer of the exit's that was lost: what it locked is found at the
+    /// mint, as for a channel this node locked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_channel_the_exit_locked_without_a_word_is_found_at_the_mint() {
+        let (url, token) = mint_and_token(0, 400).await;
+        tokio::task::spawn_blocking(move || {
+            let mint = Mint::at(&url).unwrap();
+            let payee = SecretKey::generate();
+            let mut record = plan(&mint, &token, &wanted(&payee, 200, 3600)).unwrap();
+            record.by_exit = true;
+            let _ = exit_funds(&mint, &record, &payee);
+            assert!(!token_whole(&mint, &record).unwrap());
+            assert_eq!(back(&mint, &mut record, None, now()), Ok(Back::Locked));
+            assert_eq!((record.state, worth(&record.change)), (State::Locked, record.over));
         })
         .await
         .unwrap();

@@ -15,6 +15,11 @@
 //! else; the exit takes the last of those to the mint, once. What it was
 //! not paid comes home.
 //!
+//! Where the exit gives change, the exit locks the channel (`fund`,
+//! docs/paying-offline.md): it swaps the token at the mint for what is
+//! locked and this node's change, in the keyset it passes on, and this node
+//! checks both by the mint's DLEQ proofs. No mint is asked to open it.
+//!
 //! **This build holds money**, unlike the one without channels: the key of
 //! the channel and the proofs of what is locked are in the file of what is
 //! kept for the exit, and so is the token that comes home. Whoever reads
@@ -179,7 +184,7 @@ impl Run {
 
     /// A channel of `token`, as the exit's terms and the token's mint
     /// allow one: written down, and nothing sent yet.
-    fn channel_planned(&self, around: &mut Around, token: &str, add: Option<String>) -> Result<(Record, Mint), Stop> {
+    fn channel_planned(&self, around: &mut Around, token: &str, add: Option<String>) -> Result<Record, Stop> {
         let failed = |why: String| Stop::Failed(why);
         let terms = self.terms_of()?;
         let offer = &terms["channel"];
@@ -240,10 +245,24 @@ impl Run {
         if most == 0 {
             return Err(failed("the exit names no amount a channel could be of".into()));
         }
-        let mint = Mint::at(&of).map_err(failed)?;
         let now = now();
-        let mut record =
-            payer::plan(&mint, token, &Wanted { receiver, most, now, expiry: now + life }).map_err(failed)?;
+        let wanted = Wanted { receiver, most, now, expiry: now + life };
+        // Locked by the exit where it gives change: no mint is asked. Else
+        // at the mint, by this node.
+        let by_exit = match terms["change"].as_bool() == Some(true) {
+            true => self.channel_by_exit(token, &wanted),
+            false => Err("the exit gives no change".into()),
+        };
+        let mut record = match by_exit {
+            Ok(record) => record,
+            Err(why) => {
+                if !self.json() {
+                    note!(around, "fips-exit-pay: the channel is locked at the mint by this node: {why}");
+                }
+                let mint = Mint::at(&of).map_err(failed)?;
+                payer::plan(&mint, token, &wanted).map_err(failed)?
+            }
+        };
         record.add = add;
         // Written down before anything is sent: the key is what brings
         // back what is locked.
@@ -271,7 +290,65 @@ impl Run {
                 say!(around, "  {} sat of the token are not locked, and come home with what is left", record.over);
             }
         }
-        Ok((record, mint))
+        Ok(record)
+    }
+
+    /// A channel of `token` that the exit locks, in the keyset its mint
+    /// signs with as the exit passes it on; or why not.
+    fn channel_by_exit(&self, token: &str, wanted: &Wanted) -> Result<Record, String> {
+        let mint = crate::change::mint_of(token)?;
+        let all = match ask(&self.exit, "GET", "/v1/mints/keys", None, QUESTION) {
+            Ok(answer) if answer.status == 200 => answer.body,
+            Ok(answer) => return Err(refusal(&answer)),
+            Err(failed) => return Err(failed.said().to_string()),
+        };
+        let keyset = crate::change::relayed(&all, &mint)?;
+        payer::plan_by_exit(&keyset, token, wanted)
+    }
+
+    /// Have the exit lock `record` (`fund`): it swaps the token at the
+    /// mint for the channel's funding and this node's change, and the
+    /// channel is open there with nothing signed. `fresh`: nothing of it
+    /// was sent by any run before this one.
+    fn channel_fund(&self, around: &mut Around, record: &mut Record, fresh: bool) -> Result<(), Stop> {
+        let asked = payer::fund_asked(record).map_err(Stop::Failed)?;
+        let again =
+            format!("run the same again; or `channel {} close`, which asks the mint what became of it", self.exit.npub);
+        let view = match self.channel_sent(&asked) {
+            Ok(Ok(view)) => view,
+            // Turned away before anything went to the mint: the key opens
+            // nothing, and is not kept.
+            Ok(Err(answer)) if fresh && (400..500).contains(&answer.status) && answer.body["code"] != "not-yet" => {
+                self.kept.channel_over(&self.exit.npub, &record.id(), None).map_err(Stop::Failed)?;
+                return Err(Stop::Failed(format!(
+                    "the exit did not lock the channel: {}. The token is untouched, and nothing is kept of the channel",
+                    refusal(&answer)
+                )));
+            }
+            Ok(Err(answer)) if answer.body["code"] == "not-yet" || answer.status >= 500 => {
+                return Err(Stop::Waiting(format!("{}: {again}", refusal(&answer))));
+            }
+            Ok(Err(answer)) => {
+                return Err(Stop::Failed(format!(
+                    "the exit did not lock the channel: {}. A run before this one sent the same, and what is kept of it stays: {again}",
+                    refusal(&answer)
+                )));
+            }
+            Err(Stop::Waiting(why)) => return Err(Stop::Waiting(format!("{why}: {again}"))),
+            Err(other) => return Err(other),
+        };
+        if view["funding"].is_null() {
+            return Err(Stop::Waiting(format!("the exit is locking it still: {again}")));
+        }
+        payer::funded(record, &view)
+            .map_err(|why| Stop::Failed(format!("{why}. What is kept of the channel stays: {again}")))?;
+        // Open there, with nothing signed: the first signature, of nothing.
+        record.state = State::Open;
+        self.channel_keep_record(record)?;
+        if !self.json() {
+            say!(around, "locked at the mint by the exit");
+        }
+        Ok(())
     }
 
     fn channel_open(&self, around: &mut Around) -> Result<u8, Stop> {
@@ -280,7 +357,7 @@ impl Run {
             None => None,
         };
         let key = if self.asked.has("--add") { Some(self.key_to_use(around)?.0) } else { None };
-        let (mut record, mint, fresh) = match (self.channel_kept()?, given) {
+        let (mut record, fresh) = match (self.channel_kept()?, given) {
             (Some(record), Some(given)) if given != record.token => {
                 return Err(Stop::Failed(format!(
                     "a channel is under way at this exit already, of another token: `channel {0} open` without a \
@@ -298,21 +375,23 @@ impl Run {
                         self.exit.npub
                     )));
                 }
-                let mint = Mint::at(&record.params.mint).map_err(Stop::Failed)?;
-                (record, mint, false)
+                (record, false)
             }
             (None, None) => return Err(Stop::Usage("channel open: of which token? --token-file <file>".into())),
-            (None, Some(token)) => {
-                let (record, mint) = self.channel_planned(around, &token, key)?;
-                (record, mint, true)
-            }
+            (None, Some(token)) => (self.channel_planned(around, &token, key)?, true),
         };
-        if record.state == State::Locking {
-            self.channel_lock(around, &mint, &mut record, fresh)?;
-        }
         let view = match record.state {
+            State::Locking if record.by_exit => {
+                self.channel_fund(around, &mut record, fresh)?;
+                self.channel_paid(&record)?
+            }
+            State::Locking => {
+                let mint = Mint::at(&record.params.mint).map_err(Stop::Failed)?;
+                self.channel_lock(around, &mint, &mut record, fresh)?;
+                self.channel_offered(&mut record)?
+            }
             State::Open => self.channel_asked(&record)?,
-            _ => self.channel_offered(&mut record)?,
+            State::Locked => self.channel_offered(&mut record)?,
         };
         self.channel_said(around, &record, &view);
         Ok(DONE)

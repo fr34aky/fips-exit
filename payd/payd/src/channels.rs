@@ -628,7 +628,7 @@ async fn fund(
             orders::MOST_TIMES_THE_PRICE
         ))));
     }
-    let keys = mint.change_keys(None).await.map_err(|_| Fault::Again)?;
+    let keys = mint.change_now().ok_or(Fault::Again)?;
     orders::change_fits(&outputs, &keys, net - amount).map_err(order)?;
 
     // From here on something is kept, or the mint is asked: within bounds.

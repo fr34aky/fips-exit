@@ -22,8 +22,11 @@ payer sends its channel's parameters, a token and outputs for its change
 (`"fund"` in `POST /v1/channel`) in place of what it locked; the exit swaps
 the token for the channel's funding and the change, and answers with the
 proofs of what is locked and the change. The payer then signs its first
-balance and pays as with any channel. The mint keys relay and the client
-side follow.
+balance and pays as with any channel.
+
+Part three: `GET /v1/mints/keys`, the keyset each mint that gives change
+signs sat with now, as the mint gives it (NUT-01), for a buyer with no
+internet whose wallet saw older keys. The client side follows.
 
 ## [0.18.0] - 2026-12-21
 

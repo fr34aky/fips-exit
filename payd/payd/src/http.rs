@@ -285,6 +285,11 @@ pub fn route<B>(site: &Site, peer: Ipv6Addr, request: &Request<B>, body: &[u8]) 
         });
     }
     // A HEAD is answered as a GET; hyper sends the head of it and not the body.
+    // The keys of its mints, for a buyer whose wallet has not seen the ones
+    // they sign with now: what it makes its change with.
+    if path == "/v1/mints/keys" {
+        return Answer::Now(if reading { orders::mint_keys(site) } else { refused("GET, HEAD") });
+    }
     Answer::Now(match path {
         "/v1/terms" | "/" | "/style.css" if !reading => refused("GET, HEAD"),
         "/v1/terms" => match serde_json::to_vec(&terms()) {
@@ -672,6 +677,22 @@ mod tests {
 
     fn get(path: &str, host: &str) -> Request<()> {
         Request::builder().uri(path).header(header::HOST, host).body(()).unwrap()
+    }
+
+    /// The mints' keys are read, by GET or HEAD, at once, from what was
+    /// kept of the mints; anything else is refused.
+    #[test]
+    fn the_mints_keys_are_read_only() {
+        let site = site();
+        let peer = "fd99::2".parse().unwrap();
+        let host = "npub1example.fips:5170";
+        assert_eq!(respond(&site, peer, &get("/v1/mints/keys", host), b"").status(), StatusCode::OK);
+        let head = Request::builder().method(Method::HEAD).uri("/v1/mints/keys").header(header::HOST, host);
+        assert_eq!(respond(&site, peer, &head.body(()).unwrap(), b"").status(), StatusCode::OK);
+        assert_eq!(
+            respond(&site, peer, &post("/v1/mints/keys", "application/json", &[]), b"{}").status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
     }
 
     #[test]

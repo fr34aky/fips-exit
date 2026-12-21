@@ -28,6 +28,8 @@ pub struct ChangeKeys {
     pub fee_ppk: u64,
     /// The mint's key for each amount.
     pub keys: BTreeMap<u64, PublicKey>,
+    /// When the keyset ends, if it does: a version 2 id names it too.
+    pub final_expiry: Option<u64>,
 }
 
 /// One of the exit's own outputs of an order.
@@ -99,7 +101,28 @@ impl Mint {
             id: keyset.id,
             fee_ppk: keyset.input_fee_ppk,
             keys: keyset.keys.iter().map(|(amount, key)| (amount.to_u64(), *key)).collect(),
+            final_expiry: keyset.final_expiry,
         })
+    }
+
+    /// The keyset the mint signs sat with now, asked of the mint itself and
+    /// not of what the wallet keeps of it, and checked to be of its id.
+    /// One question to the mint, its keysets (which [`Mint::reach`] asks
+    /// anyway), and the keys of the one it signs with only where the wallet
+    /// does not have them: a mint's requests are counted, and what is
+    /// asked here is not asked for anything else.
+    pub async fn change_keys_asked(&self, keysets: &[cdk::nuts::KeySetInfo]) -> Result<ChangeKeys, String> {
+        // Of those it signs sat with, the one that costs least to spend, as
+        // the wallet library takes it.
+        let id = keysets
+            .iter()
+            .filter(|keyset| keyset.unit == CurrencyUnit::Sat && keyset.active)
+            .min_by_key(|keyset| keyset.input_fee_ppk)
+            .ok_or("the mint signs sat with no keyset")?
+            .id;
+        // A keyset's keys are what its id says (checked): known once, they
+        // are known.
+        self.change_keys(Some(id)).await
     }
 
     /// A scalar of the seed's for `label`.

@@ -883,6 +883,15 @@ class Command(AdvertCommand):
                 self.assertEqual([tag for tag in tags if tag[0] == "active"], [["active", said]] if said else [])
                 if said:
                     self.assertEqual(tags[tags.index(["active", said]) + 1][0], "price")
+        # A run keeps what it said, for fips-ui.
+        relay = Relay(lambda e: [["OK", e["id"], True, ""]])
+        self.addCleanup(relay.close)
+        self.configure(ACCESS="paid", ADVERT_RELAYS=relay.url)
+        os.unlink(x.PAYD_ADMIN)
+        self.service({"terms": terms, "active": "ok 30\n"})
+        self.assertEqual(self.run_advert()[0], 0)
+        self.assertEqual(self.advert_state()["event"]["says"]["active_packages"], 25)
+        self.configure(ACCESS="paid")
         # A service from before `active`: nothing said, and the advert as before.
         os.unlink(x.PAYD_ADMIN)
         self.service({"terms": terms})
@@ -1550,6 +1559,7 @@ class Operator(AdvertCommand):
         self.assertEqual(state["event"]["id"], advert["id"])
         self.assertEqual(state["event"]["npub"], x.npub_of(bytes.fromhex(advert["pubkey"])))
         self.assertEqual(state["event"]["access"], "allow-list")
+        self.assertEqual(state["event"]["says"], {"uplink_mbit": None, "up_permille": None, "active_packages": None})
         self.assertEqual(state["event"]["expires"] - state["event"]["created_at"], x.ADVERT_TTL)
         self.assertEqual(state["relays"], {relay.url: "accepted"})
         self.assertEqual((state["advertised"], state["why"], state["lan"], state["operator"]), (True, None, None, None))
@@ -2462,6 +2472,7 @@ class Figures(AdvertCommand):
         status, _, said = self.run_at(self.NOW)
         self.assertEqual(status, 0, said)
         self.assertIn(["uplink", "250"], self.advert()["tags"])
+        self.assertEqual(self.advert_state()["event"]["says"]["uplink_mbit"], 250)
         for wrong in ("0", "0100", "100001", "fast", "1e3", "-5", "1 000"):
             self.configure(ADVERT_RELAYS=self.relay.url, UPLINK_MBIT=f'"{wrong}"')
             status, _, said = self.run_at(self.NOW + 60)

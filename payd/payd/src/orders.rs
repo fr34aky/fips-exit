@@ -41,6 +41,16 @@
 //! The same token sent again by its buyer is answered with what became of
 //! it, and with a new key for the package if it made one: the answer that
 //! carried the first may not have arrived.
+//!
+//! With `"change": {"outputs"}`, a token worth more than the price is taken
+//! and the rest given back (docs/paying-offline.md): `outputs` are the
+//! buyer's blinded messages (NUT-00) for its change, in the keyset its mint
+//! signs sat with now, as many as the change is made of. The token goes to
+//! the mint in one swap whose outputs are the exit's own, for the price,
+//! which follow from the wallet's seed and the order, and the buyer's; the
+//! answer carries the mint's signatures on the buyer's (`change`). What
+//! became of it is found out as above, by asking the mint whether it signed
+//! the exit's outputs and whether the token is spent.
 
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
@@ -60,7 +70,7 @@ use crate::manage;
 use crate::store::{Begun, MAX_BYTES, NewOrder, Order, Refused, Settled, Store};
 use crate::sync::{seat_of, unix_now};
 use crate::terms::{bytes_shown, date, escape, shell};
-use crate::wallet::{self, Inputs, MINT_TIME, Mint, Recorded, Refusal, Wallets};
+use crate::wallet::{self, ChangeKeys, Inputs, MINT_TIME, Mint, NotSwapped, Own, Recorded, Refusal, Wallets};
 
 /// How long a request waits to hear what became of its order. One that
 /// takes longer is answered "not yet", and goes on.
@@ -80,6 +90,13 @@ const PER_SECOND: f64 = 1.0 / 6.0;
 const GIVE_UP: Duration = Duration::from_secs(600);
 /// How often open orders are looked at again.
 const AGAIN: Duration = Duration::from_secs(20);
+/// How many outputs the change of an order may be made of.
+pub const MOST_CHANGE_OUTPUTS: usize = 64;
+/// How many times the price the token of an order that gives change may be
+/// worth.
+pub const MOST_TIMES_THE_PRICE: u64 = 10;
+/// How long the change of an order is given again, after it was paid.
+pub const CHANGE_KEPT: u64 = 7 * 86_400;
 
 /// What a purchase asks for.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -106,6 +123,18 @@ pub struct Asked {
     /// the buyer wants them.
     #[serde(default)]
     pub tokens: Option<AskedTokens>,
+    /// The blinded messages for the change, where the token is worth more
+    /// than the price and the buyer wants the rest back.
+    #[serde(default)]
+    pub change: Option<AskedChange>,
+}
+
+/// What a purchase that wants change sends for it: blinded messages
+/// (NUT-00), `{"amount", "id", "B_"}`, whose amounts add up to the change.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AskedChange {
+    pub outputs: Vec<cdk::nuts::BlindedMessage>,
 }
 
 /// Blinded messages a purchase sends to be signed as its tokens: for the key
@@ -195,6 +224,8 @@ pub enum Fault {
     Tokens(String),
     /// They are for keys this exit does not sign with now.
     OtherKeys,
+    /// The change asked for is not as this exit gives it.
+    Change(String),
 }
 
 impl Fault {
@@ -211,7 +242,8 @@ impl Fault {
             | Fault::WrongMint(_)
             | Fault::TooMuch { .. }
             | Fault::Bad(_)
-            | Fault::Tokens(_) => StatusCode::BAD_REQUEST,
+            | Fault::Tokens(_)
+            | Fault::Change(_) => StatusCode::BAD_REQUEST,
             Fault::TooLittle { .. } => StatusCode::PAYMENT_REQUIRED,
             Fault::Used
             | Fault::TakenBack
@@ -262,6 +294,7 @@ impl Fault {
             Fault::WalletFull => "wallet-full",
             Fault::Tokens(_) => "tokens",
             Fault::OtherKeys => "token-keys",
+            Fault::Change(_) => "change",
         }
     }
 
@@ -341,6 +374,7 @@ impl Fault {
                 "The tokens asked for are of keys this exit does not sign with now: ask for its terms again, or buy \
                  without tokens. {untouched}"
             ),
+            Fault::Change(why) => format!("The change asked for is not as this exit gives it: {why:.300}. {untouched}"),
             Fault::NoNewKey => {
                 "No key is given for that order here. What it paid for was added to the package it was asked for; \
                  or its package was taken back; or it was paid with a token, which has its key again by being sent \
@@ -588,6 +622,115 @@ async fn take(
     outcome
 }
 
+/// Take `token` to `mint` for order `id`, which is written down and at
+/// work and gives change: one swap, the token's proofs in, the exit's own
+/// outputs for `price` and the buyer's `theirs` out.
+#[allow(clippy::too_many_arguments)]
+async fn take_giving_change(
+    site: Arc<Site>,
+    mint: Arc<Mint>,
+    id: String,
+    token: String,
+    price: u64,
+    (keys, theirs): (ChangeKeys, Vec<cdk::nuts::BlindedMessage>),
+    _at_work: AtWork,
+    _place: OwnedSemaphorePermit,
+) -> Result<Bought, Fault> {
+    let Some(desk) = site.desk.clone() else { return Err(Fault::NotSold) };
+    let turn = mint.turn.lock().await;
+    let made = match mint.own_outputs(&id, keys.id, price) {
+        Ok(own) => mint.proofs_of(&token).await.map(|proofs| (own, swap_inputs(proofs))),
+        Err(e) => Err(e),
+    };
+    let outcome = match made {
+        // Nothing went to the mint.
+        Err(e) => {
+            eprintln!("fips-exit-payd: order {id}: the swap could not be made: {e}");
+            site.store.order_drop(&id)?;
+            Err(Fault::Again)
+        }
+        Ok((own, inputs)) => {
+            let mut outputs: Vec<_> = own.iter().map(|own| own.message(keys.id)).collect();
+            outputs.extend(theirs.iter().cloned());
+            match mint.swap_as_it_is(cdk::nuts::SwapRequest::new(inputs, outputs)).await {
+                Ok(signatures) => changed(&site, &mint, &id, price, &keys, &own, signatures).await,
+                // The mint's no, or what looks like it: an answer from
+                // something on the way can too. The mint says whether it
+                // signed, and the order is forgotten only if it did not.
+                Err(NotSwapped::Refused(why)) => match site.store.order(&id)? {
+                    Some(order) => {
+                        match change_verdict(&mint, &order, order.change.as_deref().unwrap_or(""), true).await {
+                            Verdict::Changed(keys, own, signatures) => {
+                                changed(&site, &mint, &id, price, &keys, &own, signatures).await
+                            }
+                            Verdict::Open => Err(Fault::NotYet),
+                            _ => {
+                                eprintln!("fips-exit-payd: order {id}: {} did not take the token: {why}", mint.name);
+                                site.store.order_drop(&id)?;
+                                Err(Fault::Refused(why))
+                            }
+                        }
+                    }
+                    None => Err(Fault::NotYet),
+                },
+                // Whether the mint took it is for the mint to say.
+                Err(NotSwapped::Unheard(_)) => decide(&site, &desk, &mint, Some(Mine { id: &id, stale: false }))
+                    .await
+                    .mine
+                    .unwrap_or(Err(Fault::NotYet)),
+            }
+        }
+    };
+    drop(turn);
+    if outcome == Err(Fault::NotYet) {
+        eprintln!("fips-exit-payd: order {id}: what became of the token at {} is not known yet", mint.name);
+        desk.wake.notify_one();
+    }
+    outcome
+}
+
+/// Proofs as a swap's inputs: with nothing on them but what the mint is to
+/// see.
+fn swap_inputs(proofs: Vec<cdk::nuts::Proof>) -> Vec<cdk::nuts::Proof> {
+    proofs.into_iter().map(|proof| cdk::nuts::Proof { witness: None, dleq: None, p2pk_e: None, ..proof }).collect()
+}
+
+/// The mint signed the swap of order `id`, paid `price`: `signatures` are
+/// on the exit's own outputs `own`, and then on the buyer's change, in that
+/// order. The change is kept to be given, the exit's own proofs go into
+/// the wallet, and the order is settled. The caller holds the mint's turn.
+async fn changed(
+    site: &Site,
+    mint: &Mint,
+    id: &str,
+    price: u64,
+    keys: &ChangeKeys,
+    own: &[Own],
+    signatures: Vec<cdk::nuts::BlindSignature>,
+) -> Result<Bought, Fault> {
+    let Some((ours, theirs)) = (signatures.len() >= own.len()).then(|| signatures.split_at(own.len())) else {
+        eprintln!("fips-exit-payd: ORDER {id}: THE MINT SIGNED FEWER OUTPUTS THAN IT WAS ASKED TO. It is asked again.");
+        return Err(Fault::NotYet);
+    };
+    let proofs: Result<Vec<_>, String> = own.iter().zip(ours).map(|(own, signed)| own.proof(signed, keys)).collect();
+    let proofs = match proofs {
+        Ok(proofs) => proofs,
+        Err(e) => {
+            eprintln!(
+                "fips-exit-payd: ORDER {id}: WHAT THE MINT SIGNED IS NOT WHAT IT SHOULD BE: {e}. It is asked again."
+            );
+            return Err(Fault::NotYet);
+        }
+    };
+    let kept = serde_json::to_string(theirs).map_err(|e| Fault::Store(e.to_string()))?;
+    site.store.order_keep_change(id, &kept)?;
+    if let Err(e) = mint.keep_own(proofs).await {
+        eprintln!("fips-exit-payd: ORDER {id}: WHAT IT PAID COULD NOT BE PUT IN THE WALLET: {e}. It is tried again.");
+        return Err(Fault::NotYet);
+    }
+    settle(site, mint, id, price)
+}
+
 /// What is asked of a new purchase before its token goes anywhere: that it
 /// is worth the price and not much more, that the package it is to be added
 /// to can take it, and that the caller can be served. The package to add
@@ -608,6 +751,64 @@ async fn fits(
         return Err(Fault::TooMuch { net, price: offer.sat });
     }
     whose(site, desk, caller, offer, key).await
+}
+
+/// The same for a purchase that wants change: that the token is worth the
+/// price and at most [`MOST_TIMES_THE_PRICE`] times it, and that `outputs`
+/// are blinded messages for exactly the rest, after the mint's fee, in the
+/// keyset `keys` the mint signs with now.
+#[allow(clippy::too_many_arguments)]
+async fn fits_change(
+    site: &Site,
+    desk: &Desk,
+    caller: Ipv6Addr,
+    offer: &fips_exit_proto::Package,
+    key: Option<&str>,
+    look: &wallet::Look,
+    keys: &ChangeKeys,
+    outputs: &[cdk::nuts::BlindedMessage],
+) -> Result<Option<String>, Fault> {
+    let net = look.value.saturating_sub(look.fee);
+    if net < offer.sat {
+        return Err(Fault::TooLittle { value: look.value, fee: look.fee, price: offer.sat });
+    }
+    if look.value > offer.sat.saturating_mul(MOST_TIMES_THE_PRICE) {
+        return Err(Fault::Change(format!(
+            "the token is worth {} sat, and change is given for one worth at most {MOST_TIMES_THE_PRICE} times the \
+             price of {} sat",
+            look.value, offer.sat
+        )));
+    }
+    change_fits(outputs, keys, net - offer.sat)?;
+    whose(site, desk, caller, offer, key).await
+}
+
+/// Are `outputs` blinded messages for `change` sat in `keys`: at most
+/// [`MOST_CHANGE_OUTPUTS`] of them, each of a power of two the keyset has
+/// a key for, none twice?
+pub fn change_fits(outputs: &[cdk::nuts::BlindedMessage], keys: &ChangeKeys, change: u64) -> Result<(), Fault> {
+    let no = |why: String| Err(Fault::Change(why));
+    if outputs.len() > MOST_CHANGE_OUTPUTS {
+        return no(format!("{} outputs, of at most {MOST_CHANGE_OUTPUTS}", outputs.len()));
+    }
+    let mut total: u64 = 0;
+    for (at, output) in outputs.iter().enumerate() {
+        if output.keyset_id != keys.id {
+            return no(format!("the outputs are to be of keyset {}, the one the mint signs with now", keys.id));
+        }
+        let amount = u64::from(output.amount);
+        if !amount.is_power_of_two() || !keys.keys.contains_key(&amount) {
+            return no(format!("an output of {amount} sat, which is no amount of the keyset"));
+        }
+        if outputs[..at].iter().any(|other| other.blinded_secret == output.blinded_secret) {
+            return no("an output twice".into());
+        }
+        total = total.saturating_add(amount);
+    }
+    if total != change {
+        return no(format!("the outputs add up to {total} sat, and the change is {change} sat"));
+    }
+    Ok(())
 }
 
 /// Whose package a purchase of `offer` by `caller` is to be: the package
@@ -672,10 +873,29 @@ pub async fn buy(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Insta
     // nothing lost.
     let checked = tokio::time::timeout_at(until, async {
         let look = mint.look(&token).await?;
-        let target = fits(site, desk, caller, offer, key.as_deref(), &look).await?;
-        Ok::<_, Fault>((look, target))
+        let Some(asked_change) = &asked.change else {
+            let target = fits(site, desk, caller, offer, key.as_deref(), &look).await?;
+            return Ok::<_, Fault>((look, target, None));
+        };
+        if !mint.gives_change() {
+            return Err(Fault::Change(format!(
+                "no change is given for tokens of {}, which does not prove its signatures (NUT-12)",
+                mint.name
+            )));
+        }
+        let keys = mint.change_keys(None).await.map_err(|_| Fault::MintAway(mint.name.clone()))?;
+        let target =
+            fits_change(site, desk, caller, offer, key.as_deref(), &look, &keys, &asked_change.outputs).await?;
+        Ok((look, target, Some((keys, asked_change.outputs.clone()))))
     });
-    let (look, target) = checked.await.map_err(|_| Fault::Again)??;
+    let (look, target, giving) = checked.await.map_err(|_| Fault::Again)??;
+    let change = match &giving {
+        Some((keys, outputs)) => Some(
+            serde_json::to_string(&serde_json::json!({"keyset": keys.id, "outputs": outputs}))
+                .map_err(|e| Fault::Bad(e.to_string()))?,
+        ),
+        None => None,
+    };
     let place = desk.places.clone().try_acquire_owned().map_err(|_| Fault::Busy)?;
     let id = Store::order_id()?;
     let at_work = desk.enter(&id, caller).ok_or(Fault::Busy)?;
@@ -693,6 +913,7 @@ pub async fn buy(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Insta
         receipt: &look.receipt,
         value: look.value,
         inputs: &look.inputs,
+        change: change.as_deref(),
     };
     if let Begun::Known(order) = site.store.order_begin_with(&id, &new, &tokens, unix_now())? {
         return known(site, caller, &order);
@@ -701,7 +922,19 @@ pub async fn buy(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Insta
     // token half taken is not left because a connection closed. The request
     // waits for it as long as its connection lives, and then says "not
     // yet".
-    let task = tokio::spawn(take(site.clone(), mint.clone(), id, text, look.receipt, at_work, place));
+    let task = match giving {
+        Some((keys, outputs)) => tokio::spawn(take_giving_change(
+            site.clone(),
+            mint.clone(),
+            id,
+            text,
+            offer.sat,
+            (keys, outputs),
+            at_work,
+            place,
+        )),
+        None => tokio::spawn(take(site.clone(), mint.clone(), id, text, look.receipt, at_work, place)),
+    };
     let wait = until.saturating_duration_since(Instant::now()).min(ANSWER_TIME);
     match tokio::time::timeout(wait, task).await {
         Ok(Ok(outcome)) => outcome,
@@ -715,6 +948,9 @@ pub async fn buy(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Insta
 /// a lost answer or a slow mint left behind. How many are still open.
 pub async fn round(site: &Site) -> usize {
     let Some(desk) = &site.desk else { return 0 };
+    if let Err(e) = site.store.orders_forget_change(unix_now().saturating_sub(CHANGE_KEPT)) {
+        eprintln!("fips-exit-payd: the change of old orders could not be forgotten: {e}");
+    }
     let open = match site.store.orders_open() {
         Ok(open) => open,
         Err(e) => {
@@ -724,6 +960,10 @@ pub async fn round(site: &Site) -> usize {
     };
     let mut left = 0;
     for mint in &desk.wallets.mints {
+        if mint.take_recounted() {
+            let _turn = mint.turn.lock().await;
+            own_found_again(site, mint).await;
+        }
         if open.iter().any(|order| order.mint == mint.name) {
             let _turn = mint.turn.lock().await;
             left += decide(site, desk, mint, None).await.left;
@@ -786,7 +1026,48 @@ enum Verdict {
     Stale,
     /// The token was not taken, and will not be now.
     NotTaken,
+    /// The mint signed the swap of an order that gives change: these are
+    /// its signatures, and what they are on.
+    Changed(ChangeKeys, Vec<Own>, Vec<cdk::nuts::BlindSignature>),
     Open,
+}
+
+/// What an open order that gives change (`change`, as the store keeps it)
+/// has come to. The exit's own outputs and the token decide it: the mint
+/// says whether it signed those, which only this order's swap asked for,
+/// and whether the token is spent. The buyer's outputs are asked about
+/// only to give their signatures: what the mint signed of them before (a
+/// wallet behind its counter) says nothing of this order. `old`: long
+/// enough after it began that nothing of it is still on its way.
+async fn change_verdict(mint: &Mint, order: &Order, change: &str, old: bool) -> Verdict {
+    let Ok(change) = serde_json::from_str::<serde_json::Value>(change) else { return Verdict::Open };
+    let keyset = change["keyset"].as_str().and_then(|id| id.parse().ok());
+    let theirs = serde_json::from_value::<Vec<cdk::nuts::BlindedMessage>>(change["outputs"].clone());
+    let (Some(keyset), Ok(theirs)) = (keyset, theirs) else { return Verdict::Open };
+    let (Ok(keys), Ok(own)) = (mint.change_keys(Some(keyset)).await, mint.own_outputs(&order.id, keyset, order.sat))
+    else {
+        return Verdict::Open;
+    };
+    let messages: Vec<_> = own.iter().map(|own| own.message(keyset)).collect();
+    let (Ok(signed), Ok(inputs)) = (mint.signed_each(&messages).await, mint.inputs(&order.inputs).await) else {
+        return Verdict::Open;
+    };
+    if signed.iter().all(Option::is_none) {
+        return match inputs {
+            Inputs::Spent | Inputs::Partly => Verdict::SpentElsewhere,
+            Inputs::Unspent if old => Verdict::NotTaken,
+            Inputs::Unspent => Verdict::Open,
+        };
+    }
+    // Signed, so the swap was taken, and with it the buyer's outputs: the
+    // mint has their signatures too.
+    match (signed.into_iter().collect::<Option<Vec<_>>>(), mint.signed_for(&theirs).await) {
+        (Some(mut signatures), Ok(Some(theirs))) => {
+            signatures.extend(theirs);
+            Verdict::Changed(keys, own, signatures)
+        }
+        _ => Verdict::Open,
+    }
 }
 
 /// Decide the open orders at `mint`, whose turn the caller holds: all that
@@ -849,29 +1130,33 @@ async fn decide(site: &Site, desk: &Desk, mint: &Mint, mine: Option<Mine<'_>>) -
             continue;
         };
         let old = unix_now().saturating_sub(order.created) >= desk.give_up.as_secs();
-        let verdict = match &order.outputs {
-            Some(_) if mine.is_some_and(|mine| mine.id == order.id && mine.stale) => Verdict::Stale,
-            // The mint was asked to sign for it: the mint says whether it
-            // did, and whether the token is spent. One exchange does both.
-            Some(outputs) => match (mint.signed(outputs).await, mint.inputs(&order.inputs).await) {
-                (Ok(sat), Ok(Inputs::Spent)) if sat > 0 => Verdict::Paid(sat),
-                (Ok(sat), Ok(_)) if sat > 0 => Verdict::Stale,
-                (Ok(_), Ok(Inputs::Spent | Inputs::Partly)) => Verdict::SpentElsewhere,
-                // Neither, so far. Given up only when the wallet has
-                // nothing of it left to ask again, and long enough after it
-                // asked that nothing of it is still on its way.
-                (Ok(_), Ok(Inputs::Unspent)) if old && finished && still.is_none() => Verdict::NotTaken,
-                _ => Verdict::Open,
-            },
-            // It was not: the wallet either took the token without a hitch
-            // and the order was not settled (its record says so), or never
-            // came to ask.
-            None if still.is_some() => Verdict::Open,
-            None => match mint.recorded(&order.id).await {
-                Ok(Recorded::Received(sat, _)) => Verdict::Paid(sat),
-                Ok(_) => Verdict::NotTaken,
-                Err(_) => Verdict::Open,
-            },
+        let verdict = if let Some(change) = &order.change {
+            change_verdict(mint, order, change, old).await
+        } else {
+            match &order.outputs {
+                Some(_) if mine.is_some_and(|mine| mine.id == order.id && mine.stale) => Verdict::Stale,
+                // The mint was asked to sign for it: the mint says whether it
+                // did, and whether the token is spent. One exchange does both.
+                Some(outputs) => match (mint.signed(outputs).await, mint.inputs(&order.inputs).await) {
+                    (Ok(sat), Ok(Inputs::Spent)) if sat > 0 => Verdict::Paid(sat),
+                    (Ok(sat), Ok(_)) if sat > 0 => Verdict::Stale,
+                    (Ok(_), Ok(Inputs::Spent | Inputs::Partly)) => Verdict::SpentElsewhere,
+                    // Neither, so far. Given up only when the wallet has
+                    // nothing of it left to ask again, and long enough after it
+                    // asked that nothing of it is still on its way.
+                    (Ok(_), Ok(Inputs::Unspent)) if old && finished && still.is_none() => Verdict::NotTaken,
+                    _ => Verdict::Open,
+                },
+                // It was not: the wallet either took the token without a hitch
+                // and the order was not settled (its record says so), or never
+                // came to ask.
+                None if still.is_some() => Verdict::Open,
+                None => match mint.recorded(&order.id).await {
+                    Ok(Recorded::Received(sat, _)) => Verdict::Paid(sat),
+                    Ok(_) => Verdict::NotTaken,
+                    Err(_) => Verdict::Open,
+                },
+            }
         };
         // An order that came to nothing is forgotten, and with it what the
         // wallet could not give up by itself.
@@ -895,6 +1180,9 @@ async fn decide(site: &Site, desk: &Desk, mint: &Mint, mine: Option<Mine<'_>>) -
                 mint.suspect();
                 forget("the mint signed what was asked of it before this order".into()).await.and(Err(Fault::Again))
             }
+            Verdict::Changed(keys, own, signatures) => {
+                changed(site, mint, &order.id, order.sat, &keys, &own, signatures).await
+            }
             Verdict::Paid(sat) => {
                 let settled = settle(site, mint, &order.id, sat);
                 if settled.is_ok() && order.outputs.is_some() {
@@ -913,6 +1201,41 @@ async fn decide(site: &Site, desk: &Desk, mint: &Mint, mine: Option<Mine<'_>>) -
     decided
 }
 
+/// What the orders at `mint` that gave change paid, found again from the
+/// seed: the exit's own outputs of each are made again, the mint gives its
+/// signatures on them, and those it has not as spent go into the wallet
+/// (`keep_own`). After the wallet's file was lost, or fell behind: the
+/// seed's counter does not reach them. The caller holds the mint's turn.
+pub async fn own_found_again(site: &Site, mint: &Mint) {
+    let Ok(orders) = site.store.orders_paid_giving_change(&mint.name) else { return };
+    let mut found = 0;
+    for order in orders {
+        let keyset = order
+            .change
+            .as_deref()
+            .and_then(|change| serde_json::from_str::<serde_json::Value>(change).ok())
+            .and_then(|change| change["keyset"].as_str().and_then(|id| id.parse().ok()));
+        let Some(keyset) = keyset else { continue };
+        let (Ok(keys), Ok(own)) =
+            (mint.change_keys(Some(keyset)).await, mint.own_outputs(&order.id, keyset, order.sat))
+        else {
+            continue;
+        };
+        let messages: Vec<_> = own.iter().map(|own| own.message(keyset)).collect();
+        let Ok(Some(signatures)) = mint.signed_for(&messages).await else { continue };
+        let proofs: Result<Vec<_>, _> =
+            own.iter().zip(&signatures).map(|(own, signed)| own.proof(signed, &keys)).collect();
+        if let Ok(proofs) = proofs
+            && mint.keep_own(proofs).await.is_ok()
+        {
+            found += 1;
+        }
+    }
+    if found > 0 {
+        eprintln!("fips-exit-payd: {}: what {found} orders that gave change paid was looked for again", mint.name);
+    }
+}
+
 /// An order was settled on the mint's word, and not because the wallet took
 /// what was paid without a hitch: if the wallet does not hold it, it is
 /// found again from the seed. The caller holds the mint's turn.
@@ -924,6 +1247,7 @@ pub async fn found_again(site: &Site, mint: &Mint) {
         && holds.saturating_add(out) < sold
     {
         let found = mint.count_again().await.unwrap_or_else(|e| format!("not counted again: {e}"));
+        own_found_again(site, mint).await;
         eprintln!(
             "fips-exit-payd: {}: the wallet held {holds} sat of {sold} sat sold, {out} sat having left it: {found}",
             mint.name
@@ -1023,6 +1347,9 @@ pub async fn respond(
             if let Some(tokens) = crate::tokens::signed(site, &bought.order).await {
                 said["tokens"] = tokens;
             }
+            if let Some(change) = change_given(site, &bought.order) {
+                said["change"] = change;
+            }
             json(StatusCode::OK, &said)
         }
         (Kind::Form, Ok(bought)) => {
@@ -1068,6 +1395,17 @@ pub async fn respond(
     }
 }
 
+/// The change of order `id`, as it is given: the buyer's outputs, as the
+/// order was asked with them, and the mint's signatures on them (NUT-00,
+/// with their DLEQ proofs), in the same order. None for an order that gives
+/// none, or whose change is forgotten.
+pub fn change_given(site: &Site, id: &str) -> Option<serde_json::Value> {
+    let order = site.store.order(id).ok().flatten()?;
+    let change: serde_json::Value = serde_json::from_str(order.change.as_deref()?).ok()?;
+    let signatures: serde_json::Value = serde_json::from_str(order.change_signed.as_deref()?).ok()?;
+    Some(serde_json::json!({"outputs": change["outputs"], "signatures": signatures}))
+}
+
 /// A purchase as JSON.
 pub fn asked_json(body: &[u8]) -> Result<Asked, Fault> {
     if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
@@ -1086,8 +1424,9 @@ pub fn asked_form(body: &[u8]) -> Asked {
         key: field("key").filter(|key| !key.is_empty()),
         method: field("method").filter(|method| !method.is_empty()),
         mint: field("mint").filter(|mint| !mint.is_empty()),
-        // A browser cannot blind: no tokens by the form.
+        // A browser cannot blind: no tokens by the form, and no change.
         tokens: None,
+        change: None,
     }
 }
 
@@ -1852,6 +2191,7 @@ mod tests {
                 receipt,
                 value: 64,
                 inputs: "[]",
+                change: None,
             };
             store.order_begin(id, &new, unix_now()).unwrap()
         };
@@ -2112,5 +2452,284 @@ mod tests {
         assert!(!later.mints[1].known());
         drop(later);
         assert!(Wallets::open(&dir, &[w.mint.clone(), format!("{}/", w.mint)]).await.is_err(), "the same mint twice");
+    }
+
+    // ---- change --------------------------------------------------------------
+
+    /// What a buyer's wallet makes for its change: blinded messages of
+    /// `amounts` in `keys`, and what unblinds each.
+    fn change_outputs(
+        keys: &ChangeKeys,
+        amounts: &[u64],
+    ) -> (Vec<cdk::nuts::BlindedMessage>, Vec<(String, cdk::nuts::SecretKey)>) {
+        let mut outputs = Vec::new();
+        let mut secrets = Vec::new();
+        for amount in amounts {
+            let secret = cdk::secret::Secret::generate().to_string();
+            let (blinded, blinding) = cdk::dhke::blind_message(secret.as_bytes(), None).unwrap();
+            outputs.push(cdk::nuts::BlindedMessage::new(cdk::Amount::from(*amount), keys.id, blinded));
+            secrets.push((secret, blinding));
+        }
+        (outputs, secrets)
+    }
+
+    /// The buyer unblinds its change, as given in an answer, checking each
+    /// signature's proof, and redeems it at the mint itself: what it was
+    /// worth.
+    async fn redeem_change(
+        w: &World,
+        keys: &ChangeKeys,
+        secrets: &[(String, cdk::nuts::SecretKey)],
+        given: &serde_json::Value,
+    ) -> u64 {
+        let signatures: Vec<cdk::nuts::BlindSignature> = serde_json::from_value(given["signatures"].clone()).unwrap();
+        assert_eq!(signatures.len(), secrets.len());
+        let proofs: Vec<cdk::nuts::Proof> = signatures
+            .iter()
+            .zip(secrets)
+            .map(|(signature, (secret, blinding))| {
+                let amount = u64::from(signature.amount);
+                let key = keys.keys[&amount];
+                let (blinded, _) = cdk::dhke::blind_message(secret.as_bytes(), Some(blinding.clone())).unwrap();
+                signature.verify_dleq(key, blinded).expect("the mint proves that its key signed it");
+                let c = cdk::dhke::unblind_message(&signature.c, blinding, &key).unwrap();
+                cdk::nuts::Proof::new(
+                    signature.amount,
+                    signature.keyset_id,
+                    cdk::secret::Secret::new(secret.clone()),
+                    c,
+                )
+            })
+            .collect();
+        let buyer = fips_exit_test_mint::wallet(&w.direct).await.unwrap();
+        buyer.receive_proofs(proofs, cdk::wallet::ReceiveOptions::default(), None, None).await.unwrap().to_u64()
+    }
+
+    impl World {
+        async fn buy_giving_change(
+            &self,
+            package: &str,
+            token: &str,
+            outputs: Vec<cdk::nuts::BlindedMessage>,
+        ) -> Result<Bought, Fault> {
+            let asked = Asked {
+                package: package.into(),
+                token: token.into(),
+                change: Some(AskedChange { outputs }),
+                ..Asked::default()
+            };
+            buy(&self.site, BUYER.parse().unwrap(), &asked, Instant::now() + Duration::from_secs(60)).await
+        }
+
+        /// What the mint takes for redeeming `token`.
+        async fn fee_of(&self, token: &str) -> u64 {
+            let (token, _) = wallet::parse(token).unwrap();
+            self.the_mint().look(&token).await.unwrap().fee
+        }
+    }
+
+    /// A token worth more than the price, with outputs for the rest: the
+    /// exit keeps the price, and the buyer gets the rest back, which it
+    /// unblinds and redeems itself. With and without a fee, which the buyer
+    /// pays as it does now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_token_worth_more_is_taken_and_the_rest_given_back() {
+        for fee_ppk in [0, 100] {
+            let w = world(fee_ppk, GIVE_UP).await;
+            let token = w.token(500).await;
+            let fee = w.fee_of(&token).await;
+            let keys = w.the_mint().change_keys(None).await.unwrap();
+            let change = 500 - fee - 64;
+            let (outputs, secrets) = change_outputs(&keys, &split(change));
+            let bought = w.buy_giving_change("small", &token, outputs).await.unwrap();
+            assert_eq!((bought.settled.paid_sat, bought.settled.fee_sat), (64, fee));
+            assert_eq!(w.holds().await, 64, "the exit has the price, and nothing more");
+            assert!(w.site.store.orders_open().unwrap().is_empty());
+            let given = change_given(&w.site, &bought.order).expect("the change is given");
+            let redeemed = redeem_change(&w, &keys, &secrets, &given).await;
+            let swapped_fee = if fee_ppk == 0 { 0 } else { (secrets.len() as u64 * fee_ppk).div_ceil(1000) };
+            assert_eq!(redeemed, change - swapped_fee, "worth the change, less the buyer's own swap's fee");
+            // The same token again is answered as the first time: the same
+            // change, of the same outputs.
+            let again = w.buy_giving_change("small", &token, Vec::new()).await.unwrap();
+            assert!(again.again);
+            assert_eq!(change_given(&w.site, &again.order), Some(given.clone()));
+        }
+    }
+
+    fn split(total: u64) -> Vec<u64> {
+        crate::wallet::split_for_tests(total)
+    }
+
+    /// Change that is not as the exit gives it is refused, and the token is
+    /// not touched: not the rest, not of the keyset the mint signs with,
+    /// too many outputs, one twice, or a token worth too much.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_that_is_not_right_is_refused_untouched() {
+        let w = world(0, GIVE_UP).await;
+        let token = w.token(500).await;
+        let keys = w.the_mint().change_keys(None).await.unwrap();
+        let refused = |outcome: Result<Bought, Fault>| match outcome {
+            Err(Fault::Change(why)) => why,
+            other => panic!("not refused for its change: {other:?}"),
+        };
+        let (short, _) = change_outputs(&keys, &split(400));
+        assert!(refused(w.buy_giving_change("small", &token, short).await).contains("add up to 400 sat"));
+        let mut other = keys.clone();
+        other.id = "00ffffffffffffff".parse().unwrap();
+        let (elsewhere, _) = change_outputs(&other, &split(436));
+        assert!(refused(w.buy_giving_change("small", &token, elsewhere).await).contains("keyset"));
+        let (mut twice, _) = change_outputs(&keys, &[4, 4]);
+        twice[1] = twice[0].clone();
+        let (rest, _) = change_outputs(&keys, &split(428));
+        twice.extend(rest);
+        assert!(refused(w.buy_giving_change("small", &token, twice).await).contains("twice"));
+        let (many, _) = change_outputs(&keys, &[1; 65]);
+        assert!(refused(w.buy_giving_change("small", &token, many).await).contains("at most 64"));
+        let (three, _) = change_outputs(&keys, &[3]);
+        assert!(refused(w.buy_giving_change("small", &token, three).await).contains("no amount"));
+        let big = w.token(641).await;
+        let (rest, _) = change_outputs(&keys, &split(577));
+        assert!(refused(w.buy_giving_change("small", &big, rest).await).contains("10 times"));
+        assert!(w.site.store.orders(10).unwrap().is_empty(), "no order was begun");
+        assert!(w.still_good(&token).await && w.still_good(&big).await, "both are untouched");
+    }
+
+    /// The mint's answer to the swap is lost: the mint is asked whether it
+    /// signed the exit's outputs and whether the token is spent, and the
+    /// change is given from what it signed. While the mint is away the
+    /// order stays open, and then it is the same.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_whose_answer_was_lost_is_found_again() {
+        let w = world(0, GIVE_UP).await;
+        let token = w.token(500).await;
+        let keys = w.the_mint().change_keys(None).await.unwrap();
+        let (outputs, secrets) = change_outputs(&keys, &split(436));
+        w.proxy.lose_swap_answers();
+        let bought = w.buy_giving_change("small", &token, outputs.clone()).await.unwrap();
+        assert_eq!(bought.settled.paid_sat, 64);
+        let given = change_given(&w.site, &bought.order).unwrap();
+        assert_eq!(redeem_change(&w, &keys, &secrets, &given).await, 436);
+        assert_eq!(w.holds().await, 64);
+        // Lost, and the mint away when it is asked.
+        w.proxy.pass();
+        let token = w.token(500).await;
+        let (outputs, secrets) = change_outputs(&keys, &split(436));
+        w.proxy.lose_a_swap_answer_and_go_away();
+        assert_eq!(w.buy_giving_change("small", &token, outputs).await, Err(Fault::NotYet));
+        assert_eq!(w.buy_giving_change("small", &token, Vec::new()).await, Err(Fault::NotYet));
+        w.proxy.pass();
+        assert_eq!(round(&w.site).await, 0);
+        let again = w.buy_giving_change("small", &token, Vec::new()).await.unwrap();
+        assert!(again.again && again.settled.paid_sat == 64);
+        let given = change_given(&w.site, &again.order).unwrap();
+        assert_eq!(redeem_change(&w, &keys, &secrets, &given).await, 436);
+        assert_eq!(w.holds().await, 128);
+    }
+
+    /// A swap the mint did not take, and a token spent elsewhere: nothing
+    /// is granted, the order is forgotten, nothing is given.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_of_a_token_not_taken_is_nothing() {
+        let w = world(0, Duration::ZERO).await;
+        let keys = w.the_mint().change_keys(None).await.unwrap();
+        let token = w.token(500).await;
+        w.proxy.refuse_swaps();
+        let (outputs, _) = change_outputs(&keys, &split(436));
+        assert_eq!(w.buy_giving_change("small", &token, outputs).await, Err(Fault::Again));
+        assert!(w.site.store.orders(10).unwrap().is_empty());
+        w.proxy.pass();
+        let token = w.token(500).await;
+        assert!(w.still_good(&token).await, "its sender redeems it, here");
+        let (outputs, _) = change_outputs(&keys, &split(436));
+        assert!(matches!(w.buy_giving_change("small", &token, outputs).await, Err(Fault::Refused(_))));
+        assert!(w.site.store.orders(10).unwrap().is_empty());
+        assert!(w.site.store.packages().unwrap().is_empty());
+        assert_eq!(w.holds().await, 0);
+    }
+
+    /// The change is given for a week after the order was paid, on the
+    /// order's page too, and then forgotten. The terms say that change is
+    /// given.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_is_given_for_a_week() {
+        let w = world(0, GIVE_UP).await;
+        let keys = w.the_mint().change_keys(None).await.unwrap();
+        let token = w.token(500).await;
+        let (outputs, _) = change_outputs(&keys, &split(436));
+        let bought = w.buy_giving_change("small", &token, outputs).await.unwrap();
+        let order = w.site.store.order(&bought.order).unwrap().unwrap();
+        assert!(crate::invoices::view(&w.site, &order).get("change").is_some());
+        assert_eq!(w.site.store.orders_forget_change(unix_now()).unwrap(), 0, "not a week old");
+        assert_eq!(w.site.store.orders_forget_change(unix_now() + CHANGE_KEPT + 1).unwrap(), 1);
+        assert_eq!(change_given(&w.site, &bought.order), None);
+        let order = w.site.store.order(&bought.order).unwrap().unwrap();
+        assert!(order.paid && crate::invoices::view(&w.site, &order).get("change").is_none());
+        let terms = crate::terms::terms(
+            &w.site.config,
+            &w.site.exit,
+            BUYER.parse().unwrap(),
+            None,
+            vec![crate::store::CASHU.to_string()],
+        );
+        assert_eq!(serde_json::to_value(&terms).unwrap()["change"], true);
+        let terms = crate::terms::terms(&w.site.config, &w.site.exit, BUYER.parse().unwrap(), None, Vec::new());
+        assert!(serde_json::to_value(&terms).unwrap().get("change").is_none());
+    }
+
+    /// Outputs the mint signed before, sent again with another token (a
+    /// wallet behind its counter): the mint refuses the swap, the exit's
+    /// own outputs are not signed and the token is not spent, so the order
+    /// is forgotten and the token is its sender's, not left open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_the_mint_signed_before_is_refused_and_the_token_left() {
+        let w = world(0, Duration::ZERO).await;
+        let keys = w.the_mint().change_keys(None).await.unwrap();
+        let (outputs, _) = change_outputs(&keys, &split(436));
+        w.buy_giving_change("small", &w.token(500).await, outputs.clone()).await.unwrap();
+        let token = w.token(500).await;
+        assert!(matches!(w.buy_giving_change("small", &token, outputs).await, Err(Fault::Refused(_))));
+        assert!(w.site.store.orders_open().unwrap().is_empty(), "not left open");
+        assert!(w.still_good(&token).await, "its sender has it");
+        assert_eq!(w.holds().await, 64);
+    }
+
+    /// What orders that gave change paid is found again from the seed
+    /// after the wallet's file was lost, once and not twice; and long after
+    /// their change was forgotten.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_change_orders_paid_is_found_again_from_the_seed() {
+        let w = world(0, GIVE_UP).await;
+        let keys = w.the_mint().change_keys(None).await.unwrap();
+        for _ in 0..2 {
+            let (outputs, _) = change_outputs(&keys, &split(436));
+            w.buy_giving_change("small", &w.token(500).await, outputs).await.unwrap();
+        }
+        w.site.store.orders_forget_change(unix_now() + CHANGE_KEPT + 1).unwrap();
+        // Nothing more is found where it is there already.
+        own_found_again(&w.site, w.the_mint()).await;
+        assert_eq!(w.holds().await, 128);
+        let lost = w.with_wallets(w.second_wallet("lost").await);
+        let mint = lost.desk.as_ref().unwrap().wallets.mints[0].clone();
+        assert_eq!(mint.balance().await.unwrap().0, 0);
+        own_found_again(&lost, &mint).await;
+        own_found_again(&lost, &mint).await;
+        assert_eq!(mint.balance().await.unwrap().0, 128);
+    }
+
+    /// At a mint that does not prove its signatures, no change is given:
+    /// the buyer could not check it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_change_where_the_mint_proves_nothing() {
+        let w = world(0, GIVE_UP).await;
+        let keys = w.the_mint().change_keys(None).await.unwrap();
+        w.the_mint().set_gives_change(false);
+        let token = w.token(500).await;
+        let (outputs, _) = change_outputs(&keys, &split(436));
+        match w.buy_giving_change("small", &token, outputs).await {
+            Err(Fault::Change(why)) => assert!(why.contains("NUT-12")),
+            other => panic!("{other:?}"),
+        }
+        assert!(w.still_good(&token).await);
     }
 }

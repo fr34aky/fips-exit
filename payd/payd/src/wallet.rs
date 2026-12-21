@@ -375,6 +375,13 @@ pub struct Mint {
     chain: std::sync::Mutex<Option<Chain>>,
     /// Whether it said that it pays BOLT12 offers (NUT-25).
     offers: AtomicBool,
+    /// Whether it said that it proves its signatures (NUT-12): change is
+    /// given only where it does, as the buyer checks its change by them.
+    proves: AtomicBool,
+    /// The wallet was counted again from its seed since this was last
+    /// asked: what orders that gave change paid is to be found again too,
+    /// as the seed's counter does not reach it.
+    recounted: AtomicBool,
     /// What the wallet held here when that was last asked, in sat; and the
     /// most it may hold (0: any amount), from where on nothing is sold.
     held: AtomicU64,
@@ -431,10 +438,12 @@ impl Mint {
             *self.lightning.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Lightning::of(&info);
             *self.chain.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Chain::of(&info);
             self.offers.store(pays_offers(&info), Ordering::Relaxed);
+            self.proves.store(info.nuts.nut12.supported, Ordering::Relaxed);
             if self.count_first.load(Ordering::Relaxed) || self.look_ahead.load(Ordering::Relaxed) {
                 let _turn = self.turn.lock().await;
                 if self.count_first.load(Ordering::Relaxed) || self.behind().await? {
                     let found = self.count_again().await?;
+                    self.recounted.store(true, Ordering::Relaxed);
                     eprintln!("fips-exit-payd: {}: the wallet's file was behind its seed's use: {found}", self.name);
                     if self.behind().await? {
                         return Err(
@@ -763,6 +772,22 @@ impl Mint {
     /// offers (NUT-25)?
     pub fn pays_offers(&self) -> bool {
         self.offers.load(Ordering::Relaxed)
+    }
+
+    /// Whether change is given at this mint: it proves its signatures.
+    pub fn gives_change(&self) -> bool {
+        self.proves.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn set_gives_change(&self, gives: bool) {
+        self.proves.store(gives, Ordering::Relaxed);
+    }
+
+    /// Whether the wallet was counted again from its seed since this was
+    /// last asked.
+    pub fn take_recounted(&self) -> bool {
+        self.recounted.swap(false, Ordering::Relaxed)
     }
 
     fn offers_paid_here(&self) -> Result<(), String> {
@@ -1094,8 +1119,18 @@ impl Mint {
 #[cfg(feature = "channels")]
 #[path = "wallet_channels.rs"]
 mod channels;
-#[cfg(feature = "channels")]
-pub use channels::NotSwapped;
+
+/// Swaps sent as they are, in every build.
+#[path = "wallet_swap.rs"]
+mod swap;
+pub use swap::NotSwapped;
+
+/// The exit's own outputs of an order that gives change.
+#[path = "wallet_change.rs"]
+mod change;
+#[cfg(test)]
+pub use change::split as split_for_tests;
+pub use change::{ChangeKeys, Own};
 
 /// The wallets, one for each accepted mint.
 pub struct Wallets {
@@ -1238,6 +1273,8 @@ impl Wallets {
                 lightning: std::sync::Mutex::new(lightning),
                 chain: std::sync::Mutex::new(chain),
                 offers: AtomicBool::new(remembered.as_ref().is_some_and(pays_offers)),
+                proves: AtomicBool::new(remembered.as_ref().is_some_and(|info| info.nuts.nut12.supported)),
+                recounted: AtomicBool::new(false),
                 held: AtomicU64::new(0),
                 cap: AtomicU64::new(0),
                 out: std::sync::Mutex::new(Vec::new()),

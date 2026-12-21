@@ -499,6 +499,12 @@ pub fn view(site: &Site, order: &Order) -> serde_json::Value {
     if let Some(tokens) = crate::tokens::shown(site, order) {
         said["tokens"] = tokens;
     }
+    // Where it gave change: the mint's signatures on it, for a while.
+    if order.paid
+        && let Some(change) = crate::orders::change_given(site, &order.id)
+    {
+        said["change"] = change;
+    }
     said
 }
 

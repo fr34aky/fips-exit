@@ -747,6 +747,7 @@ mod tests {
             receipt,
             value: 1,
             inputs: "",
+            change: None,
         };
         store.order_begin_with("o1", &new(&[1; 32]), std::slice::from_ref(&token), 1_000).unwrap();
         store.order_begin_with("o2", &new(&[2; 32]), std::slice::from_ref(&token), 5_000).unwrap();

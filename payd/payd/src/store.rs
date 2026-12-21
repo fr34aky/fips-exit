@@ -265,7 +265,28 @@ const SCHEMA: &[&str] = &[
         PRIMARY KEY (channel, paid_to)
     );
 ",
+    "
+    -- An order that gives change (docs/paying-offline.md): the keyset and
+    -- the buyer's blinded messages for its change, as JSON
+    -- ({\"keyset\", \"outputs\"}), written before the swap is sent; and
+    -- the mint's signatures on them once it is known that it signed, which
+    -- are given again for a while and then forgotten, with the messages.
+    ALTER TABLE orders ADD COLUMN change TEXT;
+    ALTER TABLE orders ADD COLUMN change_signed TEXT;
+",
 ];
+
+/// What an order's change (as [`Order::change`] keeps it) adds up to, in
+/// sat: 0 for an order that gives none.
+pub fn change_total(change: Option<&str>) -> u64 {
+    let Some(change) = change.and_then(|change| serde_json::from_str::<serde_json::Value>(change).ok()) else {
+        return 0;
+    };
+    change["outputs"]
+        .as_array()
+        .map(|outputs| outputs.iter().filter_map(|output| output["amount"].as_u64()).fold(0, u64::saturating_add))
+        .unwrap_or(0)
+}
 
 /// A token key as it is made and kept: of a period and a generation, for
 /// `sat`. Shown, it shows nothing of its secret.
@@ -360,6 +381,10 @@ pub struct Order {
     pub request: Option<String>,
     pub expires: u64,
     pub ended: u64,
+    /// For an order that gives change: the keyset and the buyer's blinded
+    /// messages, as JSON; and the mint's signatures on them, once known.
+    pub change: Option<String>,
+    pub change_signed: Option<String>,
 }
 
 /// Something that left the wallet, or was to.
@@ -440,6 +465,8 @@ pub struct NewOrder<'a> {
     pub receipt: &'a [u8; 32],
     pub value: u64,
     pub inputs: &'a str,
+    /// For an order that gives change: [`Order::change`].
+    pub change: Option<&'a str>,
 }
 
 /// An order begun: a new one, or the one there already is for that token.
@@ -953,7 +980,7 @@ impl Store {
 
     const ORDER: &str = "SELECT id, created, buyer, mint, offer, bytes, sat, days, target, receipt, value, outputs, \
                          paid, paid_sat, fee_sat, settled, package, inputs, method, quote, quote_key, request, \
-                         expires, ended FROM orders";
+                         expires, ended, change, change_signed FROM orders";
 
     fn order_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Order> {
         Ok(Order {
@@ -981,6 +1008,8 @@ impl Store {
             request: row.get(21)?,
             expires: as_u64(row.get(22)?),
             ended: as_u64(row.get(23)?),
+            change: row.get(24)?,
+            change_signed: row.get(25)?,
         })
     }
 
@@ -1020,8 +1049,9 @@ impl Store {
         }
         Store::tokens_in(&tx, id, tokens, now)?;
         tx.execute(
-            "INSERT INTO orders (id, created, buyer, mint, offer, bytes, sat, days, target, receipt, value, inputs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO orders (id, created, buyer, mint, offer, bytes, sat, days, target, receipt, value, inputs,
+                                 change)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id,
                 as_i64(now),
@@ -1034,7 +1064,8 @@ impl Store {
                 new.target,
                 new.receipt.as_slice(),
                 as_i64(new.value),
-                new.inputs
+                new.inputs,
+                new.change
             ],
         )?;
         tx.commit()?;
@@ -1194,6 +1225,37 @@ impl Store {
         let changed =
             self.db().execute("UPDATE orders SET outputs = ?2 WHERE id = ?1 AND paid = 0", params![id, outputs])?;
         if changed == 0 { Err(Refused::NoOrder) } else { Ok(()) }
+    }
+
+    /// Keep the mint's signatures on the change of order `id`, as JSON: the
+    /// mint signed them, whether or not the order is settled yet.
+    pub fn order_keep_change(&self, id: &str, signed: &str) -> Result<(), Refused> {
+        let changed = self.db().execute(
+            "UPDATE orders SET change_signed = ?2 WHERE id = ?1 AND change IS NOT NULL",
+            params![id, signed],
+        )?;
+        if changed == 0 { Err(Refused::NoOrder) } else { Ok(()) }
+    }
+
+    /// The paid orders at `mint` that gave change: what they paid is in
+    /// outputs of the exit's own, which follow from the seed and the order
+    /// and its keyset, kept for that when the change is forgotten.
+    pub fn orders_paid_giving_change(&self, mint: &str) -> Result<Vec<Order>, Refused> {
+        Ok(Store::orders_where(
+            &self.db(),
+            "WHERE paid = 1 AND change IS NOT NULL AND mint = ?1 ORDER BY created, id",
+            &[&mint],
+        )?)
+    }
+
+    /// Forget the change of the orders settled before `before`: the buyer
+    /// has had it, or will not ask any more. Its keyset is kept. How many.
+    pub fn orders_forget_change(&self, before: u64) -> Result<usize, Refused> {
+        Ok(self.db().execute(
+            "UPDATE orders SET change = json_object('keyset', json_extract(change, '$.keyset')), change_signed = NULL
+             WHERE change_signed IS NOT NULL AND paid = 1 AND settled > 0 AND settled < ?1",
+            params![as_i64(before)],
+        )?)
     }
 
     /// Forget order `id`, which came to nothing: its token was not taken.
@@ -1415,7 +1477,9 @@ impl Store {
                 (package, Some(key))
             }
         };
-        let fee_sat = order.value.saturating_sub(paid_sat);
+        // What the token was worth, less what arrived and what was given
+        // back as change, is what the mint took.
+        let fee_sat = order.value.saturating_sub(paid_sat).saturating_sub(change_total(order.change.as_deref()));
         tx.execute(
             "INSERT INTO credits (key, at, sat, mint, of_order, package, bytes, days) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -1818,6 +1882,7 @@ mod tests {
                 receipt,
                 value: 11,
                 inputs: "[]",
+                change: None,
             }
         }
         assert_eq!(store.order_begin("o1", &order(&[1; 32], None), NOW), Ok(Begun::New("o1".into())));

@@ -7,6 +7,17 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+Paying with no internet, phase 1, part one: orders that give change
+([Paying with no internet](docs/paying-offline.md)). The payment service
+takes a token worth more than a package's price, up to 10 times it, with
+blinded messages for the rest (`"change": {"outputs"}` in `POST
+/v1/orders`), sends the mint one swap of its own outputs for the price and
+the buyer's for the change, and answers with the mint's signatures on the
+change. A lost answer is found again as an order's is now; the change is
+given again for 7 days. The terms say `"change": true`. Nothing changes for
+a purchase without `change`. Channels, the mint keys relay and the client
+side follow.
+
 ## [0.18.0] - 2026-12-21
 
 How busy an exit is, among its own figures: phase 4d of the [reputation of

@@ -84,9 +84,12 @@ The exit checks, before anything goes to the mint:
 An order that fails a check is refused with the reason, and the token is
 left untouched, as now. Then the order is written down, with the outputs,
 before the swap is sent, so that a crash loses nothing (*State*). The
-exit's own outputs follow from the order, as a channel's follow from the
-channel, and are locked to its key. Once the swap is signed, the wallet
-takes them in, as it takes in what a channel pays (`take_in`).
+exit's own outputs follow from the wallet's seed and the order, as the
+wallet's own follow from its seed and a counter, so that what the mint
+signed of them is found again after a lost answer. Once the swap is
+signed, their proofs go into the wallet as they are: their secrets are the
+wallet's alone, and swapping them again would cost a second fee. (Built:
+`wallet_change.rs`.)
 
 The answer is the order's answer now (the package's key, and report tokens
 where they were asked for), and `change`: the mint's signatures, in the

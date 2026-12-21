@@ -79,9 +79,10 @@ impl Own {
     }
 }
 
-/// The amounts `total` is made of: powers of two, largest first.
+/// The amounts `total` is made of: powers of two, largest first, as a
+/// buyer makes its change (`fips_exit_proto::change`).
 pub fn split(total: u64) -> Vec<u64> {
-    (0..64).rev().map(|bit| 1u64 << bit).filter(|amount| total & amount != 0).collect()
+    fips_exit_proto::change::amounts(total)
 }
 
 impl Mint {

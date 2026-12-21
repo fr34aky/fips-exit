@@ -33,6 +33,8 @@
 //! for the price the exit's own terms name; and nothing it answers names a
 //! file or a command here.
 
+#[cfg(feature = "channels")]
+pub mod change;
 pub mod http;
 #[path = "../../payd/src/identity.rs"]
 pub mod identity;
@@ -96,7 +98,9 @@ const USAGE_TEXT: &str = "usage: fips-exit-pay <command> <exit's npub> ...
 
   terms   <exit>                     what the exit costs, and what this node has there
   buy     <exit> <package> <how>     buy a package, paid as <how> says:
-              --token-file <file>      with a Cashu token of a mint the exit takes (- for standard input)
+              --token-file <file>      with a Cashu token of a mint the exit takes (- for standard input);
+                                       one worth more comes back as change, where the exit gives it
+                                       (built with channels)
               --invoice                with a Lightning invoice, which is shown to be paid
               --onchain                with bitcoin on the chain, to an address that is shown
             --add                      add it to the package whose key is kept (or given), not a new one
@@ -983,6 +987,14 @@ impl Run {
         if !self.json() {
             say!(around, "{} for {price} sat, at {}", offer_shown(offer), self.exit.npub);
         }
+        // Change for what the token is worth beyond the price, where the
+        // exit gives it: kept before it is asked for.
+        #[cfg(feature = "channels")]
+        if let Some(token) = token.as_deref().filter(|_| terms["change"].as_bool() == Some(true))
+            && let Some(asked) = self.change_asked(around, token, price)?
+        {
+            order["change"] = asked;
+        }
         let plan = self.plan(around, &terms, price, token.as_deref(), &mut order)?;
         match token {
             Some(token) => {
@@ -990,6 +1002,103 @@ impl Run {
                 self.buy_with_token(around, &order, &plan, price)
             }
             None => self.buy_by_order(around, &order, price, &plan),
+        }
+    }
+
+    /// The change to ask for with `token`, at `price`, as the order carries
+    /// it: kept first, and the same as was asked with the same token
+    /// before. None where none is due or can be had, said where it could
+    /// have been; a stop where the token is too large to be taken at all.
+    #[cfg(feature = "channels")]
+    fn change_asked(&self, around: &mut Around, token: &str, price: u64) -> Result<Option<Value>, Stop> {
+        let npub = &self.exit.npub;
+        let again = self.kept.change_of(npub, &change::token_id(token));
+        let without = |around: &mut Around, why: &str| {
+            note!(around, "fips-exit-pay: no change is asked for: {why}");
+            Ok(None)
+        };
+        let asked = match &again {
+            // Sent before: what was asked then, whatever is passed on now.
+            Some(kept) => change::again(token, kept),
+            None => {
+                let mint = match payer::mint_of(token) {
+                    Ok(mint) => mint,
+                    Err(why) => return without(around, &why),
+                };
+                let all = match ask(&self.exit, "GET", "/v1/mints/keys", None, QUESTION) {
+                    Ok(answer) if answer.status == 200 => answer.body,
+                    Ok(answer) => return without(around, &refusal(&answer)),
+                    Err(failed) => return without(around, failed.said()),
+                };
+                match change::relayed(&all, &mint) {
+                    Ok(keyset) => change::asking(token, &keyset, price, now()),
+                    Err(why) => return without(around, &why),
+                }
+            }
+        };
+        let asked = match asked {
+            Ok(asked) => asked,
+            Err(change::Not::TooMuch(why)) => return Err(Stop::Failed(format!("{why}. The token is untouched"))),
+            Err(change::Not::Without(why)) if why.contains("no change is due") => return Ok(None),
+            Err(change::Not::Without(why)) => return without(around, &why),
+        };
+        if let Err(why) = self.kept.keep_change(npub, &asked.kept) {
+            return without(around, &format!("what unblinds it cannot be kept ({why})"));
+        }
+        if !self.json() && again.is_none() {
+            say!(around, "{} sat of the token are to come back as change", asked.sat);
+        }
+        Ok(Some(asked.change))
+    }
+
+    /// The change that came with `bought`, for the order that asked for it
+    /// with `token`: unblinded, and written as a token to a file of its
+    /// own, for a wallet.
+    #[cfg(feature = "channels")]
+    fn change_came(&self, around: &mut Around, token: &str, bought: &Value) {
+        let npub = &self.exit.npub;
+        let id = change::token_id(token);
+        let Some(kept) = self.kept.change_of(npub, &id) else {
+            return note!(around, "fips-exit-pay: change was asked for, and what unblinds it is not kept");
+        };
+        let Some(given) = bought.get("change").filter(|given| given.is_object()) else {
+            let why = match bought["again"].as_bool() {
+                Some(true) => "this token bought it before, without change",
+                _ => "the exit's answer carries none",
+            };
+            return note!(around, "fips-exit-pay: no change came back: {why}");
+        };
+        let made = change::unblind(&kept, given).and_then(|proofs| change::token_of(&kept, proofs));
+        let home = match made {
+            Ok(home) => home,
+            Err(why) => {
+                return note!(
+                    around,
+                    "fips-exit-pay: the change cannot be taken: {why}. Report it: the exit swapped the token"
+                );
+            }
+        };
+        let file = self.kept.keep_token(npub, &format!("change-{id}"), &home);
+        let sat = kept["sat"].as_u64().unwrap_or_default();
+        let mut entry = kept.clone();
+        entry["token_file"] = json!(file.as_ref().ok().map(|file| file.display().to_string()));
+        entry["home"] = json!(home);
+        let _ = self.kept.keep_change(npub, &entry);
+        if self.json() {
+            let file = file.as_ref().ok().map(|file| file.display().to_string());
+            return self.line(around, &json!({ "change": { "sat": sat, "token_file": file } }));
+        }
+        let mint = plain(kept["mint"].as_str().unwrap_or_default(), 200);
+        match file {
+            Ok(file) => {
+                say!(around, "{sat} sat came back as change, a token of {mint}:");
+                say!(around, "  {}", file.display());
+                say!(around, "  any Cashu wallet takes it; it asks the mint whether it is good");
+            }
+            Err(why) => {
+                say!(around, "{sat} sat came back as change, a token of {mint}, which is kept ({why}):");
+                say!(around, "  {home}");
+            }
         }
     }
 
@@ -1307,7 +1416,17 @@ impl Run {
         price: u64,
     ) -> Result<u8, Stop> {
         if self.json() {
-            self.line(around, bought);
+            let mut shown = bought.clone();
+            // The change is this node's alone, and is written down: not
+            // shown as the exit gave it.
+            if let Some(shown) = shown.as_object_mut() {
+                shown.remove("change");
+            }
+            self.line(around, &shown);
+        }
+        #[cfg(feature = "channels")]
+        if order.get("change").is_some() {
+            self.change_came(around, order["token"].as_str().unwrap_or_default(), bought);
         }
         let package = &bought["package"];
         let id = text(package, "id", 20);
@@ -2366,6 +2485,67 @@ mod tests {
         let (ended, _, err, asked) = against(&line, vec![ok(&terms_of(NPUB, "x")), unread], &state);
         assert!(ended == FAILED && asked.len() == 2 && err.contains("refused, with 413"), "{err}");
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A token worth more than the price, at an exit that gives change:
+    /// the change asked for is kept before it is sent, and what comes back
+    /// is a token any wallet takes.
+    #[cfg(feature = "channels")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_is_asked_for_and_comes_back_as_a_token() {
+        let url = fips_exit_test_mint::start("127.0.0.1:0".parse().unwrap(), 0).await.unwrap();
+        let token = fips_exit_test_mint::new_token(&url, 2000, false).await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            let state = scratch("change");
+            std::fs::create_dir_all(&state).unwrap();
+            let file = state.join("token");
+            std::fs::write(&file, &token).unwrap();
+            let line = format!("buy {NPUB} 1gb --token-file {}", file.display());
+            let mut terms = terms_of(NPUB, "x");
+            terms["change"] = json!(true);
+            let passed_on = change::tests::passed_on(&url);
+            // The first time: the keys are asked for, and the change is
+            // kept before the order goes out.
+            let bought = json!({ "order": ORDER, "paid_sat": 1500, "fee_sat": 0, "added": false, "again": true,
+                                 "package": { "id": PACKAGE }, "key": "ab".repeat(32) });
+            let (ended, out, err, asked) = against(&line, vec![ok(&terms), ok(&passed_on), ok(&bought)], &state);
+            assert_eq!(ended, DONE, "{err}");
+            assert!(asked[1].starts_with("GET /v1/mints/keys"), "{}", asked[1]);
+            let order: Value = serde_json::from_str(asked[2].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            let outputs = order["change"]["outputs"].as_array().unwrap();
+            let sum: u64 = outputs.iter().map(|output| output["amount"].as_u64().unwrap()).sum();
+            assert_eq!(sum, 500, "{order}");
+            assert!(out.contains("500 sat of the token are to come back as change"), "{out}");
+            assert!(err.contains("no change came back: this token bought it before"), "{err}");
+            // Again, with the answer the exit gives: the same outputs, not
+            // asked for again, and the change unblinded.
+            let kept = kept::Kept::at(Some(state.to_str().unwrap()), &|_| None);
+            let entry = kept.change_of(NPUB, &change::token_id(&token)).unwrap();
+            let signatures = change::tests::swapped(&url, &token, 1500, &order["change"]);
+            let given = json!({ "outputs": order["change"]["outputs"], "signatures": signatures });
+            let mut bought = bought;
+            bought["change"] = given;
+            let (ended, out, err, asked) = against(&line, vec![ok(&terms), ok(&bought)], &state);
+            assert_eq!(ended, DONE, "{err}");
+            let again: Value = serde_json::from_str(asked[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(again["change"], order["change"]);
+            assert!(out.contains("500 sat came back as change"), "{out}");
+            let home = kept.change_of(NPUB, &change::token_id(&token)).unwrap();
+            assert_eq!(home["seed"], entry["seed"]);
+            let written = std::fs::read_to_string(home["token_file"].as_str().unwrap()).unwrap();
+            assert_eq!(written.trim(), home["home"].as_str().unwrap());
+            // Any wallet takes it: the mint swaps it.
+            let mint = mint::Mint::at(&url).unwrap();
+            let proofs = <cashu::nuts::Token as std::str::FromStr>::from_str(written.trim())
+                .unwrap()
+                .proofs(&mint.keysets().unwrap())
+                .unwrap();
+            let id = proofs[0].keyset_id;
+            mint.swap(&cashu::nuts::SwapRequest::new(proofs, change::tests::anyones(id, 500))).unwrap();
+            let _ = std::fs::remove_dir_all(&state);
+        })
+        .await
+        .unwrap();
     }
 
     /// An exit whose key is known, as the tests' relays have its

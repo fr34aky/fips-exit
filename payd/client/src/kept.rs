@@ -59,6 +59,9 @@ const REPORTS: usize = 100;
 /// and is never dropped. And how many balances of one that is under way.
 #[cfg(feature = "channels")]
 const CHANNELS: usize = 8;
+/// How many purchases' change is kept: what unblinds it, and where it went.
+#[cfg(feature = "channels")]
+const CHANGE: usize = 32;
 #[cfg(feature = "channels")]
 const SIGNED: usize = 4096;
 
@@ -778,6 +781,24 @@ impl Kept {
                 });
                 kept["channels"] = Value::Array(over);
             }
+        })
+    }
+
+    /// What was kept of the change asked for with the token named `token`
+    /// (`change::token_id`) at `npub`.
+    pub fn change_of(&self, npub: &str, token: &str) -> Option<Value> {
+        self.read(npub)["change"].as_array()?.iter().find(|kept| kept["token"] == token).cloned()
+    }
+
+    /// Keep `entry` as what unblinds the change of its token at `npub`, in
+    /// the place of what was kept of the same token: before it is asked for.
+    pub fn keep_change(&self, npub: &str, entry: &Value) -> Result<PathBuf, String> {
+        self.change(npub, |kept| {
+            let mut all: Vec<Value> = kept["change"].as_array().cloned().unwrap_or_default();
+            all.retain(|kept| kept["token"] != entry["token"]);
+            all.push(entry.clone());
+            let from = all.len().saturating_sub(CHANGE);
+            kept["change"] = Value::Array(all.split_off(from));
         })
     }
 

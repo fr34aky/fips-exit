@@ -1897,7 +1897,7 @@ cli() { # netns, then what is asked: with a state directory of that node's own
   ip netns exec "$ns" "$pay" "$@" --connect "[$E]:5170" --state "$FIPS_EXIT_DIR/pay-$ns" 2>"$FIPS_EXIT_DIR/pay.err"
 }
 cli c3 terms $NPUB > "$FIPS_EXIT_DIR/pay.out" || fail "the terms from the command line: $(cat "$FIPS_EXIT_DIR/pay.err")"
-grep -q "price: 2000 sat for a GB" "$FIPS_EXIT_DIR/pay.out" && grep -Eq "^  tiny +30 kB +1 days +8 sat" "$FIPS_EXIT_DIR/pay.out" \
+grep -q "price: 2000 sat for a GB" "$FIPS_EXIT_DIR/pay.out" && grep -Eq "^  tiny +30 kB +1 day +8 sat" "$FIPS_EXIT_DIR/pay.out" \
   && grep -Eq "this node \($C3\): in package p[0-9a-f]{16}\$" "$FIPS_EXIT_DIR/pay.out" || fail "the terms from the command line: $(cat "$FIPS_EXIT_DIR/pay.out")"
 # A token buys a package of its own; its key is kept by the node that bought.
 token 8 > "$FIPS_EXIT_DIR/token"

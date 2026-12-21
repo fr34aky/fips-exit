@@ -15,7 +15,14 @@ blinded messages for the rest (`"change": {"outputs"}` in `POST
 the buyer's for the change, and answers with the mint's signatures on the
 change. A lost answer is found again as an order's is now; the change is
 given again for 7 days. The terms say `"change": true`. Nothing changes for
-a purchase without `change`. Channels, the mint keys relay and the client
+a purchase without `change`.
+
+Part two: channels funded with change, in a build that takes channels. A
+payer sends its channel's parameters, a token and outputs for its change
+(`"fund"` in `POST /v1/channel`) in place of what it locked; the exit swaps
+the token for the channel's funding and the change, and answers with the
+proofs of what is locked and the change. The payer then signs its first
+balance and pays as with any channel. The mint keys relay and the client
 side follow.
 
 ## [0.18.0] - 2026-12-21

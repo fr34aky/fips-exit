@@ -44,9 +44,15 @@ pub struct Channel {
     pub signatures: Option<String>,
     pub arrived: u64,
     pub ended: u64,
+    /// For a channel the exit funds from a token: the swap, and the mint's
+    /// signatures on the buyer's change.
+    pub fund: Option<String>,
+    pub change_signed: Option<String>,
 }
 
-/// What a channel is, as it is kept.
+/// What a channel is, as it is kept. [`FUNDING`]: the exit's swap that
+/// funds it is written down, and not known to be signed.
+pub const FUNDING: &str = "funding";
 pub const OPEN: &str = "open";
 pub const CLOSING: &str = "closing";
 pub const CLOSED: &str = "closed";
@@ -85,6 +91,9 @@ pub struct NewChannel<'a> {
     /// The payer's signature for a balance of nothing, where the channel
     /// is opened with that: what it can be closed with before it has paid.
     pub signature: Option<&'a str>,
+    /// [`OPEN`], or [`FUNDING`] with the swap that funds it.
+    pub state: &'a str,
+    pub fund: Option<&'a str>,
 }
 
 /// An update of a channel was taken: the channel after it, the package it
@@ -115,7 +124,8 @@ pub struct ChannelTest {
 
 impl Store {
     const CHANNEL: &'static str = "SELECT id, created, buyer, mint, params, funding, capacity, expiry, closes, balance, \
-        signature, bytes, target, package, state, asked, request, signed_by, signatures, arrived, ended FROM channels";
+        signature, bytes, target, package, state, asked, request, signed_by, signatures, arrived, ended, fund, \
+        change_signed FROM channels";
 
     fn channels_where(
         db: &Connection,
@@ -147,6 +157,8 @@ impl Store {
                     signatures: row.get(18)?,
                     arrived: as_u64(row.get(19)?),
                     ended: as_u64(row.get(20)?),
+                    fund: row.get(21)?,
+                    change_signed: row.get(22)?,
                 })
             })?
             .collect()
@@ -216,8 +228,8 @@ impl Store {
         }
         tx.execute(
             "INSERT OR IGNORE INTO channels
-                 (id, created, buyer, mint, params, funding, capacity, expiry, closes, target, signature)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 (id, created, buyer, mint, params, funding, capacity, expiry, closes, target, signature, state, fund)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 new.id,
                 as_i64(now),
@@ -229,11 +241,51 @@ impl Store {
                 as_i64(new.expiry),
                 as_i64(new.closes),
                 new.target,
-                new.signature
+                new.signature,
+                new.state,
+                new.fund
             ],
         )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Channel `id`, which was being funded, is: the proofs of what is
+    /// locked (`funding`) and the mint's signatures on the buyer's change
+    /// (`change_signed`), as JSON. It is open now, with nothing signed to
+    /// close it with yet. Whether it was being funded.
+    pub fn channel_funded(&self, id: &str, funding: &str, change_signed: &str) -> Result<bool, Refused> {
+        Ok(self.db().execute(
+            "UPDATE channels SET state = 'open', funding = ?2, change_signed = ?3 WHERE id = ?1 AND state = 'funding'",
+            params![id, funding, change_signed],
+        )? > 0)
+    }
+
+    /// Forget channel `id`, which was being funded and was not: nothing
+    /// is locked.
+    pub fn channel_unfunded(&self, id: &str) -> Result<(), Refused> {
+        self.db().execute("DELETE FROM channels WHERE id = ?1 AND state = 'funding'", params![id])?;
+        Ok(())
+    }
+
+    /// The payer's signature for a balance of nothing, on channel `id`
+    /// which has none: what it can be closed with before it has paid.
+    pub fn channel_first_signature(&self, id: &str, signature: &str) -> Result<(), Refused> {
+        self.db().execute(
+            "UPDATE channels SET signature = ?2 WHERE id = ?1 AND signature IS NULL AND balance = 0 AND state = 'open'",
+            params![id, signature],
+        )?;
+        Ok(())
+    }
+
+    /// Forget the swap and the change of the channels funded before
+    /// `before`: their payers have had it. How many.
+    pub fn channels_forget_change(&self, before: u64) -> Result<usize, Refused> {
+        Ok(self.db().execute(
+            "UPDATE channels SET fund = NULL, change_signed = NULL
+             WHERE fund IS NOT NULL AND state != 'funding' AND created < ?1",
+            params![as_i64(before)],
+        )?)
     }
 
     /// An update of channel `id` was checked: `balance` sat are the exit's

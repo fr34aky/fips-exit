@@ -474,6 +474,8 @@ async fn only_a_channel_this_exit_takes_is_opened() {
         closes: 0,
         target: None,
         signature: None,
+        state: crate::store::OPEN,
+        fund: None,
     };
     assert!(!w.site.store.channel_open(&new, FOR_ONE, IN_ALL, 0).unwrap());
     assert!(
@@ -772,4 +774,165 @@ fn a_request_for_a_channel_is_json_from_here() {
         status(route(&site, caller, &request("POST", &format!("/v1/channel/{id}")), true, b"")),
         StatusCode::METHOD_NOT_ALLOWED
     );
+}
+
+// ---- funded by the exit, from a token --------------------------------------
+
+/// A payer with ecash and no internet: it makes a channel's parameters and
+/// hands the exit a token and outputs for its change, and the exit funds
+/// the channel. What it would lock is not locked yet.
+struct Funder {
+    key: SecretKey,
+    channel: Channel,
+    keyset: Keyset,
+}
+
+impl Funder {
+    async fn new(w: &World, capacity: u64) -> Funder {
+        let keyset = w.the_mint().channel_keyset(None).await.unwrap();
+        let key = SecretKey::generate();
+        let now = unix_now();
+        let params = Params {
+            mint: w.mint.clone(),
+            unit: "sat".into(),
+            capacity,
+            funding: funding_for(&keyset, 0, capacity).unwrap(),
+            keyset: keyset.id,
+            fee_ppk: keyset.fee_ppk,
+            largest: 0,
+            sender: key.public_key(),
+            receiver: w.the_mint().channel_key().public_key(),
+            setup: now,
+            expiry: now + 6 * 3600,
+        };
+        let channel = Channel::between(params, keyset.clone(), &key).unwrap();
+        Funder { key, channel, keyset }
+    }
+
+    /// Ask the exit to fund it from `token`, with outputs for `change` sat
+    /// of change: the request, and what unblinds the change.
+    fn asking(&self, token: &str, change: u64) -> (Value, PreMintSecrets) {
+        let secrets = fresh(&self.keyset, change);
+        let asked = json!({
+            "params": self.channel.params().to_json(),
+            "fund": {"token": token, "change": {"outputs": secrets.blinded_messages()}},
+        });
+        (asked, secrets)
+    }
+
+    /// What it locks, as the exit's answer gives it, checked as a payee
+    /// checks what is locked: the payer signs by these.
+    fn locked(&self, view: &Value) -> Vec<Proof> {
+        let funding: Vec<Proof> = serde_json::from_value(view["funding"].clone()).unwrap();
+        self.channel.check_funding(&funding).unwrap();
+        funding
+    }
+
+    /// From here on, a payer like any other.
+    fn payer(self, w: &World, funding: Vec<Proof>) -> Payer {
+        let mint = HttpClient::new(MintUrl::from_str(&w.mint).unwrap(), None);
+        Payer { key: self.key, channel: self.channel, funding, keyset: self.keyset, mint }
+    }
+}
+
+/// The change a view gives, unblinded and redeemed at the mint: in sat.
+async fn redeem_change(w: &World, view: &Value, secrets: &PreMintSecrets, keyset: &Keyset) -> u64 {
+    let signatures: Vec<BlindSignature> = serde_json::from_value(view["change"]["signatures"].clone()).unwrap();
+    let keys = cdk::nuts::Keys::new(keyset.keys.iter().map(|(amount, key)| (Amount::from(*amount), *key)).collect());
+    let proofs = cdk::dhke::construct_proofs(signatures, secrets.rs(), secrets.secrets(), &keys).unwrap();
+    let buyer = fips_exit_test_mint::wallet(&w.direct).await.unwrap();
+    buyer.receive_proofs(proofs, cdk::wallet::ReceiveOptions::default(), None, None).await.unwrap().to_u64()
+}
+
+/// A channel funded by the exit from a token worth more than what it
+/// locks: the payer gets what is locked and its change, signs its first
+/// balance, pays, and the channel closes and pays the exit, as any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_funded_from_a_token_and_the_change_given_back() {
+    for fee_ppk in [0, 100] {
+        let w = world(fee_ppk).await;
+        tested(&w);
+        let funder = Funder::new(&w, 64).await;
+        let token = w.token(500).await;
+        let (parsed, _) = crate::wallet::parse(&token).unwrap();
+        let fee = w.the_mint().look(&parsed).await.unwrap().fee;
+        let change = 500 - fee - funder.channel.params().funding;
+        let (asked, secrets) = funder.asking(&token, change);
+        let view = post(&w.site, caller(), &asked).await.unwrap();
+        assert_eq!((view["state"].as_str(), view["balance"].as_u64()), (Some("open"), Some(0)));
+        let keyset = funder.keyset.clone();
+        let funding = funder.locked(&view);
+        assert_eq!(
+            redeem_change(&w, &view, &secrets, &keyset).await,
+            change - (fee_ppk * secrets.secrets().len() as u64).div_ceil(1000)
+        );
+        // Sent again: the same answer, nothing funded twice.
+        let again = post(&w.site, caller(), &asked).await.unwrap();
+        assert_eq!(again["funding"], view["funding"]);
+        assert_eq!(again["change"], view["change"]);
+        let payer = funder.payer(&w, funding);
+        // Its first balance, signed: what it can be closed with.
+        assert!(kept(&w, &payer).signature.is_none());
+        payer.opens(&w, 0).await.unwrap();
+        assert!(kept(&w, &payer).signature.is_some());
+        payer.pays(&w, 32).await.unwrap();
+        assert_eq!(kept(&w, &payer).balance, 32);
+        post(&w.site, caller(), &json!({"channel": payer.id(), "close": true})).await.unwrap();
+        through(&w).await;
+        assert_eq!(kept(&w, &payer).state, store::COLLECTED);
+    }
+}
+
+/// The answer to the funding swap is lost: the mint is asked what it
+/// signed, and the channel is funded from that. While the mint is away it
+/// is being funded, and nothing can be paid on it; then the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_whose_funding_answer_was_lost_is_funded_all_the_same() {
+    let w = world(0).await;
+    tested(&w);
+    let funder = Funder::new(&w, 64).await;
+    let change = 500 - funder.channel.params().funding;
+    let (asked, secrets) = funder.asking(&w.token(500).await, change);
+    w.proxy.lose_swap_answers();
+    let view = post(&w.site, caller(), &asked).await.unwrap();
+    assert_eq!(view["state"], "open");
+    assert_eq!(redeem_change(&w, &view, &secrets, &funder.keyset.clone()).await, change);
+    w.proxy.pass();
+    let funder = Funder::new(&w, 64).await;
+    let (asked, secrets) = funder.asking(&w.token(500).await, change);
+    w.proxy.lose_a_swap_answer_and_go_away();
+    assert_eq!(post(&w.site, caller(), &asked).await, Err(Fault::Order(orders::Fault::NotYet)));
+    let id = funder.channel.id().to_string();
+    assert_eq!(w.site.store.channel(&id).unwrap().unwrap().state, store::FUNDING);
+    let pay = json!({"channel": id, "balance": 0, "signature": "x"});
+    assert_eq!(post(&w.site, caller(), &pay).await, Err(Fault::Order(orders::Fault::NotYet)));
+    w.proxy.pass();
+    round(&w.site).await;
+    let view = post(&w.site, caller(), &asked).await.unwrap();
+    assert_eq!(view["state"], "open");
+    funder.locked(&view);
+    assert_eq!(redeem_change(&w, &view, &secrets, &funder.keyset.clone()).await, change);
+}
+
+/// A token spent elsewhere, or change that is not the rest: nothing is
+/// funded or kept, and the token is its sender's where it was untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_not_funded_from_a_token_that_is_not_right() {
+    let w = world(0).await;
+    tested(&w);
+    let funder = Funder::new(&w, 64).await;
+    let token = w.token(500).await;
+    let (asked, _) = funder.asking(&token, 7);
+    assert!(matches!(post(&w.site, caller(), &asked).await, Err(Fault::Order(orders::Fault::Change(_)))));
+    let big = w.token(funder.channel.params().funding * 10 + 1).await;
+    let (asked, _) = funder.asking(&big, funder.channel.params().funding * 9 + 1);
+    assert!(matches!(post(&w.site, caller(), &asked).await, Err(Fault::Order(orders::Fault::Change(_)))));
+    assert!(w.still_good(&token).await, "spent by its sender, here");
+    let (asked, _) = funder.asking(&token, 500 - funder.channel.params().funding);
+    assert!(matches!(post(&w.site, caller(), &asked).await, Err(Fault::Order(orders::Fault::Refused(_)))));
+    assert!(w.site.store.channels(10).unwrap().is_empty(), "nothing is kept");
+    // Not at a mint that does not prove its signatures.
+    w.the_mint().set_gives_change(false);
+    let (asked, _) = funder.asking(&w.token(500).await, 500 - funder.channel.params().funding);
+    assert!(matches!(post(&w.site, caller(), &asked).await, Err(Fault::NotTaken(_))));
 }

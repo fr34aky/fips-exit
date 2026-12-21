@@ -936,3 +936,65 @@ async fn a_channel_is_not_funded_from_a_token_that_is_not_right() {
     let (asked, _) = funder.asking(&w.token(500).await, 500 - funder.channel.params().funding);
     assert!(matches!(post(&w.site, caller(), &asked).await, Err(Fault::NotTaken(_))));
 }
+
+/// Two requests to fund the same channel at once: one token is sent to
+/// the mint, the other request is answered as one sent again, and its
+/// token is its sender's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_is_funded_once_from_two_requests_at_once() {
+    let w = world(0).await;
+    tested(&w);
+    let funder = Funder::new(&w, 64).await;
+    let change = 500 - funder.channel.params().funding;
+    let (one, _) = funder.asking(&w.token(500).await, change);
+    let two_token = w.token(500).await;
+    let (two, _) = funder.asking(&two_token, change);
+    let (first, second) = tokio::join!(post(&w.site, caller(), &one), post(&w.site, caller(), &two));
+    let funded = [&first, &second].iter().filter(|said| said.is_ok()).count();
+    assert!(funded >= 1, "{first:?} {second:?}");
+    let id = funder.channel.id().to_string();
+    assert_eq!(w.site.store.channel(&id).unwrap().unwrap().state, store::OPEN);
+    // Of the two tokens, one is spent: the other is its sender's.
+    let one_token = one["fund"]["token"].as_str().unwrap().to_string();
+    assert!(w.still_good(&one_token).await != w.still_good(&two_token).await);
+}
+
+/// A payer that had the funding outputs signed itself, and then asks the
+/// exit to fund the channel from a token: the channel is funded, by what
+/// the payer locked, and the token is untouched, with no change given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_its_payer_locked_itself_is_open_and_the_token_untouched() {
+    let w = world(0).await;
+    tested(&w);
+    let payer = Payer::locks(&w, 64).await;
+    let token = w.token(500).await;
+    let asked = json!({
+        "params": payer.channel.params().to_json(),
+        "fund": {"token": token, "change": {"outputs": fresh(&payer.keyset, 500 - payer.channel.params().funding).blinded_messages()}},
+    });
+    let view = post(&w.site, caller(), &asked).await.unwrap();
+    assert_eq!(view["state"], "open");
+    assert!(view.get("change").is_none());
+    let funding: Vec<Proof> = serde_json::from_value(view["funding"].clone()).unwrap();
+    assert_eq!(funding, payer.funding);
+    assert!(w.still_good(&token).await, "the token was not taken");
+    payer.opens(&w, 0).await.unwrap();
+    payer.pays(&w, 16).await.unwrap();
+    assert_eq!(kept(&w, &payer).balance, 16);
+}
+
+/// A channel that paid since the round looked at it is not ended as empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_paid_meanwhile_is_not_ended_as_empty() {
+    let w = world(0).await;
+    tested(&w);
+    let payer = Payer::locks(&w, 64).await;
+    payer.opens(&w, 0).await.unwrap();
+    payer.pays(&w, 16).await.unwrap();
+    assert!(!w.site.store.channel_end_empty(&payer.id(), unix_now()).unwrap());
+    assert_eq!(kept(&w, &payer).state, store::OPEN);
+    let other = Payer::locks(&w, 64).await;
+    other.opens(&w, 0).await.unwrap();
+    // Signed at nothing, and nobody asked: it ends.
+    assert!(w.site.store.channel_end_empty(&other.id(), unix_now()).unwrap());
+}

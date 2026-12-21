@@ -664,9 +664,22 @@ async fn fund(
         fund: Some(&fund),
     };
     // Written down before the swap is sent: whatever becomes of it, it is
-    // known what was under way.
-    if !site.store.channel_open(&new, FOR_ONE, IN_ALL, now)? {
-        return Err(Fault::TooMany);
+    // known what was under way. Another request for the same channel that
+    // got here first is the one whose token is sent: this one is answered
+    // as a request sent again.
+    match site.store.channel_begin(&new, FOR_ONE, IN_ALL, now)? {
+        store::Opened::New => {}
+        store::Opened::Full => return Err(Fault::TooMany),
+        store::Opened::There => {
+            let kept = site.store.channel(&id)?.ok_or(Fault::NoChannel)?;
+            if kept.buyer != caller {
+                return Err(Fault::NoChannel);
+            }
+            if kept.state == store::FUNDING {
+                return Err(Fault::Order(orders::Fault::NotYet));
+            }
+            return Ok(view(site, &kept, None));
+        }
     }
     let turn = mint.turn.lock().await;
     let inputs = match mint.proofs_of(&text).await {
@@ -682,12 +695,23 @@ async fn fund(
     messages.extend(outputs);
     let kept = site.store.channel(&id)?.ok_or(Fault::NoChannel)?;
     let outcome = match mint.swap_as_it_is(SwapRequest::new(inputs.collect(), messages)).await {
-        Ok(signatures) => funded(site, &channel, &kept, &signatures).await,
+        Ok(signatures) => {
+            let locked = channel.funding_messages().map_err(|e| Fault::Store(e.to_string()))?.len();
+            match (signatures.len() >= locked).then(|| signatures.split_at(locked)) {
+                Some((funding, change)) => funded(site, &mint, &channel, &kept, funding, Some(change)).await,
+                None => {
+                    said(&id, "THE MINT SIGNED FEWER OUTPUTS THAN ITS FUNDING SWAP ASKED: it is asked again");
+                    Err(Fault::Order(orders::Fault::NotYet))
+                }
+            }
+        }
         Err(e) => {
             said(&id, &format!("its funding swap is not signed ({e}): the mint is asked what became of it"));
             let refused = matches!(e, crate::wallet::NotSwapped::Refused(_));
             match funding_verdict(desk, &mint, &kept, refused).await {
-                Funding::Funded(signatures) => funded(site, &channel, &kept, &signatures).await,
+                Funding::Funded(funding, change) => {
+                    funded(site, &mint, &channel, &kept, &funding, change.as_deref()).await
+                }
                 Funding::Not(why) => {
                     site.store.channel_unfunded(&id)?;
                     Err(order(orders::Fault::Refused(why)))
@@ -714,9 +738,11 @@ async fn fund(
 
 /// What became of the swap that funds `kept`.
 enum Funding {
-    /// The mint signed it: its signatures, the funding's and then the
-    /// change's.
-    Funded(Vec<BlindSignature>),
+    /// The mint signed its funding: those signatures, and the change's if
+    /// it signed this request's change. (The funding outputs follow from
+    /// the channel, and its payer can have them signed itself: then the
+    /// channel is funded, and the token was not taken.)
+    Funded(Vec<BlindSignature>, Option<Vec<BlindSignature>>),
     /// It did not take it, and will not: why.
     Not(String),
     Open,
@@ -749,12 +775,10 @@ async fn funding_verdict(desk: &Desk, mint: &Mint, kept: &store::Channel, refuse
             crate::wallet::Inputs::Unspent => Funding::Open,
         };
     }
-    match (signed.into_iter().collect::<Option<Vec<_>>>(), mint.signed_for(&theirs).await) {
-        (Some(mut signatures), Ok(Some(theirs))) => {
-            signatures.extend(theirs);
-            Funding::Funded(signatures)
-        }
-        _ => Funding::Open,
+    let Some(funding) = signed.into_iter().collect::<Option<Vec<_>>>() else { return Funding::Open };
+    match mint.signed_for(&theirs).await {
+        Ok(change) => Funding::Funded(funding, change),
+        Err(_) => Funding::Open,
     }
 }
 
@@ -770,20 +794,19 @@ async fn channel_of(mint: &Mint, kept: &store::Channel) -> Result<Channel, Strin
     Ok(channel)
 }
 
-/// The mint signed the swap that funds `kept`: `signatures` are on its
-/// funding outputs and then on the payer's change. The proofs of what is
-/// locked and the change are kept, and the channel is open.
+/// The mint signed the funding of `kept`: `funding` are its signatures on
+/// the funding outputs, and `change` on the payer's change, where it signed
+/// that. The proofs of what is locked and the change are kept, and the
+/// channel is open. Not if what is locked is spent: then it is no channel.
+/// The caller holds the mint's turn.
 async fn funded(
     site: &Site,
+    mint: &Mint,
     channel: &Channel,
     kept: &store::Channel,
-    signatures: &[BlindSignature],
+    funding: &[BlindSignature],
+    change: Option<&[BlindSignature]>,
 ) -> Result<(), Fault> {
-    let outputs = channel.funding_messages().map_err(|e| Fault::Store(e.to_string()))?.len();
-    let Some((funding, change)) = (signatures.len() >= outputs).then(|| signatures.split_at(outputs)) else {
-        said(&kept.id, "THE MINT SIGNED FEWER OUTPUTS THAN ITS FUNDING SWAP ASKED: it is asked again");
-        return Err(Fault::Order(orders::Fault::NotYet));
-    };
     let proofs = match channel.funded(funding) {
         Ok(proofs) => proofs,
         Err(e) => {
@@ -791,9 +814,24 @@ async fn funded(
             return Err(Fault::Order(orders::Fault::NotYet));
         }
     };
+    // Nobody can have spent it without this exit's signature; but a store
+    // that was lost and a seed that was kept would not know what was
+    // signed before, as when a channel is opened.
+    match mint.spent(&proofs).await {
+        Ok(0) => {}
+        Ok(_) => {
+            site.store.channel_unfunded(&kept.id)?;
+            said(&kept.id, "what it locks is spent at the mint: not opened, and forgotten");
+            return Err(Fault::Wrong("What is locked is spent at the mint".into()));
+        }
+        Err(_) => return Err(Fault::Order(orders::Fault::NotYet)),
+    }
     let funding = serde_json::to_string(&proofs).map_err(|e| Fault::Store(e.to_string()))?;
-    let change = serde_json::to_string(change).map_err(|e| Fault::Store(e.to_string()))?;
-    site.store.channel_funded(&kept.id, &funding, &change)?;
+    let change = match change {
+        Some(change) => Some(serde_json::to_string(change).map_err(|e| Fault::Store(e.to_string()))?),
+        None => None,
+    };
+    site.store.channel_funded(&kept.id, &funding, change.as_deref(), closes(unix_now(), kept.expiry))?;
     site.changed.notify_one();
     Ok(())
 }
@@ -802,9 +840,9 @@ async fn funded(
 /// the mint says. The caller holds the mint's turn.
 async fn funding_settled(site: &Site, desk: &Desk, mint: &Mint, kept: &store::Channel) -> Result<(), Fault> {
     match funding_verdict(desk, mint, kept, false).await {
-        Funding::Funded(signatures) => {
+        Funding::Funded(funding, change) => {
             let channel = channel_of(mint, kept).await.map_err(Fault::Store)?;
-            funded(site, &channel, kept, &signatures).await
+            funded(site, mint, &channel, kept, &funding, change.as_deref()).await
         }
         Funding::Not(why) => {
             site.store.channel_unfunded(&kept.id)?;
@@ -882,6 +920,13 @@ async fn paid(
     if balance == 0 && kept.signature.is_none() {
         let mint = desk.wallets.named(&kept.mint).ok_or(Fault::NotOffered)?;
         let known = known(desk, mint, kept).await.map_err(|e| Fault::Store(e.to_string()))?;
+        {
+            let mut last = known.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.elapsed() < APART {
+                return Err(Fault::Busy);
+            }
+            *last = Instant::now();
+        }
         known
             .channel
             .verify(&known.funding, 0, signature)
@@ -1214,15 +1259,23 @@ pub async fn round(site: &Site) -> usize {
             store::OPEN if !due(kept, now) => continue,
             // Nothing signed to close it with: it paid nothing, and its
             // payer takes everything back after the expiry.
+            // Ended only if that is still so: a payment may have been taken
+            // since `live` was read.
             store::OPEN if kept.signature.is_none() => {
-                site.store.channel_end(&kept.id, store::EMPTY, now).map(|()| true).map_err(|e| e.to_string())
+                site.store.channel_end_empty(&kept.id, now).map(|_| true).map_err(|e| e.to_string())
             }
             // It paid nothing and nobody asked for it to be closed: left
             // to expire, which costs the mint and this exit nothing.
             store::OPEN if kept.balance == 0 && !kept.asked => {
-                site.store.channel_end(&kept.id, store::EMPTY, now).map(|()| true).map_err(|e| e.to_string())
+                site.store.channel_end_empty(&kept.id, now).map(|_| true).map_err(|e| e.to_string())
             }
             store::OPEN => close(site, desk, mint, kept).await,
+            // Not known to be funded long after its payer could take back
+            // anything that was: given up.
+            store::FUNDING if now > kept.expiry + LATE => {
+                said(&kept.id, "its funding was never found to be signed, and it has expired: given up");
+                site.store.channel_end(&kept.id, store::EMPTY, now).map(|()| true).map_err(|e| e.to_string())
+            }
             store::FUNDING => {
                 let _turn = mint.turn.lock().await;
                 match funding_settled(site, desk, mint, kept).await {

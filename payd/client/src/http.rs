@@ -162,11 +162,21 @@ pub mod testing {
     /// A service that answers each connection with the next of `answers`,
     /// whatever is asked, and says what it was asked.
     pub fn service(answers: Vec<Vec<u8>>) -> (Exit, std::thread::JoinHandle<Vec<String>>) {
+        let count = answers.len();
+        let mut answers = answers.into_iter();
+        service_by(count, move |_| answers.next().unwrap())
+    }
+
+    /// The same, `count` times, with what `answer` makes of each request.
+    pub fn service_by(
+        count: usize,
+        mut answer: impl FnMut(&str) -> Vec<u8> + Send + 'static,
+    ) -> (Exit, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("[::1]:0").unwrap();
         let exit = Exit { npub: "npub1x".into(), host: "npub1x.fips:5170".into(), at: listener.local_addr().unwrap() };
         let served = std::thread::spawn(move || {
             let mut asked = Vec::new();
-            for answer in answers {
+            for _ in 0..count {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = Vec::new();
                 let mut some = [0u8; 4096];
@@ -188,8 +198,9 @@ pub mod testing {
                         break;
                     }
                 }
-                asked.push(String::from_utf8_lossy(&request).to_string());
-                let _ = stream.write_all(&answer);
+                let request = String::from_utf8_lossy(&request).to_string();
+                let _ = stream.write_all(&answer(&request));
+                asked.push(request);
             }
             asked
         });

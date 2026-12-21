@@ -251,8 +251,9 @@ question (*Open questions*).
    `fips-exit-proto`, with vectors. `fips-exit-pay buy` and its channels
    with `change` where the exit offers it. (Built: the rules in
    `fips_exit_proto::change`, held to `vectors/change.json`; `fips-exit-pay
-   buy` in a build with channels, `client/src/change.rs`. A channel opened
-   with `fund` is still to come: `channel open` locks at the mint itself.)
+   buy` in a build with channels, `client/src/change.rs`; `channel open`
+   has the exit lock the channel with `fund` where it gives change,
+   `client/src/payer.rs`, `plan_by_exit` and `funded`.)
 2. fips2go: the wallet makes change outputs and pays offline, and gets its
    change back from the mint when it is online.
 3. fips2go as an exit, on its local network only, using the same code.

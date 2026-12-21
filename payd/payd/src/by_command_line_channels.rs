@@ -233,6 +233,9 @@ async fn a_channel_at_a_mint_that_takes_fees_from_the_command_line() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_of_the_mint_that_is_lost_loses_no_channel() {
     let shop = shop(0).await;
+    // Locked at the mint by the payer: where the mint gives no change,
+    // the exit does not lock channels.
+    shop.w.the_mint().set_gives_change(false);
     let token = shop.token_file(100, "token").await;
     let open = format!("channel open --token-file {}", token.display());
     // The swap that locks is done, and its answer never comes: not known,
@@ -281,6 +284,9 @@ async fn an_answer_of_the_mint_that_is_lost_loses_no_channel() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_channel_the_exit_does_not_take_is_not_lost() {
     let shop = shop(0).await;
+    // Locked at the mint by the payer: where the mint gives no change,
+    // the exit does not lock channels.
+    shop.w.the_mint().set_gives_change(false);
     // The exit takes no more than two channels of one payer: the third is
     // locked at the mint, and refused.
     for n in 0..2 {
@@ -463,4 +469,47 @@ async fn a_channel_signs_no_more_for_its_tokens_than_it_paid() {
     assert_eq!(shop.site.store.channel_tokens_through(&id).unwrap(), 150);
     let kept = shop.kept_channel();
     assert_eq!((&kept["balance"], kept["signed"].as_array().unwrap().last()), (&250.into(), Some(&250.into())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_the_exit_locks_from_the_command_line() {
+    let shop = shop(0).await;
+    let token = shop.token_file(300, "token").await;
+    let (ended, out, err) = shop.run(&format!("channel open --sat 100 --token-file {}", token.display()), "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+    assert!(out.contains("locked at the mint by the exit") && out.contains("paid: 0 of 100 sat"), "{out}");
+    let kept = shop.kept_channel();
+    assert_eq!((&kept["by_exit"], &kept["over"]), (&true.into(), &200.into()), "{kept}");
+    let id = kept["channel"].as_str().unwrap().to_string();
+    let (ended, out, err) = shop.run("channel pay 25", "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+    let (ended, out, err) = shop.run("channel close", "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+    assert!(out.contains("the exit closed it at 25 of 100 sat"), "{out}");
+    // What was not paid comes home, the change with it.
+    assert_eq!(shop.home().0, 275);
+    shop.channel_in(&id, "collected").await;
+}
+
+/// The mint's answer to the exit's swap is lost: the exit finds what became
+/// of it, and the channel is locked, or the same again finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_the_exit_locks_while_the_mint_loses_its_answer() {
+    let shop = shop(0).await;
+    let token = shop.token_file(300, "token").await;
+    let open = format!("channel open --sat 100 --token-file {}", token.display());
+    shop.w.proxy.lose_swap_answers();
+    let (ended, out, err) = shop.run(&open, "").await;
+    shop.w.proxy.pass();
+    if ended != DONE {
+        assert_eq!(ended, WAITING, "{out}{err}");
+        assert_eq!(shop.kept_channel()["state"], "locking");
+        let (ended, out, err) = shop.run(&open, "").await;
+        assert_eq!(ended, DONE, "{out}{err}");
+    }
+    let kept = shop.kept_channel();
+    assert_eq!((&kept["state"], &kept["by_exit"]), (&"open".into(), &true.into()), "{kept}");
+    let (ended, out, err) = shop.run("channel close", "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+    assert_eq!(shop.home().0, 300);
 }

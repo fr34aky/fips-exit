@@ -285,7 +285,14 @@ fips-exit-pay channel npub1… close                     # end it: what is left 
 
 - **`open` locks a token at its mint** so that the exit and this node can
   spend it only together until the channel expires, and offers the
-  channel to the exit. The token is of a mint the exit takes channels at
+  channel to the exit. Where the exit gives change (`"change": true` in
+  its terms), the exit locks it: this node sends the token with outputs
+  for what the channel does not lock, and the exit swaps it at the mint,
+  in the keyset it passes on (`GET /v1/mints/keys`). This node checks what
+  is locked and the change by the mint's DLEQ proofs, and asks no mint
+  ([Paying with no internet](paying-offline.md)). Where the exit gives no
+  change, or for a token worth more than 10 times what the channel locks,
+  this node locks it at the mint itself. The token is of a mint the exit takes channels at
   (`terms` says which). The channel can pay what the token is worth less
   the mint's fees, or `--sat <n>` at the most; it lasts 24 hours, or
   `--hours <n>`. The exit closes a channel at half its life, twelve hours
@@ -318,8 +325,10 @@ fips-exit-pay channel npub1… close                     # end it: what is left 
   anything is sent, and everything that is not kept follows from the key:
   when an answer of the mint's is lost, the same command again asks the
   mint what it signed and goes on from there.
-- **The mint is asked from this node's own address**, over the internet
-  and over HTTPS, not over the mesh: it sees where a payer is, as it sees
+- **The mint is asked from this node's own address** (to lock a channel
+  the exit does not lock, to close one, and to find what an answer that
+  was lost would have said), over the internet and over HTTPS, not over
+  the mesh: it sees where a payer is, as it sees
   any wallet. (A mint on this machine may be asked over plain HTTP: that
   is for the tests.)
 - **What can be lost:** what was paid ahead and not used, if the exit

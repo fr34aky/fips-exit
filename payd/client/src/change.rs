@@ -23,8 +23,6 @@ use fips_exit_proto::change::{NoChange, amounts, due, fee};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::mint::name;
-
 /// What a purchase that asks for change sends, and keeps to unblind what
 /// comes back.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,12 +49,19 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// The mint `token` is of, as a mint's URL is compared.
+pub fn mint_of(token: &str) -> Result<MintUrl, String> {
+    let read = Token::from_str(token).map_err(|_| "the token is not one this program reads")?;
+    read.mint_url().map_err(|_| "the token names no one mint".into())
+}
+
 /// The keyset `mint` signs sat with, of what the exit passed on (`all`):
-/// taken only if its id is of its keys.
-pub fn relayed(all: &Value, mint: &str) -> Result<KeySet, String> {
+/// taken only if its id is of its keys. The mint is found as the exit
+/// finds it, by its URL as one is compared, however it is written.
+pub fn relayed(all: &Value, mint: &MintUrl) -> Result<KeySet, String> {
     let at = all
         .as_object()
-        .and_then(|all| all.iter().find(|(url, _)| name(url).ok().as_deref() == Some(mint)))
+        .and_then(|all| all.iter().find(|(url, _)| MintUrl::from_str(url).ok().as_ref() == Some(mint)))
         .map(|(_, keyset)| keyset.clone())
         .ok_or("the exit gives no change at the token's mint")?;
     let keyset: KeySet =
@@ -100,7 +105,8 @@ pub fn asking(token: &str, keyset: &KeySet, price: u64, now: u64) -> Result<Aski
     let without = |why: &str| Not::Without(why.to_string());
     let read = Token::from_str(token).map_err(|_| without("the token is not one this program reads"))?;
     let mint = read.mint_url().map(|url| url.to_string()).map_err(|_| without("the token names no one mint"))?;
-    if read.unit() != Some(CurrencyUnit::Sat) {
+    // A token that names no unit is of sat, as the exit takes it.
+    if read.unit().unwrap_or_default() != CurrencyUnit::Sat {
         return Err(without("the token is not in sat"));
     }
     // Its fee is known here only for proofs of the keyset passed on: the
@@ -112,9 +118,14 @@ pub fn asking(token: &str, keyset: &KeySet, price: u64, now: u64) -> Result<Aski
         input_fee_ppk: keyset.input_fee_ppk,
         final_expiry: keyset.final_expiry,
     };
-    let proofs = read.proofs(&[info]).map_err(|_| {
-        without("the token is of an older keyset of its mint, whose fee is not known here: no change is asked for")
-    })?;
+    let older =
+        || without("the token is of an older keyset of its mint, whose fee is not known here: no change is asked for");
+    let proofs = read.proofs(&[info]).map_err(|_| older())?;
+    // A short id of version 0 is taken for any keyset of it: each proof is
+    // to be of this one, or its fee is not this one's.
+    if proofs.iter().any(|proof| proof.keyset_id != keyset.id) {
+        return Err(older());
+    }
     let value = proofs.iter().map(|proof| proof.amount.to_u64()).fold(0, u64::saturating_add);
     let fee = fee(proofs.iter().map(|_| keyset.input_fee_ppk));
     let sat = match due(value, fee, price) {
@@ -135,7 +146,7 @@ pub fn asking(token: &str, keyset: &KeySet, price: u64, now: u64) -> Result<Aski
         keyset.keys.iter().map(|(amount, key)| (amount.to_string(), json!(key.to_hex()))).collect();
     let kept = json!({
         "token": token_id(token),
-        "mint": name(&mint).unwrap_or(mint),
+        "mint": mint,
         "seed": seed,
         "keyset": { "id": keyset.id.to_string(), "keys": keys },
         "sat": sat,
@@ -263,7 +274,7 @@ pub(crate) mod tests {
             tokio::task::spawn_blocking(move || {
                 let url = url2;
                 let all = passed_on(&url);
-                let keyset = relayed(&all, &name(&url).unwrap()).unwrap();
+                let keyset = relayed(&all, &mint_of(&token).unwrap()).unwrap();
                 let asked = asking(&token, &keyset, 50, 1).unwrap();
                 let inputs =
                     Token::from_str(&token).unwrap().proofs(&Mint::at(&url).unwrap().keysets().unwrap()).unwrap();
@@ -300,9 +311,18 @@ pub(crate) mod tests {
         let url = fips_exit_test_mint::start("127.0.0.1:0".parse().unwrap(), 0).await.unwrap();
         let token = fips_exit_test_mint::new_token(&url, 1024, false).await.unwrap();
         tokio::task::spawn_blocking(move || {
-            let mint = name(&url).unwrap();
+            let mint = mint_of(&token).unwrap();
             let mut all = passed_on(&url);
             let keyset = relayed(&all, &mint).unwrap();
+            // The exit's name for the mint, written otherwise: the same mint.
+            let (at, keys) = all.as_object().unwrap().iter().next().unwrap();
+            let shouted = json!({ at.replace("http://", "HTTP://").trim_end_matches('/'): keys });
+            assert_eq!(relayed(&shouted, &mint).unwrap().id, keyset.id);
+            // Proofs of another keyset than the one passed on: its fee is
+            // not this one's, and no change is asked for.
+            let mut other_keyset = keyset.clone();
+            other_keyset.id = Id::from_str("00ffffffffffffff").unwrap();
+            assert!(matches!(asking(&token, &other_keyset, 103, 1), Err(Not::Without(_))));
             assert!(matches!(asking(&token, &keyset, 100, 1), Err(Not::TooMuch(_))));
             assert!(matches!(asking(&token, &keyset, 1024, 1), Err(Not::Without(_))));
             assert!(matches!(asking(&token, &keyset, 2000, 1), Err(Not::Without(_))));

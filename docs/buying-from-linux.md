@@ -362,7 +362,10 @@ any Cashu wallet takes.
   file of what is kept for the exit, with the token it came home as.
   Whoever reads that file has them. The same command again, with the same
   token, sends the same outputs and unblinds the answer the exit gives
-  again (for 7 days).
+  again (for 7 days), whatever the terms say by then. What is kept of
+  change still to come is never dropped; where the exit turned the order
+  away and nothing can have been swapped, it is let go, and the same
+  token asks anew.
 - **No change is asked for** where the token is of an older keyset of its
   mint than the one the exit passes on (its fee is not known here), or
   where the exit gives none at the token's mint: the purchase is then as

@@ -790,15 +790,78 @@ impl Kept {
         self.read(npub)["change"].as_array()?.iter().find(|kept| kept["token"] == token).cloned()
     }
 
-    /// Keep `entry` as what unblinds the change of its token at `npub`, in
-    /// the place of what was kept of the same token: before it is asked for.
-    pub fn keep_change(&self, npub: &str, entry: &Value) -> Result<PathBuf, String> {
+    /// Keep `entry` as what unblinds the change of its token at `npub`,
+    /// before it is asked for; unless something is kept of the same token
+    /// already, by another run: that is what is asked for, and given back.
+    /// Of the rest, the oldest whose change came home as a file are let go
+    /// beyond [`CHANGE`]: never one whose change is still to come.
+    pub fn adopt_change(&self, npub: &str, entry: &Value) -> Result<Value, String> {
+        let mut adopted = entry.clone();
         self.change(npub, |kept| {
             let mut all: Vec<Value> = kept["change"].as_array().cloned().unwrap_or_default();
-            all.retain(|kept| kept["token"] != entry["token"]);
-            all.push(entry.clone());
-            let from = all.len().saturating_sub(CHANGE);
-            kept["change"] = Value::Array(all.split_off(from));
+            match all.iter().find(|kept| kept["token"] == entry["token"]) {
+                Some(before) => adopted = before.clone(),
+                None => all.push(entry.clone()),
+            }
+            while all.len() > CHANGE {
+                let Some(oldest) = all.iter().position(|kept| kept["token_file"].is_string()) else { break };
+                all.remove(oldest);
+            }
+            kept["change"] = Value::Array(all);
+        })?;
+        Ok(adopted)
+    }
+
+    /// Change `f` the change kept of the token `token` at `npub`, where it
+    /// is the one of `seed`.
+    fn change_entry(
+        &self,
+        npub: &str,
+        token: &str,
+        seed: Option<&Value>,
+        f: impl FnOnce(&mut Vec<Value>, usize),
+    ) -> Result<PathBuf, String> {
+        self.change(npub, |kept| {
+            let mut all: Vec<Value> = kept["change"].as_array().cloned().unwrap_or_default();
+            if let Some(at) =
+                all.iter().position(|kept| kept["token"] == token && seed.is_none_or(|seed| kept["seed"] == *seed))
+            {
+                f(&mut all, at);
+            }
+            kept["change"] = Value::Array(all);
+        })
+    }
+
+    /// That the change of `token` may have been swapped for: never let go
+    /// unless it came home.
+    pub fn change_touched(&self, npub: &str, token: &str) -> Result<PathBuf, String> {
+        self.change_entry(npub, token, None, |all, at| all[at]["touched"] = Value::Bool(true))
+    }
+
+    /// Let go of the change of `token` that the exit turned away untouched:
+    /// unless anything may have been swapped for it.
+    pub fn forget_change(&self, npub: &str, token: &str) -> Result<PathBuf, String> {
+        self.change_entry(npub, token, None, |all, at| {
+            if all[at]["touched"] != Value::Bool(true) && all[at]["home"].is_null() {
+                all.remove(at);
+            }
+        })
+    }
+
+    /// That the change of `token`, of `seed`, came home as `home`, written
+    /// to `file` where it could be.
+    pub fn change_home(
+        &self,
+        npub: &str,
+        token: &str,
+        seed: &Value,
+        home: &str,
+        file: Option<String>,
+    ) -> Result<PathBuf, String> {
+        self.change_entry(npub, token, Some(seed), |all, at| {
+            all[at]["touched"] = Value::Bool(true);
+            all[at]["home"] = Value::String(home.to_string());
+            all[at]["token_file"] = file.map_or(Value::Null, Value::String);
         })
     }
 
@@ -832,6 +895,43 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Change is kept once for a token, whichever run keeps it first; is let
+    /// go only where nothing may have been swapped for it; and is never
+    /// dropped for room before it came home.
+    #[cfg(feature = "channels")]
+    #[test]
+    fn change_still_to_come_is_never_let_go() {
+        let dir = std::env::temp_dir().join(format!("kept-change-{}", std::process::id()));
+        let kept = Kept { dir: Some(dir.clone()) };
+        let entry = |token: usize, seed: &str| json!({ "token": format!("t{token}"), "seed": seed, "sat": 1 });
+        assert_eq!(kept.adopt_change("npub1x", &entry(0, "a")).unwrap(), entry(0, "a"));
+        // Another run, with another seed: the first is the one asked for.
+        assert_eq!(kept.adopt_change("npub1x", &entry(0, "b")).unwrap(), entry(0, "a"));
+        // Touched: not let go when turned away.
+        kept.change_touched("npub1x", "t0").unwrap();
+        kept.forget_change("npub1x", "t0").unwrap();
+        assert!(kept.change_of("npub1x", "t0").is_some());
+        // Untouched: let go.
+        kept.adopt_change("npub1x", &entry(1, "c")).unwrap();
+        kept.forget_change("npub1x", "t1").unwrap();
+        assert!(kept.change_of("npub1x", "t1").is_none());
+        // Many more, still to come: none dropped for room.
+        for token in 2..2 + CHANGE {
+            kept.adopt_change("npub1x", &entry(token, "d")).unwrap();
+        }
+        assert!(kept.change_of("npub1x", "t0").is_some() && kept.change_of("npub1x", "t2").is_some());
+        // Once one came home, it is the one dropped for room.
+        kept.change_home("npub1x", "t2", &json!("d"), "cashuBhome", Some("f".into())).unwrap();
+        kept.change_home("npub1x", "t3", &json!("other seed"), "cashuBhome", Some("f".into())).unwrap();
+        kept.adopt_change("npub1x", &entry(999, "e")).unwrap();
+        let left = kept.read("npub1x")["change"].as_array().unwrap().len();
+        let (t2, t3) = (kept.change_of("npub1x", "t2"), kept.change_of("npub1x", "t3"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, CHANGE + 1);
+        assert!(t2.is_none(), "came home, so it may go");
+        assert!(t3.unwrap()["home"].is_null(), "another seed's change is not this one's");
+    }
 
     /// A channel that is over is not kept as under way again, by a call that
     /// read it before it ended.

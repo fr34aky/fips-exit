@@ -609,12 +609,16 @@ impl Package {
         self.granted.saturating_sub(self.used())
     }
 
-    /// Its time is over at `now`. In a pause, as it was when the pause
-    /// began, or when it was granted where that was later: the time a
-    /// pause lasts is given back when it ends ([`Store::resume`]).
+    /// The time its date is measured from at `now`: in a pause, when the
+    /// pause began, or when it was granted where that was later, since the
+    /// time a pause lasts is given back when it ends ([`Store::resume`]).
+    pub fn at(&self, now: u64) -> u64 {
+        self.paused.map_or(now, |start| now.min(start.max(self.created)))
+    }
+
+    /// Its time is over at `now`, as [`at`](Package::at) has it.
     pub fn over(&self, now: u64) -> bool {
-        let at = self.paused.map_or(now, |start| now.min(start.max(self.created)));
-        self.until != 0 && at >= self.until
+        self.until != 0 && self.at(now) >= self.until
     }
 
     /// In a pause, one live when it began, or granted since, is paused.
@@ -973,7 +977,9 @@ impl Store {
         if days == 0 && package.over(now) {
             return Err(Refused::Over);
         }
-        let until = until_with(Term::Days(days), Some(package.until), now);
+        // More days from its end, or from now once that has passed; in a
+        // pause, from when it began, as the pause is added when it ends.
+        let until = until_with(Term::Days(days), Some(package.until), package.at(now));
         db.execute(
             "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
             params![id, as_i64(granted), as_i64(until)],
@@ -1590,7 +1596,7 @@ impl Store {
         let (package, key) = match target {
             Some(package) => {
                 let granted = package.granted.saturating_add(order.bytes).min(MAX_BYTES);
-                let until = until_with(order.term, Some(package.until), now);
+                let until = until_with(order.term, Some(package.until), package.at(now));
                 tx.execute(
                     "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
                     params![package.id, as_i64(granted), as_i64(until)],
@@ -1999,8 +2005,15 @@ mod tests {
         assert_eq!(standing(&used, start), Standing::UsedUp);
         assert_eq!(standing(&over, start), Standing::Over);
         assert_eq!(standing(&taken, start), Standing::Revoked);
-        // Bytes alone are taken for one paused past its end on the clock.
+        // Bytes alone are taken for one paused past its end on the clock;
+        // days are added to its end, as the pause is when it ends.
         store.top_up(&live, 10, 0, start + 86_400).unwrap();
+        let (topped, _) = store.grant(1000, 1, &[a(7)], "", NOW).unwrap();
+        store.top_up(&topped, 0, 1, start + 86_400).unwrap();
+        assert_eq!(store.package(&topped).unwrap().unwrap().until, NOW + 2 * 86_400);
+        // One over before the pause, given days in it: from the pause's
+        // start, and the pause added when it ends.
+        store.top_up(&over, 0, 1, start + 60).unwrap();
         // One granted in the pause is paused from then on.
         let (late, _) = store.grant(1000, 1, &[a(6)], "", start + 1800).unwrap();
         assert_eq!(standing(&late, start + 1800), Standing::Paused);
@@ -2016,7 +2029,8 @@ mod tests {
         assert_eq!(until(&late), start + 1800 + 86_400 + 5400, "from when it was granted");
         assert_eq!(until(&forever), 0);
         assert_eq!(until(&used), NOW + 86_400, "used up when it began: not paused");
-        assert_eq!(until(&over), NOW - 86_400);
+        assert_eq!(until(&topped), NOW + 2 * 86_400 + 7200);
+        assert_eq!(until(&over), start + 86_400 + 7200, "a day from when it was resumed");
         assert_eq!(until(&taken), NOW + 86_400);
         assert_eq!(standing(&live, end), Standing::Live);
         assert_eq!(standing(&live, NOW + 86_400 + 7199), Standing::Live);

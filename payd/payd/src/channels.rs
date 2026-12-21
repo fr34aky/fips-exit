@@ -378,6 +378,10 @@ fn view(site: &Site, kept: &store::Channel, key: Option<String>) -> Value {
         view["left"] = json!(package.left());
         view["standing"] = json!(package.standing(unix_now()).word());
     }
+    // The exit is paused: no payment is taken till it goes on.
+    if site.store.paused().ok().flatten().is_some() {
+        view["paused"] = json!(true);
+    }
     // Once the mint has signed the closing swap: what it signed, of which
     // the payer makes its own share. It says nothing of the exit's that the
     // payer could spend.
@@ -526,6 +530,9 @@ async fn open(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
         },
         None => None,
     };
+    if site.store.paused()?.is_some() {
+        return Err(Fault::Order(orders::Fault::Paused));
+    }
     desk.can_serve(caller, target.is_none()).await.map_err(Fault::Order)?;
     // Nobody can have spent it without this exit's signature, which was
     // never given for it. The mint is asked all the same: a store that was
@@ -646,6 +653,9 @@ async fn fund(
         },
         None => None,
     };
+    if site.store.paused()?.is_some() {
+        return Err(Fault::Order(orders::Fault::Paused));
+    }
     desk.can_serve(caller, target.is_none()).await.map_err(Fault::Order)?;
     let fund = json!({"inputs": look.inputs, "keyset": keys.id, "outputs": outputs}).to_string();
     let now = unix_now();
@@ -885,6 +895,11 @@ async fn pay(
     }
     if kept.state != store::OPEN {
         return Err(Fault::Closed);
+    }
+    // Paused, nothing is sold: nor is more taken on a channel. What was
+    // taken is answered as before, and a channel is closed as ever.
+    if balance > kept.balance && site.store.paused()?.is_some() {
+        return Err(Fault::Order(orders::Fault::Paused));
     }
     let batch = match &wanted {
         Some(ChannelWanted::New { from, to, tokens }) => Some(ChannelBatch { from: *from, to: *to, tokens }),

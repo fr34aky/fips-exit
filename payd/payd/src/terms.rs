@@ -122,6 +122,11 @@ pub struct Terms {
     /// names `cashu`. Not said where it is not.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub change: bool,
+    /// The exit is paused (`fips-exit pause`): it sells nothing, and
+    /// carries nobody, till it goes on; the packages it holds end later by
+    /// the time it lasts. Not said where it is not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     pub you: You,
 }
 
@@ -146,6 +151,7 @@ pub fn terms(
         #[cfg(feature = "channels")]
         channel: None,
         tokens: None,
+        paused: false,
         you: You { address: caller, package },
     }
 }
@@ -354,6 +360,10 @@ pub fn page(terms: &Terms) -> String {
             let offers: Vec<Package> =
                 terms.packages.iter().chain(&terms.packages_seconds).map(PackageTerms::package).collect();
             buy_form(&offers, None, &terms.methods)
+        } else if terms.paused {
+            "<p class=\"note\">Nothing can be bought here right now: this exit is paused. A package it holds ends \
+             later by the time the pause lasts.</p>\n"
+                .to_string()
         } else {
             "<p class=\"note\">Nothing can be bought here right now: this exit takes no payment at the moment.</p>\n"
                 .to_string()

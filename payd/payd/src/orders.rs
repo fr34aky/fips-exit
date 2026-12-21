@@ -197,6 +197,8 @@ pub enum Fault {
     /// The caller would be carried without IPv4.
     NoIpv4,
     ExitDown,
+    /// The exit is paused: it sells nothing till it goes on.
+    Paused,
     Busy,
     /// The mint did not take the token.
     Refused(String),
@@ -235,6 +237,7 @@ impl Fault {
             Fault::NotSold
             | Fault::MintAway(_)
             | Fault::ExitDown
+            | Fault::Paused
             | Fault::Again
             | Fault::NoInvoice(_)
             | Fault::WalletFull => StatusCode::SERVICE_UNAVAILABLE,
@@ -280,7 +283,8 @@ impl Fault {
             Fault::Full => "full",
             Fault::Listed => "listed",
             Fault::NoIpv4 => "no-ipv4",
-            Fault::ExitDown => "exit-down",
+            // As a client from before it knows: nothing went to the mint.
+            Fault::ExitDown | Fault::Paused => "exit-down",
             Fault::Busy => "busy",
             Fault::Refused(_) => "refused",
             Fault::Again => "try-again",
@@ -347,6 +351,7 @@ impl Fault {
                  carried over IPv6 only: no package is sold to it for now. {untouched}"
             ),
             Fault::ExitDown => format!("The exit is not running. {untouched}"),
+            Fault::Paused => format!("The exit is paused: it sells nothing until it goes on. {untouched}"),
             Fault::Busy => format!("Too many tokens are being redeemed just now: try again in a minute. {untouched}"),
             Fault::Refused(why) => format!("The mint did not take the token: {why:.200}. Nothing was bought."),
             Fault::Again => {
@@ -822,6 +827,9 @@ pub async fn whose(
     offer: &fips_exit_proto::Package,
     key: Option<&str>,
 ) -> Result<Option<String>, Fault> {
+    if site.store.paused()?.is_some() {
+        return Err(Fault::Paused);
+    }
     let target = match key {
         Some(key) => {
             let package = site.store.package_with_key(key)?.ok_or(Fault::NoKey)?;
@@ -1907,6 +1915,47 @@ mod tests {
         let key = bought.settled.key.clone().unwrap();
         let more = w.buy(BUYER, "hour", &w.token(64).await, Some(&key)).await.unwrap();
         assert_eq!(more.settled.package.until, package.until + 3600);
+    }
+
+    /// A paused exit sells nothing, and says so as a client from before
+    /// knows: the token untouched. Resumed, it sells again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paused_exit_sells_nothing() {
+        let w = world(0, GIVE_UP).await;
+        let bought = w.buy(BUYER, "small", &w.token(64).await, None).await.unwrap();
+        let key = bought.settled.key.clone().unwrap();
+        assert!(!w.site.methods().is_empty());
+        w.site.store.pause(unix_now()).unwrap();
+        assert!(w.site.methods().is_empty(), "no way of paying is said");
+        let token = w.token(64).await;
+        for key in [None, Some(key.as_str())] {
+            let refused = w.buy(OTHER, "small", &token, key).await.unwrap_err();
+            assert_eq!(refused, Fault::Paused);
+            assert_eq!((refused.status(), refused.code()), (StatusCode::SERVICE_UNAVAILABLE, "exit-down"));
+            assert!(refused.words(true).contains("paused"), "{}", refused.words(true));
+        }
+        assert!(w.still_good(&token).await, "its sender has it");
+        assert_eq!(w.holds().await, 64);
+        let package = w.site.store.package(&bought.settled.package.id).unwrap().unwrap();
+        assert_eq!(package.standing(unix_now()), Standing::Paused);
+        // As a client asks: paused, with no way of paying, and its package
+        // paused, not over.
+        let asked = |path: &str| {
+            let request = hyper::Request::get(path).header("host", w.site.hosts[0].as_str()).body(()).unwrap();
+            let response = crate::http::respond(&w.site, BUYER.parse().unwrap(), &request, b"");
+            async move { response.into_body().collect().await.unwrap().to_bytes() }
+        };
+        let terms: serde_json::Value = serde_json::from_slice(&asked("/v1/terms").await).unwrap();
+        assert_eq!((&terms["paused"], &terms["methods"]), (&serde_json::json!(true), &serde_json::json!([])));
+        assert_eq!(terms["you"]["package"]["standing"], "paused", "{terms}");
+        let page = String::from_utf8(asked("/").await.to_vec()).unwrap();
+        assert!(page.contains("this exit is paused") && !page.contains("<textarea"), "{page}");
+        w.site.store.resume(unix_now()).unwrap();
+        let terms: serde_json::Value = serde_json::from_slice(&asked("/v1/terms").await).unwrap();
+        assert!(terms.get("paused").is_none(), "not said where it is not");
+        assert_eq!(terms["you"]["package"]["standing"], "live");
+        w.buy(OTHER, "small", &w.token(64).await, None).await.unwrap();
+        assert_eq!(w.holds().await, 128);
     }
 
     #[tokio::test(flavor = "multi_thread")]

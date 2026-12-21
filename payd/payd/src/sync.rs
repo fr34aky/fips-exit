@@ -447,6 +447,18 @@ mod tests {
         let mut fresh = Sync::default();
         round(&store, &path, &mut fresh, &seats).await.unwrap();
         assert!(!daemon.lock().unwrap().accounts.contains_key(&old));
+        // Paused: dropped, and said to be. Resumed: put again, ending later
+        // by the pause.
+        let (held, _) = store.grant(1000, 1, &[address(9)], "", now).unwrap();
+        round(&store, &path, &mut fresh, &seats).await.unwrap();
+        assert!(daemon.lock().unwrap().accounts.contains_key(&held));
+        store.pause(now).unwrap();
+        let done = round(&store, &path, &mut fresh, &seats).await.unwrap();
+        assert!(done.iter().any(|line| line == &format!("{held} is paused: dropped")), "{done:?}");
+        assert!(!daemon.lock().unwrap().accounts.contains_key(&held));
+        store.resume(now + 600).unwrap();
+        round(&store, &path, &mut fresh, &seats).await.unwrap();
+        assert_eq!(daemon.lock().unwrap().accounts.get(&held).map(|a| a.3), Some(now + 86_400 + 600));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

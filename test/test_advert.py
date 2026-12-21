@@ -971,6 +971,21 @@ class Command(AdvertCommand):
         self.assertEqual(rows[3].split()[:3], ["o2123456789abcdef", "ended", "invoice"])
         self.assertEqual(rows[4].split()[:3], ["o3123456789abcdef", "more", "chain"])
 
+    def test_pause_and_resume_say_when_and_how_long(self):
+        self.service({"pause": "ok 1800000000\n", "resume": "ok 600\n"})
+        status, out = self.run_command(x.cmd_pause)
+        self.assertEqual(status, 0, out)
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(1800000000))
+        self.assertTrue(out.startswith(f"paused since {when}: nothing is sold"), out)
+        status, out = self.run_command(x.cmd_resume)
+        self.assertEqual(status, 0, out)
+        self.assertEqual(out, "resumed after 10 min: each package paused ends that much later\n")
+
+    def test_resume_says_when_there_was_no_pause(self):
+        self.service({"resume": "ok -\n"})
+        status, out = self.run_command(x.cmd_resume)
+        self.assertEqual((status, out), (0, "not paused\n"))
+
     def test_the_wallet_orders_and_packages_say_the_same_as_json(self):
         self.service({
             "wallet": "mint https://mint.example.org reached 1564 0 2064 invoices 500 room onchain\n"

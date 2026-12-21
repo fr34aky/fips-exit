@@ -748,7 +748,7 @@ impl Run {
         let ahead = megabytes.saturating_mul(1_000_000);
         let price = self.terms_of()?["price_msat_per_gb"].as_u64().filter(|price| *price > 0);
         let price = price.ok_or_else(|| Stop::Failed("the exit names no price".into()))?;
-        let mut silent = 0;
+        let (mut silent, mut said_paused) = (0, false);
         loop {
             // Read again each time: another run may have paid meanwhile.
             let mut record = self.channel_open_here()?;
@@ -763,7 +763,14 @@ impl Run {
                     // A package that has bytes and is past its end is no
                     // use: a payment gives it the channel's time.
                     let live = view["standing"] == "live";
-                    if left < ahead || !live {
+                    // Paused, the exit carries nobody, nothing is used, and
+                    // it takes no payment: nothing is paid till it goes on.
+                    let paused = view["paused"] == true || view["standing"] == "paused";
+                    if paused && !said_paused {
+                        note!(around, "fips-exit-pay: the exit is paused: nothing is paid ahead till it goes on");
+                    }
+                    said_paused = paused;
+                    if !paused && (left < ahead || !live) {
                         let room = record.params.capacity.saturating_sub(record.balance);
                         if room == 0 {
                             self.channel_said(around, &record, &view);

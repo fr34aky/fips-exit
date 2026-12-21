@@ -55,6 +55,11 @@ pub(crate) enum Package {
     /// where it said one (unix seconds). Without them the package is not
     /// told from the next, and is not judged (docs/reputation.md).
     Live { ipv4: bool, id: Option<String>, until: Option<u64> },
+    /// Paused: the exit paused, and carries nobody till it goes on; the
+    /// package's end moves later by the time the pause lasts. Neither over
+    /// nor unserved: that time is counted apart (`paused_seconds`). `id`
+    /// and `until` as of one live.
+    Paused { id: Option<String>, until: Option<u64> },
 }
 
 /// An exit's name for a package, as it says one: as fips-exit-proto's
@@ -166,7 +171,7 @@ impl Asking {
                 }
                 Some(package) => {
                     *unanswered.lock().unwrap_or_else(|e| e.into_inner()) = Unanswered::default();
-                    let live = matches!(package, Package::Live { .. });
+                    let live = matches!(package, Package::Live { .. } | Package::Paused { .. });
                     if reached || live {
                         paid_answered.store(epoch + 1, Ordering::Relaxed);
                     }
@@ -182,7 +187,9 @@ impl Asking {
                         }
                         _ => None,
                     };
-                    state.answered(epoch, exit, &package, unserved);
+                    // Paused: that time is the pause's, not tried.
+                    let paused = stall.filter(|_| matches!(package, Package::Paused { .. }));
+                    state.answered(epoch, exit, &package, unserved, paused);
                 }
             }
             busy.store(false, Ordering::SeqCst);
@@ -436,6 +443,7 @@ fn package_in(body: &[u8]) -> Option<Package> {
     };
     match package.get("standing") {
         Some(Json::String(standing)) if standing == "live" => Some(Package::Live { ipv4, id, until }),
+        Some(Json::String(standing)) if standing == "paused" => Some(Package::Paused { id, until }),
         Some(Json::String(_)) => Some(Package::NotLive),
         _ => None,
     }
@@ -682,6 +690,11 @@ mod tests {
         assert_eq!(package_in(unsaid.as_bytes()), Some(live(true)), "as before the exit said it");
         let over = TERMS.replace("\"live\"", "\"used-up\"");
         assert_eq!(package_in(over.as_bytes()), Some(Package::NotLive));
+        let paused = TERMS.replace("\"live\"", "\"paused\"");
+        assert_eq!(
+            package_in(paused.as_bytes()),
+            Some(Package::Paused { id: Some("p0123456789abcdef".into()), until: Some(1_800_000_000) })
+        );
         // No package: none said, or null.
         assert_eq!(package_in(br#"{"version":1,"you":{"address":"fd99::2"}}"#), Some(Package::NotLive));
         assert_eq!(package_in(br#"{"you":{"package":null}}"#), Some(Package::NotLive));

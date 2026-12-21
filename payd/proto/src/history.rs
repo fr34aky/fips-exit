@@ -40,6 +40,11 @@
 //!   `unserved_seconds`: of `seconds`, those in which the tunnel carried
 //!   nothing back while the exit said the package was live, counted from
 //!   the start of each time that was `unserved`; left out where none.
+//! - `pauses`: the times with nothing back in which the exit said the
+//!   package was *paused* (the exit paused, and its end moves later by the
+//!   time the pause lasts); `paused_seconds`: of `seconds`, those, each
+//!   such time whole. Neither served nor unserved: a package is judged by
+//!   the rest of its time. Left out where none.
 //!
 //! A word this reader does not know is passed over, so that a later
 //! daemon can say more. A line without `start`, `end`, `exit` and
@@ -101,6 +106,10 @@ pub struct Session {
     /// Of `seconds`, those the tunnel carried nothing back in while it
     /// said the package was live.
     pub unserved_seconds: u64,
+    /// The times with nothing back in which it said the package was
+    /// paused, and their seconds, of `seconds`.
+    pub pauses: u64,
+    pub paused_seconds: u64,
 }
 
 /// An exit's name for a package, as it says one: `p` and 16 hex digits.
@@ -145,6 +154,12 @@ impl Session {
         if self.unserved_seconds > 0 {
             line.push_str(&format!(" unserved_seconds={}", self.unserved_seconds));
         }
+        if self.pauses > 0 {
+            line.push_str(&format!(" pauses={}", self.pauses));
+        }
+        if self.paused_seconds > 0 {
+            line.push_str(&format!(" paused_seconds={}", self.paused_seconds));
+        }
         line
     }
 
@@ -170,6 +185,8 @@ impl Session {
             until: None,
             over: false,
             unserved_seconds: 0,
+            pauses: 0,
+            paused_seconds: 0,
         };
         for word in line.split_ascii_whitespace() {
             let (key, value) = word.split_once('=')?;
@@ -223,6 +240,8 @@ impl Session {
                     }
                 }
                 "unserved_seconds" => session.unserved_seconds = number()?,
+                "pauses" => session.pauses = number()?,
+                "paused_seconds" => session.paused_seconds = number()?,
                 _ => {}
             }
         }
@@ -271,18 +290,20 @@ impl Standing {
 }
 
 /// Of a package, its sessions in [`WINDOW`] summed up: how long it was in
-/// use (`seconds`), and how much of that went unserved.
+/// use (`seconds`), how much of that went unserved, and how much the exit
+/// said it was paused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct InUse {
     pub seconds: u64,
     pub unserved_seconds: u64,
+    pub paused_seconds: u64,
 }
 
 impl InUse {
     /// Served as paid: no more than one part in [`UNSERVED_PART`] of its
-    /// time in use unserved.
+    /// time in use unserved, of the time it was not paused.
     pub fn served(self) -> bool {
-        self.unserved_seconds.saturating_mul(UNSERVED_PART) <= self.seconds
+        self.unserved_seconds.saturating_mul(UNSERVED_PART) <= self.seconds.saturating_sub(self.paused_seconds)
     }
 }
 
@@ -323,6 +344,10 @@ pub struct Summary {
     pub unserved_packages: Vec<(String, u64)>,
     /// The package in use, not over yet: it is judged once it is.
     pub running: Option<InUse>,
+    /// The times the exit said a package was paused while this node used
+    /// it, and their seconds: an exit that pauses often shows it.
+    pub pauses: u64,
+    pub paused_seconds: u64,
 }
 
 /// The middle value, the lower of two; none of none.
@@ -345,11 +370,11 @@ struct Package<'a> {
 }
 
 /// What of `session` went unserved: its `unserved_seconds`, a minute at
-/// least where it was said `unserved` ([`UNSERVED_AFTER`]), its `seconds` at
-/// most.
+/// least where it was said `unserved` ([`UNSERVED_AFTER`]), its `seconds`
+/// not paused at most.
 fn unserved_of(session: &Session) -> u64 {
     let least = if session.unserved.is_some() { UNSERVED_AFTER } else { 0 };
-    session.unserved_seconds.max(least).min(session.seconds)
+    session.unserved_seconds.max(least).min(session.seconds.saturating_sub(session.paused_seconds))
 }
 
 /// The packages `of`'s sessions name, the newest first (`of` is), each
@@ -383,6 +408,8 @@ fn packages<'a>(of: &[&'a Session], now: u64) -> Vec<(Package<'a>, bool)> {
         };
         package.in_use.seconds = package.in_use.seconds.saturating_add(session.seconds);
         package.in_use.unserved_seconds = package.in_use.unserved_seconds.saturating_add(unserved_of(session));
+        package.in_use.paused_seconds =
+            package.in_use.paused_seconds.saturating_add(session.paused_seconds.min(session.seconds));
         package.until = package.until.max(session.until);
         package.unserved = package.unserved.max(session.unserved);
     }
@@ -484,6 +511,8 @@ pub fn summary_weighed(
             .filter_map(|p| Some((p.id?.to_string(), p.unserved.unwrap_or(p.newest))))
             .collect(),
         running: packages.iter().find(|(_, over)| !over).map(|(p, _)| p.in_use),
+        pauses: of.iter().map(|s| s.pauses).fold(0, u64::saturating_add),
+        paused_seconds: of.iter().map(|s| s.paused_seconds).fold(0, u64::saturating_add),
     })
 }
 
@@ -539,6 +568,8 @@ mod tests {
                     assert_eq!(read.until, opt(&fields["until"]), "{about}");
                     assert_eq!(read.over, fields["over"].as_bool().unwrap_or(false), "{about}");
                     assert_eq!(read.unserved_seconds, fields["unserved_seconds"].as_u64().unwrap_or(0), "{about}");
+                    assert_eq!(read.pauses, fields["pauses"].as_u64().unwrap_or(0), "{about}");
+                    assert_eq!(read.paused_seconds, fields["paused_seconds"].as_u64().unwrap_or(0), "{about}");
                     // Written again, it reads as the same session.
                     assert_eq!(Session::read(&read.line()).as_ref(), Some(&read), "{about}");
                 }
@@ -580,8 +611,11 @@ mod tests {
                     let running = want["running"].as_object().map(|running| InUse {
                         seconds: running["seconds"].as_u64().unwrap(),
                         unserved_seconds: running["unserved_seconds"].as_u64().unwrap(),
+                        paused_seconds: running.get("paused_seconds").and_then(Value::as_u64).unwrap_or(0),
                     });
                     assert_eq!(got.running, running, "{about}");
+                    assert_eq!(got.pauses, want["pauses"].as_u64().unwrap_or(0), "{about}");
+                    assert_eq!(got.paused_seconds, want["paused_seconds"].as_u64().unwrap_or(0), "{about}");
                 }
             }
         }

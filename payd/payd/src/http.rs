@@ -110,6 +110,10 @@ impl Site {
     /// the chain where one takes that.
     pub fn methods(&self) -> Vec<String> {
         let Some(desk) = self.desk.as_ref().filter(|desk| desk.wallets.ready()) else { return Vec::new() };
+        // Paused, nothing is sold: a client buys nothing while none is said.
+        if self.store.paused().ok().flatten().is_some() {
+            return Vec::new();
+        }
         let mut ways = vec![CASHU.to_string()];
         if desk.wallets.invoicing() {
             ways.push(BOLT11.to_string());
@@ -244,6 +248,7 @@ pub fn route<B>(site: &Site, peer: Ipv6Addr, request: &Request<B>, body: &[u8]) 
             .as_ref()
             .is_some_and(|desk| desk.wallets.mints.iter().any(|mint| mint.ready() && mint.gives_change()));
         let terms = terms::Terms { change: terms.change && gives_change, ..terms };
+        let terms = terms::Terms { paused: site.store.paused().ok().flatten().is_some(), ..terms };
         #[cfg(feature = "channels")]
         let terms = terms::Terms { channel: crate::channels::terms(site), ..terms };
         terms

@@ -294,6 +294,12 @@ pub fn page(site: &Site, package: &Package, key: &str, caller: Ipv6Addr, notice:
             bytes_shown(v.bytes_left),
             v.until.map(|until| format!(", until {}", date(until))).unwrap_or_default()
         ),
+        "paused" => format!(
+            "<strong>{}</strong> left{}. The exit is paused: nobody is carried till it goes on, and the end moves \
+             later by the time the pause lasts.",
+            bytes_shown(v.bytes_left),
+            v.until.map(|until| format!(", until {} so far", date(until))).unwrap_or_default()
+        ),
         "used-up" => "It is used up.".to_string(),
         "over" => "Its time is over.".to_string(),
         _ => "It was taken back by the operator.".to_string(),

@@ -296,7 +296,10 @@ The same on every system, except where said.
   later that the package was not live any more, and the seconds that went
   unserved (`unserved_seconds`), each such time whole, none after the
   package was not live any more or past its date: what each package is
-  judged by once it is over.
+  judged by once it is over. Where the exit says the package is *paused*
+  (it paused, and the package's end moves later by the pause), such a time
+  is the pause's: counted apart (`pauses`, `paused_seconds`), neither
+  served nor unserved, and the package not over for it.
   `/var/lib/fips-exit-client/history` (`StateDirectory=` in the unit), or
   `HISTORY` in the config, empty to keep none.
 - **Signals**: SIGHUP reads the exit from the config again, so another exit

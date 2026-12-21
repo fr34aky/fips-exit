@@ -869,6 +869,10 @@ impl Run {
         let ways: Vec<String> =
             terms["methods"].as_array().into_iter().flatten().filter_map(Value::as_str).map(way_shown).collect();
         match ways.is_empty() {
+            true if terms["paused"] == true => say!(
+                around,
+                "paid with: nothing just now (the exit is paused: a package it holds ends later by the pause)"
+            ),
             true => say!(around, "paid with: nothing just now (the exit sells nothing, or its mint is away)"),
             false => say!(around, "paid with: {}", ways.join("; ")),
         }
@@ -2443,6 +2447,22 @@ mod tests {
         assert_eq!(ended, DONE, "{err}");
         assert!(asked[1].ends_with("{\"method\":\"bolt11\",\"package\":\"3h\"}"), "{}", asked[1]);
         assert!(out.contains("3h (1 GB, 3 h) is bought"), "{out}");
+    }
+
+    /// A paused exit's terms say why nothing is sold, and what of the
+    /// package held.
+    #[test]
+    fn a_paused_exit_says_so() {
+        let state = scratch("paused");
+        let mut terms = terms_of(NPUB, "An exit");
+        terms["methods"] = json!([]);
+        terms["paused"] = json!(true);
+        terms["you"]["package"] =
+            json!({ "id": "p0123456789abcdef", "standing": "paused", "bytes_left": 5, "until": null, "members": [] });
+        let (ended, out, err, _) = against(&format!("terms {NPUB}"), vec![ok(&terms)], &state);
+        assert_eq!(ended, DONE, "{err}");
+        assert!(out.contains("paid with: nothing just now (the exit is paused"), "{out}");
+        assert!(out.contains("  paused: 5 bytes left, with no end"), "{out}");
     }
 
     const RIGHT: &str = "lnbc15u1p5qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";

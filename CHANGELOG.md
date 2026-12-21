@@ -7,6 +7,30 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-21
+
+How busy an exit is, among its own figures: phase 4d of the [reputation of
+exits](https://github.com/fr34aky/fips-exit/blob/v0.18.0/docs/reputation.md).
+A paid exit's advert now says how many packages bought there are live, by
+band (5+, 10+, 25+ …, never the number and nothing under 5, so that one
+purchase does not show in the next hourly advert), and `fips-exit-pay
+find` shows it beside the uplink and *up*. Each run of the advert also
+keeps what it said of the exit in its state, which fips-ui's *Last advert*
+card shows. fips2go shows active packages from its next release.
+
+`fips-exit-pay` (0.13.0), `fips-exit-proto` (0.11.0), the payment service
+(`fips-exit-payd`, which counts them) and the `fips-exit` script changed;
+the exit's daemon (`fips-exitd`), the client's (`fips-exit-client`) and
+`relay/` did not, and the daemons' versions move with the release. On an
+exit: install 0.18.0, or update it from fips-ui (an exit whose payment
+service takes channels runs `./install.sh channels` from a checkout of
+`v0.18.0` instead, as an archive's is built without them). Nothing needs
+setting or restarting beyond what the install restarts: the next hourly
+run of the advert asks the payment service for the count. An exit whose
+payment service is older says no active packages, and is listed as
+before. On a Linux machine that buys: install 0.18.0 to see them in
+`find`; clients before this list an updated exit as before, without them.
+
 ### Added
 
 - *Active packages* among the exit's own figures (phase 4d of the
@@ -1087,7 +1111,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.18.0
 [0.17.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.17.0
 [0.16.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.16.0
 [0.15.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.15.0

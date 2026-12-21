@@ -92,29 +92,65 @@ The answer is the order's answer now (the package's key, and report tokens
 where they were asked for), and `change`: the mint's signatures, in the
 outputs' order, each with its DLEQ proof (NUT-12). The buyer checks each
 proof against the mint's key for its amount, and unblinds the signature
-into a coin. `GET /v1/orders/{id}` gives the same answer again for 7 days.
+into a coin.
+
+A lost answer is asked for again, either way a client does it now:
+
+- `GET /v1/orders/{id}` gives the same answer again for 7 days.
+- `POST /v1/orders` with the same token (what a client does when it does
+  not know the order's id) is answered as the first time, `change`
+  included. The answer then also names the outputs the signatures are of
+  (`change.outputs`, as the first order carried them). The outputs in the
+  second request are not looked at: they may be other ones, made after
+  the wallet's counter moved on. A wallet finds the first ones again by
+  its counter (NUT-13).
 
 Without `change`, an order is taken as now: a token worth the price, up to
 a tenth more, and nothing given back.
 
 ## Opening a channel
 
-`POST /v1/channel` takes `fund` in place of `funding`:
+A channel opened this way takes two requests. The payer's signature on a
+balance is over the funding coins as the mint signed them (`sig_all`,
+NUT-11, each input's `C` among what is signed). So the payer can only sign
+once it has the funding signatures, which come out of the swap.
+
+**1. Funding.** `POST /v1/channel` with `fund` in place of `funding`, and
+no balance or signature:
 
 ```json
-{"params": {…}, "fund": {"token": "cashuB…", "change": {"outputs": […]}},
- "balance": 0, "signature": "…", "key": "…"}
+{"params": {…}, "fund": {"token": "cashuB…", "change": {"outputs": […]}}, "key": "…"}
 ```
 
 Both ends compute a channel's funding outputs from its parameters and the
 secret they share, blinding factors included (`fips-exit-channel`). So the
 exit makes the funding outputs itself, and the buyer sends only its coins
-and its change. The swap is: the coins in; the funding outputs and the
-change out. The exit opens the channel with the funding, as if it had been
-sent, and answers with the funding signatures and the change signatures.
-The payer needs the funding signatures to close the channel or take its
-coins back at the expiry. The same checks apply, with the channel's
-capacity in place of a price.
+and its change. The checks are an order's, with the amount the channel
+locks in place of a price: `funding_token_amount` in the parameters (the
+capacity, with the fees of paying it out and of closing). So in check 3
+the change is the token's value, less the mint's fee, less that amount; and
+the 10 times of check 5 are of that amount too.
+
+The channel is written down, with its funding outputs and the buyer's
+change outputs, before the swap goes to the mint (*State*). The swap is:
+the coins in; the funding outputs and the change out. The answer is the
+channel's id, the funding signatures and the change signatures, each with
+its DLEQ proof. The channel is now *funded*.
+
+**2. Opening.** The payer unblinds the funding, signs balance 0, and
+sends what it sends now to pay: `{"channel", "balance": 0, "signature"}`.
+The exit checks the signature against the funding it made, and the channel
+is open. From then on it is as any channel.
+
+A funded channel that is never signed is carried for nothing, since
+nothing was paid on it. The exit cannot close it either, as it has no
+signature of the payer's; the payer takes its coins back at the expiry, as
+with any channel. The exit keeps it, and its signatures, until then.
+
+`GET /v1/channel/<id>` gives the funding and change signatures again, for
+7 days, and the funding signatures for as long as the channel is kept. A
+second request with the same parameters is answered as the first, as an
+order's is.
 
 ## When the mint's keys changed
 
@@ -144,7 +180,7 @@ is done now: an exact token, made at the mint.
 ## Limits
 
 - **10 times the price.** The coins handed over may be worth at most 10
-  times the package's price, or the channel's capacity. That covers a buyer
+  times the package's price, or the amount the channel locks. That covers a buyer
   who holds one larger coin, and keeps an exit from being a free swap
   service for anyone who wants coins split.
 - **64 outputs**, and amounts that are powers of two: a wallet's own.
@@ -156,13 +192,15 @@ is done now: an exact token, made at the mint.
 
 ## State
 
-The order is written down with the buyer's outputs before the swap goes to
-the mint. What then happens is found out as for an order now, by asking
-the mint whether it signed the exit's outputs and whether the token is
-spent (`signed_each`, `spent_each`):
+An order is written down with the buyer's outputs before the swap goes to
+the mint, and so is a channel being funded, with its funding outputs. What
+then happens is found out as for an order now, by asking the mint whether
+it signed the exit's outputs (an order's share, or a channel's funding)
+and whether the token is spent (`signed_each`, `spent_each`):
 
 ```text
-signed                    paid: the change signatures are kept with the order
+signed                    paid: the order is granted, or the channel funded, and
+                          the change signatures are kept with it
 not signed, and spent     someone else spent the token: nothing is granted
 not signed, not spent     it may yet arrive: asked again, for a while
 ```
@@ -183,6 +221,11 @@ asked about with the exit's own, in the same restore.
     of its outputs, and has the order to report.
   - *Fake keys* (*When the mint's keys changed*): found out at the next
     connection, as above.
+  - *A channel's funding withheld* (the exit funded it but did not answer
+    with the signatures): the payer computes the funding outputs itself,
+    as the exit does, so it asks the mint for their signatures (NUT-09)
+    the next time it is online, and takes its coins back at the expiry.
+    Until then it is carried for nothing, and pays nothing.
 - **Keeping the change small** is the wallet's: it picks the coins that go
   least over the price.
 

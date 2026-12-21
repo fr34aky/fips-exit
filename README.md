@@ -98,6 +98,7 @@ has the rest.
 | [Running a relay on the mesh](docs/relay-on-the-mesh.md) | a how-to: a Nostr relay of your own that fips nodes reach over fips alone, for exits' adverts |
 | [Selling access](docs/selling-access.md) | the payment service: packages for tokens, Lightning and bitcoin, the wallet, packages given away |
 | [Paying as it goes](docs/channels.md) | payment channels, on the exit's side |
+| [Paying with no internet](docs/paying-offline.md) | design, not built yet: the exit swaps a buyer's ecash and gives the change back, for exits on a local network with no internet |
 | [Using an exit from Linux](docs/using-an-exit.md) | `fips-exit-client`: programs, the whole machine, or a network behind a router through an exit; their names, what gets in |
 | [Buying from a Linux node](docs/buying-from-linux.md) | `fips-exit-pay`, by package and by channel |
 | [Accounts and paid mode](docs/accounts.md) | the daemon's accounts and control socket, and what paid mode changes on the machine |

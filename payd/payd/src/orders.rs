@@ -909,7 +909,7 @@ pub async fn buy(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Insta
         offer: &offer.id,
         bytes: offer.bytes,
         sat: offer.sat,
-        days: offer.days,
+        term: offer.term,
         target: target.as_deref(),
         receipt: &look.receipt,
         value: look.value,
@@ -1748,7 +1748,7 @@ pub mod testing {
 mod tests {
     use http_body_util::BodyExt;
 
-    use super::testing::{World, world};
+    use super::testing::{World, world, world_with};
     use super::*;
     use crate::store::Standing;
 
@@ -1889,6 +1889,24 @@ mod tests {
         let moved = w.buy(BUYER, "small", &again, None).await.unwrap();
         assert_ne!(moved.settled.package.id, package.id);
         assert_eq!(w.site.store.package_of(a(BUYER)).unwrap().unwrap().id, moved.settled.package.id);
+    }
+
+    /// A package of a term in seconds: it lasts that long, its order says
+    /// its term in seconds, and one added to another adds it from its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_package_of_hours_lasts_hours() {
+        let w = world_with(0, GIVE_UP, 3600, " hour:10MB:64:1h", "").await;
+        let bought = w.buy(BUYER, "hour", &w.token(64).await, None).await.unwrap();
+        let (package, now) = (&bought.settled.package, unix_now());
+        assert!((now + 3590..=now + 3600).contains(&package.until), "an hour from now: {}", package.until - now);
+        let order = w.site.store.order(&bought.order).unwrap().unwrap();
+        assert_eq!(order.term, fips_exit_proto::Term::Seconds(3600));
+        let view = crate::invoices::view(&w.site, &order);
+        assert_eq!((view["seconds"].as_u64(), view.get("days")), (Some(3600), None), "{view}");
+        // Another hour, with its key: from its end.
+        let key = bought.settled.key.clone().unwrap();
+        let more = w.buy(BUYER, "hour", &w.token(64).await, Some(&key)).await.unwrap();
+        assert_eq!(more.settled.package.until, package.until + 3600);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2221,7 +2239,7 @@ mod tests {
                 offer: "small",
                 bytes: 10_000_000,
                 sat: 64,
-                days: 1,
+                term: fips_exit_proto::Term::Days(1),
                 target: None,
                 receipt,
                 value: 64,

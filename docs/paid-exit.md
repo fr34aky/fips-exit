@@ -293,6 +293,7 @@ whose access word is `paid`, which is right: it could not pay.
 | `["port","5170"]` | The payment service's TCP port on the exit's mesh address. | one |
 | `["mint","https://…"]` | Mints accepted. For filtering; a client never adopts a mint from an advert. | four |
 | `["package",id,bytes,sat,days]` | The packages, so that a list can show a "from" price. | eight |
+| `["package-seconds",id,bytes,sat,seconds]` | A package whose term is in seconds (600 and up): an exit that serves for hours, as a phone does. A reader from before it passes it over, and so is never sold one. | eight, with the others |
 
 `name`, `about` and `expiration` stay as they are. An advert that says `paid`
 and lacks a price, a port or a known way of paying is not shown. A number
@@ -327,7 +328,10 @@ unit and listens on the exit's mesh address only.
 
 - `GET /v1/terms`: the price, the mints, the packages, the ways of paying
   that work right now, and for the caller: whether its address can be served
-  here, its packages and what is left of them.
+  here, its packages and what is left of them. Packages whose term is in
+  seconds are listed apart, in `packages_seconds` (`{"id", "bytes", "sat",
+  "seconds"}`), where an older client does not look; an order of one says
+  `seconds` in place of `days`.
 - `POST /v1/orders` and `GET /v1/orders/{id}`: buy a package. The answer is a
   Lightning invoice, an on-chain address, or a request for a token.
 - The members of a package: added and removed by whoever holds the package's

@@ -15,6 +15,7 @@ use std::net::Ipv6Addr;
 use std::path::Path;
 use std::sync::Mutex;
 
+use fips_exit_proto::Term;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -284,7 +285,46 @@ const SCHEMA: &[&str] = &[
     ALTER TABLE channels ADD COLUMN fund TEXT;
     ALTER TABLE channels ADD COLUMN change_signed TEXT;
 ",
+    "
+    -- A term in seconds, of a package whose term is not in days (a phone's,
+    -- of hours): NULL for one in days. `days` holds the days it reaches
+    -- into all the same, so that a service from before reads a term where
+    -- there is one, and not a package without an end.
+    ALTER TABLE orders ADD COLUMN seconds INTEGER;
+    ALTER TABLE credits ADD COLUMN seconds INTEGER;
+",
 ];
+
+/// `term` as the store writes it: its days, whole and rounded up, and its
+/// seconds where it is in seconds.
+fn term_columns(term: Term) -> (i64, Option<i64>) {
+    match term {
+        Term::Days(days) => (i64::from(days), None),
+        Term::Seconds(seconds) => (i64::from(seconds.div_ceil(86_400)), Some(i64::from(seconds))),
+    }
+}
+
+/// The term the store wrote as `days` and `seconds`.
+fn term_of(days: i64, seconds: Option<i64>) -> Term {
+    match seconds {
+        Some(seconds) => Term::Seconds(u32::try_from(seconds).unwrap_or(0)),
+        None => Term::Days(u32::try_from(days).unwrap_or(0)),
+    }
+}
+
+/// When a package of `term` bought at `now` ends; or, added to one that
+/// ends at `until`, when that one ends then: counted from its end, or from
+/// now if that has passed. A term of nothing, or a package without an end,
+/// keeps the end it has (0 for none).
+pub fn until_with(term: Term, until: Option<u64>, now: u64) -> u64 {
+    match (until, term.seconds()) {
+        (Some(until), 0) => until,
+        (Some(0), _) => 0,
+        (Some(until), seconds) => until.max(now) + seconds,
+        (None, 0) => 0,
+        (None, seconds) => now + seconds,
+    }
+}
 
 /// What an order's change (as [`Order::change`] keeps it) adds up to, in
 /// sat: 0 for an order that gives none.
@@ -371,7 +411,7 @@ pub struct Order {
     pub offer: String,
     pub bytes: u64,
     pub sat: u64,
-    pub days: u32,
+    pub term: Term,
     pub target: Option<String>,
     pub receipt: Vec<u8>,
     pub value: u64,
@@ -437,7 +477,7 @@ pub const CASHU: &str = "cashu";
 pub const BOLT11: &str = "bolt11";
 pub const ONCHAIN: &str = "onchain";
 
-/// What is ordered by invoice: `bytes` for `days`, offered as `offer` for
+/// What is ordered by invoice: `bytes` for `term`, offered as `offer` for
 /// `sat`, by `buyer`; `mint` gave `request` for it under `quote`, which is
 /// locked to `quote_key` and ends at `expires`. Added to package `target`,
 /// or a package of its own.
@@ -451,7 +491,7 @@ pub struct NewInvoice<'a> {
     pub offer: &'a str,
     pub bytes: u64,
     pub sat: u64,
-    pub days: u32,
+    pub term: Term,
     pub target: Option<&'a str>,
     pub quote: &'a str,
     pub quote_key: Option<&'a str>,
@@ -459,7 +499,7 @@ pub struct NewInvoice<'a> {
     pub expires: u64,
 }
 
-/// What is ordered: `bytes` for `days`, offered as `offer` for `sat`, by
+/// What is ordered: `bytes` for `term`, offered as `offer` for `sat`, by
 /// `buyer`, with a token of `mint` worth `value` whose proofs are `inputs`
 /// and hash to `receipt`; added to package `target`, or a package of its
 /// own.
@@ -470,7 +510,7 @@ pub struct NewOrder<'a> {
     pub offer: &'a str,
     pub bytes: u64,
     pub sat: u64,
-    pub days: u32,
+    pub term: Term,
     pub target: Option<&'a str>,
     pub receipt: &'a [u8; 32],
     pub value: u64,
@@ -813,7 +853,7 @@ impl Store {
     ) -> Result<(String, String), Refused> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        let until = if days == 0 { 0 } else { now + u64::from(days) * 86_400 };
+        let until = until_with(Term::Days(days), None, now);
         let made = Store::grant_in(&tx, bytes, until, members, label, now, None)?;
         tx.commit()?;
         Ok(made)
@@ -853,10 +893,7 @@ impl Store {
         if days == 0 && package.until != 0 && now >= package.until {
             return Err(Refused::Over);
         }
-        let until = match (package.until, days) {
-            (0, _) | (_, 0) => package.until,
-            (until, days) => until.max(now) + u64::from(days) * 86_400,
-        };
+        let until = until_with(Term::Days(days), Some(package.until), now);
         db.execute(
             "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
             params![id, as_i64(granted), as_i64(until)],
@@ -990,7 +1027,7 @@ impl Store {
 
     const ORDER: &str = "SELECT id, created, buyer, mint, offer, bytes, sat, days, target, receipt, value, outputs, \
                          paid, paid_sat, fee_sat, settled, package, inputs, method, quote, quote_key, request, \
-                         expires, ended, change, change_signed FROM orders";
+                         expires, ended, change, change_signed, seconds FROM orders";
 
     fn order_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Order> {
         Ok(Order {
@@ -1001,7 +1038,7 @@ impl Store {
             offer: row.get(4)?,
             bytes: as_u64(row.get(5)?),
             sat: as_u64(row.get(6)?),
-            days: u32::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+            term: term_of(row.get(7)?, row.get(26)?),
             target: row.get(8)?,
             receipt: row.get(9)?,
             value: as_u64(row.get(10)?),
@@ -1060,8 +1097,8 @@ impl Store {
         Store::tokens_in(&tx, id, tokens, now)?;
         tx.execute(
             "INSERT INTO orders (id, created, buyer, mint, offer, bytes, sat, days, target, receipt, value, inputs,
-                                 change)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                 change, seconds)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 id,
                 as_i64(now),
@@ -1070,12 +1107,13 @@ impl Store {
                 new.offer,
                 as_i64(new.bytes),
                 as_i64(new.sat),
-                i64::from(new.days),
+                term_columns(new.term).0,
                 new.target,
                 new.receipt.as_slice(),
                 as_i64(new.value),
                 new.inputs,
-                new.change
+                new.change,
+                term_columns(new.term).1
             ],
         )?;
         tx.commit()?;
@@ -1122,8 +1160,8 @@ impl Store {
         Store::tokens_in(&tx, id, tokens, now)?;
         tx.execute(
             "INSERT INTO orders (id, created, buyer, mint, offer, bytes, sat, days, target, receipt, value, inputs,
-                                 method, quote, quote_key, request, expires)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?7, '', ?15, ?11, ?12, ?13, ?14)",
+                                 method, quote, quote_key, request, expires, seconds)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?7, '', ?15, ?11, ?12, ?13, ?14, ?16)",
             params![
                 id,
                 as_i64(now),
@@ -1132,14 +1170,15 @@ impl Store {
                 new.offer,
                 as_i64(new.bytes),
                 as_i64(new.sat),
-                i64::from(new.days),
+                term_columns(new.term).0,
                 new.target,
                 receipt.finalize().as_slice(),
                 new.quote,
                 new.quote_key,
                 new.request,
                 as_i64(new.expires),
-                new.method
+                new.method,
+                term_columns(new.term).1
             ],
         )?;
         tx.commit()?;
@@ -1174,7 +1213,7 @@ impl Store {
 
     /// The newest order of this kind (by invoice, or by address) that
     /// waits for just what `asked` asks, at the price and for the bytes
-    /// and days it is offered at now, was asked for at `since` or after,
+    /// and term it is offered at now, was asked for at `since` or after,
     /// and does not end before `lasts`: what the same request, sent again,
     /// is answered with, of these the newest that was asked with the same
     /// tokens. Newest first.
@@ -1183,6 +1222,7 @@ impl Store {
             &self.db(),
             "WHERE paid = 0 AND ended = 0 AND method = ?7 AND buyer = ?1 AND mint = ?2 AND offer = ?3
                AND target IS ?4 AND created >= ?5 AND expires >= ?6 AND sat = ?8 AND bytes = ?9 AND days = ?10
+               AND seconds IS ?11
              ORDER BY created DESC, id",
             &[
                 &asked.buyer.to_string(),
@@ -1194,7 +1234,8 @@ impl Store {
                 &asked.method,
                 &as_i64(asked.sat),
                 &as_i64(asked.bytes),
-                &i64::from(asked.days),
+                &term_columns(asked.term).0,
+                &term_columns(asked.term).1,
             ],
         )?)
     }
@@ -1469,10 +1510,7 @@ impl Store {
         let (package, key) = match target {
             Some(package) => {
                 let granted = package.granted.saturating_add(order.bytes).min(MAX_BYTES);
-                let until = match (package.until, order.days) {
-                    (0, _) | (_, 0) => package.until,
-                    (until, days) => until.max(now) + u64::from(days) * 86_400,
-                };
+                let until = until_with(order.term, Some(package.until), now);
                 tx.execute(
                     "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
                     params![package.id, as_i64(granted), as_i64(until)],
@@ -1481,7 +1519,7 @@ impl Store {
             }
             None => {
                 let label = format!("bought: {}", order.offer);
-                let until = if order.days == 0 { 0 } else { now + u64::from(order.days) * 86_400 };
+                let until = until_with(order.term, None, now);
                 let (package, key) =
                     Store::grant_in(&tx, order.bytes, until, &[order.buyer], &label, now, Some(order.buyer))?;
                 (package, Some(key))
@@ -1491,7 +1529,8 @@ impl Store {
         // back as change, is what the mint took.
         let fee_sat = order.value.saturating_sub(paid_sat).saturating_sub(change_total(order.change.as_deref()));
         tx.execute(
-            "INSERT INTO credits (key, at, sat, mint, of_order, package, bytes, days) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO credits (key, at, sat, mint, of_order, package, bytes, days, seconds)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 format!("{}:{}", order.method, hex(&order.receipt)),
                 as_i64(now),
@@ -1500,7 +1539,8 @@ impl Store {
                 order.id,
                 package,
                 as_i64(order.bytes),
-                i64::from(order.days)
+                term_columns(order.term).0,
+                term_columns(order.term).1
             ],
         )?;
         tx.execute(
@@ -1534,7 +1574,7 @@ impl Store {
             let part = u128::from(of) * u128::from(sat) / u128::from(order.sat.max(1));
             u64::try_from(part).unwrap_or(u64::MAX).min(MAX_BYTES)
         };
-        let seconds = u64::from(order.days) * 86_400;
+        let seconds = order.term.seconds();
         let bytes = part(order.bytes, arrived) - part(order.bytes, order.paid_sat);
         let time = part(seconds, arrived) - part(seconds, order.paid_sat);
         // The package it went to before; or the one it was to be added to;
@@ -1547,7 +1587,7 @@ impl Store {
             Some(package) => {
                 let granted = package.granted.saturating_add(bytes).min(MAX_BYTES);
                 // As an invoice's order: one without an end keeps none.
-                let until = match (package.until, order.days) {
+                let until = match (package.until, order.term.seconds()) {
                     (0, _) | (_, 0) => package.until,
                     (until, _) => until.max(now).saturating_add(time),
                 };
@@ -1559,12 +1599,18 @@ impl Store {
             }
             None => {
                 let label = format!("bought: {}", order.offer);
-                let until = if order.days == 0 { 0 } else { now.saturating_add(time.max(60)) };
+                let until = if order.term.seconds() == 0 { 0 } else { now.saturating_add(time.max(60)) };
                 Store::grant_in(&tx, bytes.max(1), until, &[order.buyer], &label, now, Some(order.buyer))?.0
             }
         };
+        // The part of the term it bought, as the order's is written.
+        let (days, seconds) = match order.term {
+            Term::Days(_) => (as_i64(time / 86_400), None),
+            Term::Seconds(_) => (as_i64(time.div_ceil(86_400)), Some(as_i64(time))),
+        };
         tx.execute(
-            "INSERT INTO credits (key, at, sat, mint, of_order, package, bytes, days) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO credits (key, at, sat, mint, of_order, package, bytes, days, seconds)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 format!("{}:{}:{arrived}", order.method, hex(&order.receipt)),
                 as_i64(now),
@@ -1573,7 +1619,8 @@ impl Store {
                 order.id,
                 package,
                 as_i64(bytes),
-                as_i64(time / 86_400)
+                days,
+                seconds
             ],
         )?;
         tx.execute(
@@ -1877,6 +1924,50 @@ mod tests {
         assert_eq!(store.package(&second).unwrap().unwrap().members, vec![a(2)]);
     }
 
+    /// A term in seconds is kept as it is, beside the days it reaches into,
+    /// which a service from before reads; and so is what it buys.
+    #[test]
+    fn a_term_in_seconds_is_kept_with_its_days() {
+        let store = Store::in_memory();
+        let new = NewOrder {
+            buyer: a(1),
+            mint: "https://mint.example",
+            offer: "90m",
+            bytes: 1000,
+            sat: 10,
+            term: Term::Seconds(5400),
+            target: None,
+            receipt: &[7; 32],
+            value: 10,
+            inputs: "[]",
+            change: None,
+        };
+        store.order_begin("o1", &new, NOW).unwrap();
+        assert_eq!(store.order("o1").unwrap().unwrap().term, Term::Seconds(5400));
+        let columns = |table: &str| -> (i64, Option<i64>) {
+            store
+                .db()
+                .query_row(&format!("SELECT days, seconds FROM {table}"), [], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+        };
+        assert_eq!(columns("orders"), (1, Some(5400)));
+        let settled = store.order_settle("o1", 10, NOW).unwrap();
+        assert_eq!(settled.package.until, NOW + 5400);
+        assert_eq!(columns("credits"), (1, Some(5400)));
+    }
+
+    #[test]
+    fn an_end_counts_from_the_later_of_now_and_the_end_there_is() {
+        let (hour, day) = (Term::Seconds(3600), Term::Days(1));
+        assert_eq!(until_with(hour, None, NOW), NOW + 3600);
+        assert_eq!(until_with(day, None, NOW), NOW + 86_400);
+        assert_eq!(until_with(hour, Some(NOW + 10), NOW), NOW + 3610, "from its end");
+        assert_eq!(until_with(hour, Some(NOW - 10), NOW), NOW + 3600, "from now, its end passed");
+        assert_eq!(until_with(hour, Some(0), NOW), 0, "a package without an end keeps none");
+        assert_eq!(until_with(Term::Days(0), Some(NOW + 10), NOW), NOW + 10, "a term of nothing adds nothing");
+        assert_eq!(until_with(Term::Days(0), None, NOW), 0, "and grants no end");
+    }
+
     #[test]
     fn an_order_becomes_a_package_once() {
         let store = Store::in_memory();
@@ -1887,7 +1978,7 @@ mod tests {
                 offer: "1gb",
                 bytes: 1000,
                 sat: 10,
-                days: 1,
+                term: Term::Days(1),
                 target,
                 receipt,
                 value: 11,

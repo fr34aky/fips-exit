@@ -68,7 +68,9 @@ give away:
 ```sh
 ACCESS=paid
 PRICE_MSAT_PER_GB=2000000                   # millisatoshi a GB of 10^9 bytes: 2000 sat
-PACKAGES="1gb:1GB:1500:30 5gb:5GB:6000:90"  # optional: id:size:sat:days, sizes in bytes, MB, GB or TB
+PACKAGES="1gb:1GB:1500:30 5gb:5GB:6000:90"  # optional: id:size:sat:term, sizes in bytes, MB, GB or TB; the term in days,
+                                            # or in hours, minutes or seconds with h, m or s after it (1gb-3h:1GB:150:3h),
+                                            # 10 minutes and up, which older clients do not see
 MINTS="https://mint.example.org"            # optional: the Cashu mints whose tokens are taken, up to four, separated by spaces; none, nothing is sold
 PAY_PORT=5170                               # optional, the default
 WALLET_CAP=500000                           # optional, the default: the most the wallet may hold at a mint, in sat (0: any amount)

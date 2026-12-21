@@ -39,6 +39,12 @@
 //!                                        port on the exit's fips address
 //! ["mint", "https://…"]                  paid, up to 4: mints accepted
 //! ["package", id, bytes, sat, days]      paid, up to 8: prepaid packages
+//! ["package-seconds", id, bytes, sat, seconds]
+//!                                        paid: a package whose term is in
+//!                                        seconds, of [`MIN_PACKAGE_SECONDS`]
+//!                                        and up; up to 8 with the others.
+//!                                        A reader from before it passes it
+//!                                        over, and so is never sold one
 //! ["expiration", <unix seconds>]         NIP-40
 //! ```
 //!
@@ -128,6 +134,10 @@ pub const MAX_PACKAGE_ID: usize = 20;
 pub const MAX_PACKAGE_BYTES: u64 = 1_000_000_000_000_000;
 pub const MAX_PACKAGE_SAT: u64 = 100_000_000_000;
 pub const MAX_PACKAGE_DAYS: u32 = 3660;
+/// The bounds of a term in seconds: ten minutes, and as long as the longest
+/// in days.
+pub const MIN_PACKAGE_SECONDS: u32 = 600;
+pub const MAX_PACKAGE_SECONDS: u32 = MAX_PACKAGE_DAYS * 86_400;
 /// The fastest uplink an advert may say, in Mbit/s, and the most of `up`,
 /// in per mille.
 pub const MAX_UPLINK_MBIT: u32 = 100_000;
@@ -234,26 +244,76 @@ impl Method {
 }
 
 /// A prepaid package: so many bytes for so many satoshi, to be used within
-/// so many days.
+/// its term.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Package {
     /// What the exit calls it: 1 to 20 of `A-Z a-z 0-9 . _ -`.
     pub id: String,
     pub bytes: u64,
     pub sat: u64,
-    pub days: u32,
+    pub term: Term,
+}
+
+/// How long a package may be used, from when it is paid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Term {
+    /// So many days: what every reader knows.
+    Days(u32),
+    /// So many seconds: for an exit that serves for hours, as a phone does.
+    /// Said apart from the days (`package-seconds`, and `packages_seconds`
+    /// in the terms an exit gives), where a reader from before it does not
+    /// look: a term it would read as none.
+    Seconds(u32),
+}
+
+impl Term {
+    /// The term in seconds.
+    pub fn seconds(self) -> u64 {
+        match self {
+            Term::Days(days) => u64::from(days) * 86_400,
+            Term::Seconds(seconds) => u64::from(seconds),
+        }
+    }
+
+    fn is_valid(self) -> bool {
+        match self {
+            Term::Days(days) => (1..=MAX_PACKAGE_DAYS).contains(&days),
+            Term::Seconds(seconds) => (MIN_PACKAGE_SECONDS..=MAX_PACKAGE_SECONDS).contains(&seconds),
+        }
+    }
+}
+
+impl fmt::Display for Term {
+    /// As a person reads it: `30 days`, `1 day`, `3 h`, `1 h 30 min`,
+    /// `45 min`, `90 s`.
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match *self {
+            Term::Days(1) => f.write_str("1 day"),
+            Term::Days(days) => write!(f, "{days} days"),
+            Term::Seconds(seconds) => {
+                let (hours, minutes, rest) = (seconds / 3600, seconds % 3600 / 60, seconds % 60);
+                match (hours, minutes, rest) {
+                    (0, 0, s) => write!(f, "{s} s"),
+                    (h, m, 0) if h > 0 && m > 0 => write!(f, "{h} h {m} min"),
+                    (h, 0, 0) => write!(f, "{h} h"),
+                    (0, m, 0) => write!(f, "{m} min"),
+                    _ => write!(f, "{seconds} s"),
+                }
+            }
+        }
+    }
 }
 
 impl Package {
     /// Is the package within the bounds an advert may carry: a name of 1 to
-    /// 20 of `A-Z a-z 0-9 . _ -`, and a size, a price and days that are none
-    /// of them nothing and none above their limit?
+    /// 20 of `A-Z a-z 0-9 . _ -`, and a size, a price and a term that are
+    /// none of them nothing and none out of their bounds?
     pub fn is_valid(&self) -> bool {
         (1..=MAX_PACKAGE_ID).contains(&self.id.len())
             && self.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             && (1..=MAX_PACKAGE_BYTES).contains(&self.bytes)
             && (1..=MAX_PACKAGE_SAT).contains(&self.sat)
-            && (1..=MAX_PACKAGE_DAYS).contains(&self.days)
+            && self.term.is_valid()
     }
 }
 
@@ -324,16 +384,15 @@ impl Terms {
             mints.push(tag.get(1)?.clone());
         }
         let mut packages = Vec::new();
-        for tag in tags.iter().filter(|tag| name_is(tag, "package")) {
-            let [_, id, bytes, sat, days, ..] = tag.as_slice() else {
+        for tag in tags.iter().filter(|tag| name_is(tag, "package") || name_is(tag, "package-seconds")) {
+            let [name, id, bytes, sat, term, ..] = tag.as_slice() else {
                 return None;
             };
-            packages.push(Package {
-                id: id.clone(),
-                bytes: number(bytes, 16)?,
-                sat: number(sat, 12)?,
-                days: u32::try_from(number(days, 4)?).ok()?,
-            });
+            let term = match name.as_str() {
+                "package" => Term::Days(u32::try_from(number(term, 4)?).ok()?),
+                _ => Term::Seconds(u32::try_from(number(term, 9)?).ok()?),
+            };
+            packages.push(Package { id: id.clone(), bytes: number(bytes, 16)?, sat: number(sat, 12)?, term });
         }
         let terms = Terms { price_msat_per_gb, methods, port, mints, packages };
         terms.valid().then_some(terms)
@@ -559,12 +618,16 @@ impl Advert {
                 tags.push(tag(&["mint", mint]));
             }
             for package in &terms.packages {
+                let (name, term) = match package.term {
+                    Term::Days(days) => ("package", days),
+                    Term::Seconds(seconds) => ("package-seconds", seconds),
+                };
                 tags.push(tag(&[
-                    "package",
+                    name,
                     &package.id,
                     &package.bytes.to_string(),
                     &package.sat.to_string(),
-                    &package.days.to_string(),
+                    &term.to_string(),
                 ]));
             }
         }
@@ -671,7 +734,10 @@ mod tests {
                     id: text(&package["id"]),
                     bytes: number(&package["bytes"]),
                     sat: number(&package["sat"]),
-                    days: u32::try_from(number(&package["days"])).unwrap_or(u32::MAX),
+                    term: match package.get("seconds") {
+                        Some(seconds) => Term::Seconds(u32::try_from(number(seconds)).unwrap_or(u32::MAX)),
+                        None => Term::Days(u32::try_from(number(&package["days"])).unwrap_or(u32::MAX)),
+                    },
                 })
                 .collect(),
         });

@@ -65,6 +65,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use fips_exit_proto::Term;
 use http_body_util::Full;
 use hyper::header::{self, HeaderValue};
 use hyper::{Response, StatusCode};
@@ -270,7 +271,7 @@ pub async fn order(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Ins
         offer: &offer.id,
         bytes: offer.bytes,
         sat: offer.sat,
-        days: offer.days,
+        term: offer.term,
         target: target.as_deref(),
         quote: "",
         quote_key: None,
@@ -482,10 +483,13 @@ pub fn view(site: &Site, order: &Order) -> serde_json::Value {
         "method": order.method,
         "offer": order.offer,
         "bytes": order.bytes,
-        "days": order.days,
         "sat": order.sat,
         "mint": order.mint,
     });
+    match order.term {
+        Term::Days(days) => said["days"] = days.into(),
+        Term::Seconds(seconds) => said["seconds"] = seconds.into(),
+    }
     if order.paid {
         said["paid_sat"] = order.paid_sat.into();
         said["added"] = added(order).into();
@@ -822,7 +826,7 @@ fn pay_to(site: &Site, order: &Order) -> String {
 
 /// An order's page.
 fn order_page(site: &Site, caller: Ipv6Addr, order: &Order) -> Response<Full<Bytes>> {
-    let what = format!("{} ({}, {} days)", escape(&order.offer), bytes_shown(order.bytes), order.days);
+    let what = format!("{} ({}, {})", escape(&order.offer), bytes_shown(order.bytes), order.term);
     let back = "<p><a href=\"/\">Back</a></p>\n";
     let on_the_chain = order.method == ONCHAIN;
     let now = unix_now();
@@ -1091,7 +1095,7 @@ mod tests {
         let ordered = ask(&w.site, BUYER, "small", None).await.unwrap();
         let now = unix_now();
         assert_eq!((ordered.method.as_str(), ordered.buyer, ordered.offer.as_str()), ("bolt11", a(BUYER), "small"));
-        assert_eq!((ordered.sat, ordered.bytes, ordered.days, ordered.paid), (64, 10_000_000, 1, false));
+        assert_eq!((ordered.sat, ordered.bytes, ordered.term, ordered.paid), (64, 10_000_000, Term::Days(1), false));
         let request = ordered.request.clone().unwrap();
         assert!(request.starts_with("lnbc640n1"), "an invoice of 64 sat: {request}");
         assert!((now + 3500..=now + 3600).contains(&ordered.expires), "it ends when the mint says");
@@ -1499,7 +1503,7 @@ mod tests {
             offer: "small",
             bytes: 1,
             sat: 1,
-            days: 1,
+            term: Term::Days(1),
             target: None,
             quote: "q",
             quote_key: None,
@@ -1714,7 +1718,7 @@ mod tests {
                 offer: "small",
                 bytes: 10_000_000,
                 sat: 64,
-                days: 1,
+                term: Term::Days(1),
                 target: None,
                 quote: &format!("q{n}"),
                 quote_key: None,
@@ -1840,7 +1844,7 @@ mod tests {
             offer: "small",
             bytes: 10_000_000,
             sat: 64,
-            days: 1,
+            term: Term::Days(1),
             target: None,
             quote: "a-quote-the-mint-does-not-know",
             quote_key: None,
@@ -1879,7 +1883,7 @@ mod tests {
             offer: "small",
             bytes: 10_000_000,
             sat: 64,
-            days: 1,
+            term: Term::Days(1),
             target: None,
             quote: "q1",
             quote_key: None,
@@ -1914,7 +1918,7 @@ mod tests {
             offer: "small",
             bytes: 1_000,
             sat: 64,
-            days: 1,
+            term: Term::Days(1),
             target: None,
             quote: "q",
             quote_key: None,

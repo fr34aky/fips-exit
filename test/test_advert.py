@@ -1288,6 +1288,24 @@ class Command(AdvertCommand):
         with self.assertRaises(TypeError):
             x.cmd_wallet("empty")
 
+    def test_a_term_in_seconds_is_taken_from_the_service_and_tagged_apart(self):
+        line = ('terms {"price_msat_per_gb": 2000000, "methods": ["cashu"], "port": 5170, "mints": [], '
+                '"packages": [{"id": "1gb", "bytes": 1000000000, "sat": 1500, "days": 30}, '
+                '{"id": "3h", "bytes": 1000000000, "sat": 100, "seconds": 10800}]}')
+        with unittest.mock.patch.object(x, "payd", return_value=[line, "ok"]):
+            terms = x.offered()
+        self.assertEqual(terms["packages"], [{"id": "1gb", "bytes": 1000000000, "sat": 1500, "days": 30},
+                                             {"id": "3h", "bytes": 1000000000, "sat": 100, "seconds": 10800}])
+        advert = {"access": "paid", "name": "", "about": "", "expires": 1_800_010_800, "terms": terms}
+        tags = x.advert_tags(advert, 1_800_000_000)
+        self.assertIn(["package", "1gb", "1000000000", "1500", "30"], tags)
+        self.assertIn(["package-seconds", "3h", "1000000000", "100", "10800"], tags)
+        # A package with both, or neither, is not one the service says.
+        for term in ('"days": 1, "seconds": 3600', '"bits": 1'):
+            odd = line.replace('"seconds": 10800', term)
+            with unittest.mock.patch.object(x, "payd", return_value=[odd, "ok"]):
+                self.assertIsNone(x.offered(), odd)
+
     def test_no_service_is_said(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):

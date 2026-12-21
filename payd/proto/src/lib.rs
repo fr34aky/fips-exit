@@ -62,6 +62,10 @@ use std::fmt;
 /// What a client learnt of each exit it used, and what is shown of it.
 pub mod history;
 
+/// Change for a token worth more than what it pays: what the exit and a
+/// buyer with no internet compute alike.
+pub mod change;
+
 /// An operator's list of its exits, which the advert's `operator` tag
 /// points to.
 pub mod operator;

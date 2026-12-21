@@ -1,0 +1,35 @@
+{
+  "about": "Change for a token worth more than what it pays (docs/paying-offline.md; fips_exit_proto::change). fee: the mint's fee for inputs whose keysets take fees_ppk each, in sat, rounded up (NUT-02). due: the change of a token worth value, which costs fee to spend, for price; refused too-little where it does not pay the price, too-much where it is worth more than 10 times the price; amounts: what the change is given in, the largest first. fits: whether outputs of amounts may be given for change.",
+  "fee": [
+    {"fees_ppk": [], "fee": 0},
+    {"fees_ppk": [0, 0, 0], "fee": 0},
+    {"fees_ppk": [100], "fee": 1},
+    {"fees_ppk": [100, 100, 100, 100, 100, 100, 100, 100, 100, 100], "fee": 1},
+    {"fees_ppk": [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100], "fee": 2},
+    {"fees_ppk": [1000, 1000], "fee": 2},
+    {"fees_ppk": [1, 1000], "fee": 2}
+  ],
+  "due": [
+    {"value": 100, "fee": 0, "price": 100, "change": 0, "amounts": []},
+    {"value": 128, "fee": 0, "price": 100, "change": 28, "amounts": [16, 8, 4]},
+    {"value": 1000, "fee": 2, "price": 100, "change": 898, "amounts": [512, 256, 128, 2]},
+    {"value": 1000, "fee": 0, "price": 100, "change": 900, "amounts": [512, 256, 128, 4]},
+    {"value": 64, "fee": 1, "price": 50, "change": 13, "amounts": [8, 4, 1]},
+    {"value": 100, "fee": 1, "price": 100, "refused": "too-little"},
+    {"value": 99, "fee": 0, "price": 100, "refused": "too-little"},
+    {"value": 1001, "fee": 0, "price": 100, "refused": "too-much"},
+    {"value": 1001, "fee": 2, "price": 100, "refused": "too-much"}
+  ],
+  "fits": [
+    {"amounts": [16, 8, 4], "change": 28, "fits": true},
+    {"amounts": [4, 8, 16], "change": 28, "fits": true},
+    {"amounts": [8, 8, 8, 4], "change": 28, "fits": true},
+    {"amounts": [], "change": 0, "fits": true},
+    {"amounts": [16, 8], "change": 28, "fits": false},
+    {"amounts": [16, 8, 4, 1], "change": 28, "fits": false},
+    {"amounts": [12, 16], "change": 28, "fits": false},
+    {"amounts": [0, 16, 8, 4], "change": 28, "fits": false},
+    {"amounts": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], "change": 64, "fits": true},
+    {"amounts": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], "change": 65, "fits": false}
+  ]
+}

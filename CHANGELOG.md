@@ -26,7 +26,18 @@ balance and pays as with any channel.
 
 Part three: `GET /v1/mints/keys`, the keyset each mint that gives change
 signs sat with now, as the mint gives it (NUT-01), for a buyer with no
-internet whose wallet saw older keys. The client side follows.
+internet whose wallet saw older keys.
+
+Part four, the client side: `fips-exit-pay buy --token-file`, in a build
+with channels, asks for change where the exit gives it and the token is
+worth more than the price. The rest comes back as a token in a file of
+its own, unblinded from the mint's signatures, each checked by its DLEQ
+proof against the keys the exit passes on, which are checked to be of
+their id. What unblinds the change is kept before the order goes out, so
+the same command again gets the same change. The change rules both ends
+compute alike (the mint's fee, what is due, the amounts, the 10 times
+and the 64 outputs) are in `fips_exit_proto::change`, held to
+`vectors/change.json`.
 
 ## [0.18.0] - 2026-12-21
 

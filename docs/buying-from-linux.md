@@ -341,3 +341,32 @@ fips-exit-pay channel npub1… close                     # end it: what is left 
   stay in the file, under `channels`, however many channels end after it.
   The command sets a channel aside by itself, in the same way, when the
   mint says that nothing of it was ever locked.
+
+### Change for a larger token
+
+The same build takes change for a token worth more than the price
+([Paying with no internet](paying-offline.md)). Where the exit's terms
+say `"change": true`, `buy … --token-file` with a token worth more than
+the price asks for the rest back. The token may be worth up to 10 times the
+price. No mint is asked: the exit swaps the token and gives back the
+mint's signatures on outputs this node made. The change comes home as a
+token in a file beside what is kept (`<npub>.change-<token>.cashu`), which
+any Cashu wallet takes.
+
+- **The keys are the exit's word.** They come from `GET /v1/mints/keys`,
+  and are taken only if they are the keys their id names (NUT-02). Each
+  signature is checked against them by its DLEQ proof (NUT-12). Whether
+  they are the mint's keys only the mint can tell. A wallet that takes the
+  token asks it, so the change is what is at risk, never the purchase.
+- **What unblinds the change is kept before the order goes out**, in the
+  file of what is kept for the exit, with the token it came home as.
+  Whoever reads that file has them. The same command again, with the same
+  token, sends the same outputs and unblinds the answer the exit gives
+  again (for 7 days), whatever the terms say by then. What is kept of
+  change still to come is never dropped; where the exit turned the order
+  away and nothing can have been swapped, it is let go, and the same
+  token asks anew.
+- **No change is asked for** where the token is of an older keyset of its
+  mint than the one the exit passes on (its fee is not known here), or
+  where the exit gives none at the token's mint: the purchase is then as
+  before, and the command says why.

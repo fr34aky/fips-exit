@@ -90,11 +90,12 @@ const PER_SECOND: f64 = 1.0 / 6.0;
 const GIVE_UP: Duration = Duration::from_secs(600);
 /// How often open orders are looked at again.
 const AGAIN: Duration = Duration::from_secs(20);
-/// How many outputs the change of an order may be made of.
-pub const MOST_CHANGE_OUTPUTS: usize = 64;
+/// How many outputs the change of an order may be made of: as a buyer's
+/// wallet is held to it (`fips_exit_proto::change`).
+pub const MOST_CHANGE_OUTPUTS: usize = fips_exit_proto::change::MOST_OUTPUTS;
 /// How many times the price the token of an order that gives change may be
 /// worth.
-pub const MOST_TIMES_THE_PRICE: u64 = 10;
+pub const MOST_TIMES_THE_PRICE: u64 = fips_exit_proto::change::MOST_TIMES_THE_PRICE;
 /// How long the change of an order is given again, after it was paid.
 pub const CHANGE_KEPT: u64 = 7 * 86_400;
 

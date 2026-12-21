@@ -714,23 +714,22 @@ impl Store {
     }
 
     /// How many packages are live at `now` that somebody paid for: by an
-    /// order or a payment channel, which both leave a credit for the
-    /// package. A package the operator gave away counts once it is topped
-    /// up by a payment. What the advert says of it is a band of this
-    /// (`fips-exit`'s `active_band`), not the number.
+    /// order, which leaves a credit for the package, or by a payment
+    /// channel, which names the package it pays into from its first
+    /// payment (its credit comes only once it is collected). A package the
+    /// operator gave away counts once it is topped up by a payment. Live
+    /// as [`Package::standing`] says, in one query. What the advert says of
+    /// it is a band of this (`fips-exit`'s `active_band`), not the number.
     pub fn active_paid(&self, now: u64) -> Result<usize, Refused> {
-        let db = self.db();
-        let ids: Vec<String> = {
-            let mut query = db.prepare_cached("SELECT DISTINCT package FROM credits")?;
-            query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
-        };
-        let mut live = 0;
-        for id in &ids {
-            if Store::package_in(&db, id)?.is_some_and(|p| p.standing(now) == Standing::Live) {
-                live += 1;
-            }
-        }
-        Ok(live)
+        let live: i64 = self.db().query_row(
+            "SELECT count(*) FROM packages
+              WHERE revoked = 0 AND (until = 0 OR until > ?1) AND used_in + used_out < granted
+                AND id IN (SELECT package FROM credits
+                           UNION SELECT package FROM channels WHERE package IS NOT NULL)",
+            params![as_i64(now)],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(live).unwrap_or(0))
     }
 
     /// Put `members` into package `id` and take every other address out of
@@ -1864,6 +1863,20 @@ mod tests {
         store.grant(500, 2, &[a(5)], "", NOW).unwrap();
         assert_eq!(store.active_paid(NOW), Ok(2));
         assert_eq!(store.active_paid(NOW + 3 * 86_400), Ok(0), "over");
+        // A channel's package counts from its first payment, before the
+        // channel is collected and leaves a credit.
+        let (paid_by_channel, _) = store.grant(500, 1, &[a(6)], "", NOW).unwrap();
+        store
+            .db()
+            .execute(
+                "INSERT INTO channels (id, created, buyer, mint, params, funding, capacity, expiry, closes, package)
+                 VALUES ('c1', ?1, ?2, 'https://mint.example', '{}', '[]', 100, ?3, ?3, ?4)",
+                params![as_i64(NOW), a(6).to_string(), as_i64(NOW + 86_400), paid_by_channel],
+            )
+            .unwrap();
+        assert_eq!(store.active_paid(NOW), Ok(3));
+        store.revoke(&paid_by_channel).unwrap();
+        assert_eq!(store.active_paid(NOW), Ok(2), "revoked");
         let again = store.order_new_key("o4").unwrap().unwrap();
         assert_eq!(store.package_with_key(&again).unwrap().unwrap().id, own.package.id);
         // An order that is not there, and one that came to nothing.

@@ -871,6 +871,26 @@ class Command(AdvertCommand):
         self.configure(COUNTRY="DE")
         self.assertIn(["access", "allow-list"], json.loads(self.run_advert("show")[1])["tags"])
 
+    def test_an_exit_that_sells_says_its_live_packages_by_band(self):
+        self.configure(ACCESS="paid")
+        terms = f"terms {json.dumps(self.TERMS)}\nok\n"
+        for count, said in (("0", None), ("4", None), ("5", "5"), ("9", "5"), ("24", "10"), ("10000", "10000"),
+                            ("99999", "10000"), ("-3", None), ("lots", None)):
+            with self.subTest(count):
+                os.unlink(x.PAYD_ADMIN) if os.path.exists(x.PAYD_ADMIN) else None
+                self.service({"terms": terms, "active": f"ok {count}\n"})
+                tags = json.loads(self.run_advert("show")[1])["tags"]
+                self.assertEqual([tag for tag in tags if tag[0] == "active"], [["active", said]] if said else [])
+                if said:
+                    self.assertEqual(tags[tags.index(["active", said]) + 1][0], "price")
+        # A service from before `active`: nothing said, and the advert as before.
+        os.unlink(x.PAYD_ADMIN)
+        self.service({"terms": terms})
+        self.assertNotIn("active", [tag[0] for tag in json.loads(self.run_advert("show")[1])["tags"]])
+        # Not a paid exit: not asked.
+        self.configure()
+        self.assertNotIn("active", [tag[0] for tag in json.loads(self.run_advert("show")[1])["tags"]])
+
     def test_a_service_that_sells_nothing_is_not_a_paid_exit(self):
         self.configure(ACCESS="paid")
         not_selling = dict(self.TERMS, methods=[])

@@ -30,6 +30,9 @@
 //!                                        30 days the exit was up, in per
 //!                                        mille, as its advert's own hourly
 //!                                        runs found it
+//! ["active", "10"]                       optional, paid: at least this
+//!                                        many packages bought there are
+//!                                        live, one of [`ACTIVE_BANDS`]
 //! ["price", "2000000"]                   paid: millisatoshi per gigabyte
 //! ["pay", "bolt11", "cashu", …]          paid: the ways of paying on offer
 //! ["port", "5170"]                       paid: the payment service, a TCP
@@ -125,6 +128,11 @@ pub const MAX_PACKAGE_DAYS: u32 = 3660;
 /// in per mille.
 pub const MAX_UPLINK_MBIT: u32 = 100_000;
 pub const MAX_UP_PERMILLE: u16 = 1000;
+/// What `active` may say: the band the number of live packages bought at
+/// the exit is in, by its lower bound. Never the number, and nothing under
+/// the first band, so that one buyer's purchase does not show in the next
+/// hourly advert.
+pub const ACTIVE_BANDS: [u32; 11] = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000];
 /// An advert may be dated this far ahead (clocks differ), and may not claim
 /// to be valid for longer than this.
 pub const MAX_SKEW_SECS: u64 = 600;
@@ -348,6 +356,9 @@ pub struct Advert {
     /// The share of the last 30 days the exit says it was up, in per mille:
     /// 0 to [`MAX_UP_PERMILLE`]. The exit's word too.
     pub up_permille: Option<u16>,
+    /// At least how many packages bought there the exit says are live: one
+    /// of [`ACTIVE_BANDS`], said by a paid exit only. The exit's word too.
+    pub active_packages: Option<u32>,
     /// Unix seconds until which the advert is valid.
     pub expires: u64,
     /// What it costs: there if and only if `access` is [`Access::Paid`].
@@ -371,7 +382,8 @@ pub enum Invalid {
     Terms,
     /// The operator is not a key ([`operator::is_key`]).
     Operator,
-    /// The uplink or `up` is out of its bounds.
+    /// The uplink or `up` is out of its bounds, or `active` is not a band
+    /// or is said by an exit that does not sell.
     Figures,
 }
 
@@ -384,7 +396,9 @@ impl fmt::Display for Invalid {
             Invalid::AccessAndTerms => "terms go with access paid, and only with it",
             Invalid::Terms => "the terms are out of bounds",
             Invalid::Operator => "the operator is not a key: 64 lowercase hex digits",
-            Invalid::Figures => "the uplink is 1 to 100000 Mbit/s, and up 0 to 1000 per mille",
+            Invalid::Figures => {
+                "the uplink is 1 to 100000 Mbit/s, up 0 to 1000 per mille, and active one of the bands, at a paid exit"
+            }
         })
     }
 }
@@ -504,6 +518,7 @@ impl Advert {
         }
         if self.uplink_mbit.is_some_and(|mbit| !(1..=MAX_UPLINK_MBIT).contains(&mbit))
             || self.up_permille.is_some_and(|up| up > MAX_UP_PERMILLE)
+            || self.active_packages.is_some_and(|n| self.access != Access::Paid || !ACTIVE_BANDS.contains(&n))
         {
             return Err(Invalid::Figures);
         }
@@ -526,6 +541,9 @@ impl Advert {
         }
         if let Some(up) = self.up_permille {
             tags.push(tag(&["up", &up.to_string()]));
+        }
+        if let Some(active) = self.active_packages {
+            tags.push(tag(&["active", &active.to_string()]));
         }
         if let Some(terms) = &self.terms {
             tags.push(tag(&["price", &terms.price_msat_per_gb.to_string()]));
@@ -591,6 +609,10 @@ impl Advert {
         let figure = |name: &str, digits: usize| value(tags, name).flatten().and_then(|text| number(text, digits));
         let uplink_mbit = figure("uplink", 6).and_then(|mbit| u32::try_from(mbit).ok());
         let up_permille = figure("up", 4).and_then(|up| u16::try_from(up).ok());
+        // Not a band, or at an exit that sells nothing: says nothing.
+        let active_packages = figure("active", 5)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| access == Access::Paid && ACTIVE_BANDS.contains(n));
         Some(Advert {
             access,
             name: tidy(value(tags, "name").flatten().unwrap_or(""), MAX_NAME),
@@ -599,6 +621,7 @@ impl Advert {
             operator,
             uplink_mbit: uplink_mbit.filter(|mbit| (1..=MAX_UPLINK_MBIT).contains(mbit)),
             up_permille: up_permille.filter(|up| *up <= MAX_UP_PERMILLE),
+            active_packages,
             expires,
             terms,
         })
@@ -659,6 +682,10 @@ mod tests {
                 .get("up_permille")
                 .and_then(Value::as_u64)
                 .map(|up| u16::try_from(up).unwrap_or(u16::MAX)),
+            active_packages: value
+                .get("active_packages")
+                .and_then(Value::as_u64)
+                .map(|n| u32::try_from(n).unwrap_or(0)),
             expires: number(&value["expires"]),
             terms,
         }

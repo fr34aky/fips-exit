@@ -14,6 +14,7 @@
 //! members <id> <npub|address,…|->                 ok
 //! revoke <id>                                     ok
 //! packages                                        package <id> <standing> <granted> <used_in> <used_out> <until> <members|-> [label], … ok <n>
+//! active                                          ok <n>: the live packages somebody paid for
 //! orders                                          order <id> <paid|open> <created> <buyer> <offer> <sat> <paid sat> <fee sat> <package|-> <mint>, … ok <n>
 //! wallet                                          mint <url> <reached|away> <holds sat> <under way sat> <sold sat>, … ok <n>
 //! terms                                           terms <JSON: price_msat_per_gb, methods, port, mints, packages>, ok
@@ -143,6 +144,8 @@ pub fn answer(store: &Store, line: &str, now: u64) -> String {
                 out.push_str(&format!("ok {}\n", packages.len()));
                 Ok(out)
             }
+            // For the advert, which says a band of it (`fips-exit`).
+            ["active"] => Ok(format!("ok {}\n", store.active_paid(now).map_err(store_said)?)),
             ["orders"] => {
                 let orders = store.orders(MAX_ORDERS).map_err(store_said)?;
                 let mut out = String::new();
@@ -176,8 +179,8 @@ pub fn answer(store: &Store, line: &str, now: u64) -> String {
             }
             [] => Err("err syntax".into()),
             [
-                "grant" | "top-up" | "members" | "revoke" | "packages" | "orders" | "wallet" | "terms" | "token"
-                | "tokens" | "take-back" | "quote" | "pay" | "sweep" | "withdrawals",
+                "grant" | "top-up" | "members" | "revoke" | "packages" | "active" | "orders" | "wallet" | "terms"
+                | "token" | "tokens" | "take-back" | "quote" | "pay" | "sweep" | "withdrawals",
                 ..,
             ] => Err("err arguments".into()),
             _ => Err("err command".into()),
@@ -664,6 +667,8 @@ mod tests {
         bad("revoke nothing", "err no-package");
         bad("packages please", "err arguments");
         assert_eq!(answer(&store, "packages", NOW), "ok 0\n");
+        bad("active now", "err arguments");
+        assert_eq!(answer(&store, "active", NOW), "ok 0\n");
         assert!(answer(&store, "grant 1GB 0 fd99::2", NOW).starts_with("ok "));
         bad("grant 1GB 0 fd99::2", "err elsewhere fd99::2");
     }

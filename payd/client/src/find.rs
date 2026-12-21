@@ -1076,6 +1076,8 @@ fn others_lines(seen: &Seen, follows: Option<&HashSet<[u8; 32]>>, advert: &Adver
     let mut says: Vec<String> = Vec::new();
     says.extend(advert.uplink_mbit.map(|mbit| format!("{mbit} Mbit/s")));
     says.extend(advert.up_permille.map(|permille| format!("up {} of 30 days", percent(permille))));
+    // A band, by its lower bound: never the number (ACTIVE_BANDS).
+    says.extend(advert.active_packages.map(|band| format!("{}+ active packages", thousands(u64::from(band)))));
     if !says.is_empty() {
         lines.push(format!("it says: {}", says.join(", ")));
     }
@@ -1349,8 +1351,11 @@ pub(crate) fn find(asked: &Asked, around: &mut Around) -> Result<u8, Stop> {
                     "certified": age.certified, "periods": age.periods,
                 })),
                 "age_not_shown": seen.age_not_shown,
-                "says": (advert.uplink_mbit.is_some() || advert.up_permille.is_some()).then(|| json!({
+                "says": (advert.uplink_mbit.is_some() || advert.up_permille.is_some()
+                    || advert.active_packages.is_some())
+                .then(|| json!({
                     "uplink_mbit": advert.uplink_mbit, "up_permille": advert.up_permille,
+                    "active_packages": advert.active_packages,
                 })),
             });
             say!(around, "{}", ascii(&line));
@@ -2257,6 +2262,12 @@ pub(crate) mod tests {
                 "it says: 100 Mbit/s, up 99.5% of 30 days".into(),
                 "on Nostr since 2026-03-14 (proven), certified 9 of the 10 periods since".into(),
             ]
+        );
+        // A paid exit's live packages, by band.
+        let busy = Advert { active_packages: Some(2500), ..figures.clone() };
+        assert!(
+            others_lines(&seen, Some(&follows), &busy)
+                .contains(&"it says: 100 Mbit/s, up 99.5% of 30 days, 2,500+ active packages".to_string())
         );
         // Not knowing whom the user follows: the earliest name of each.
         assert_eq!(

@@ -7,6 +7,21 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+### Added
+
+- *Active packages* among the exit's own figures (phase 4d of the
+  reputation of exits, *The exit's own figures*): a paid exit's advert says
+  how many packages bought there are live, `["active", "25"]`, by the lower
+  bound of a band (5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000),
+  never the number and nothing under 5, so that one purchase does not show
+  in the next hourly advert. The payment service counts them for it with
+  a new `active` on its socket for the operator: live packages paid into by
+  an order or a payment channel, not those given away. `fips-exit-pay find`
+  shows it after the uplink and *up* (`it says: …, 25+ active packages`),
+  and `--json` as `says.active_packages`. fips-exit-proto reads it as
+  optional: an `active` that is not a band, or at an exit that does not
+  sell, says nothing. Clients before this list the exit as before.
+
 ## [0.17.0] - 2026-12-14
 
 The exit's age and its own figures, and what others can see of an exit in

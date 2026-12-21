@@ -85,6 +85,9 @@ pub struct Record {
     /// channel's funding and this node's change (`fund`), and not by this
     /// node: no mint is asked to lock it.
     pub by_exit: bool,
+    /// The exit locked it, and its answer did not carry the change: the
+    /// mint is asked for it (NUT-09), as soon as it can be.
+    pub change_due: bool,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -127,6 +130,7 @@ impl Record {
             "signed": self.signed,
             "add": self.add,
             "by_exit": self.by_exit,
+            "change_due": self.change_due,
         })
     }
 
@@ -158,6 +162,7 @@ impl Record {
                 _ => return Err(odd("package's key")),
             },
             by_exit: of["by_exit"].as_bool().unwrap_or(false),
+            change_due: of["change_due"].as_bool().unwrap_or(false),
         };
         let channel = record.channel()?;
         if of["channel"].as_str() != Some(channel.id()) {
@@ -415,6 +420,7 @@ fn planned(mint: &str, keyset: Keyset, text: &str, brought: u64, fee: u64, wante
         signed: vec![0],
         add: None,
         by_exit: false,
+        change_due: false,
     };
     // Refused here, where it would be refused by the exit: before
     // anything is locked.
@@ -483,7 +489,11 @@ pub fn funded(record: &mut Record, view: &Value) -> Result<(), String> {
         .map_err(|_| "the exit's answer carries no proofs of what is locked")?;
     channel.check_funding(&funding).map_err(|e| format!("what the exit says is locked: {e}"))?;
     let change = record.outputs("change", &record.keyset, record.over)?;
-    let proofs = match change.messages.is_empty() {
+    // The exit gives the change for a while only: what is locked is taken
+    // without it, and the change is asked of the mint.
+    let given = !view["change"]["signatures"].is_null();
+    record.change_due = !change.messages.is_empty() && !given;
+    let proofs = match change.messages.is_empty() || !given {
         true => Vec::new(),
         false => {
             let given = &view["change"];
@@ -500,6 +510,20 @@ pub fn funded(record: &mut Record, view: &Value) -> Result<(), String> {
     record.funding = funding;
     record.change = proofs;
     record.state = State::Locked;
+    Ok(())
+}
+
+/// The change of a channel the exit locked without giving it, asked of
+/// the mint (NUT-09): in `record`, where the mint signed it.
+pub fn change_found(mint: &Mint, record: &mut Record) -> Result<(), String> {
+    if !record.change_due {
+        return Ok(());
+    }
+    let change = record.outputs("change", &record.keyset, record.over)?;
+    if let Some(signatures) = mint.signed_all(&change.messages)? {
+        record.change = change.proofs(mint, &signatures)?;
+        record.change_due = false;
+    }
     Ok(())
 }
 
@@ -586,6 +610,7 @@ pub fn back(mint: &Mint, record: &mut Record, said: Option<&Said>, now: u64) -> 
             }
         }
     }
+    change_found(mint, record)?;
     let funding = record.funding.clone();
     let locked = mint.states(&funding)?;
     if locked.contains(&Spent::Pending) {
@@ -863,6 +888,29 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    /// An answer whose change the exit no longer gives: what is locked is
+    /// taken, and the change is asked of the mint.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn change_the_exit_no_longer_gives_is_found_at_the_mint() {
+        let (url, token) = mint_and_token(0, 400).await;
+        tokio::task::spawn_blocking(move || {
+            let mint = Mint::at(&url).unwrap();
+            let payee = SecretKey::generate();
+            let mut record = plan(&mint, &token, &wanted(&payee, 200, 3600)).unwrap();
+            record.by_exit = true;
+            let mut view = exit_funds(&mint, &record, &payee);
+            view.as_object_mut().unwrap().remove("change");
+            funded(&mut record, &view).unwrap();
+            assert!(record.change_due && record.change.is_empty());
+            assert!(Record::read(&record.written()).unwrap().change_due);
+            change_found(&mint, &mut record).unwrap();
+            assert!(!record.change_due);
+            assert_eq!(worth(&record.change), record.over);
+        })
+        .await
+        .unwrap();
     }
 
     /// An answer of the exit's that was lost: what it locked is found at the

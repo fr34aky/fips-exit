@@ -2658,6 +2658,12 @@ mod tests {
             assert_eq!(payer::worth_of(&record.funding), record.params.funding);
             assert_eq!(payer::worth_of(&record.change), record.over);
             assert!(record.over > 0);
+            // Asked about later: the first signature is sent again, should
+            // it not have arrived.
+            let view = json!({ "channel": record.id(), "state": "open", "balance": 0 });
+            let (ended, _, err, asked) = against(&format!("channel {NPUB}"), vec![ok(&view), ok(&view)], &state);
+            assert_eq!(ended, DONE, "{err}");
+            assert!(asked[1].contains("\"balance\":0") && asked[1].contains("\"signature\""), "{asked:?}");
             let _ = std::fs::remove_dir_all(&state);
         })
         .await
@@ -2689,8 +2695,9 @@ mod tests {
             let refused =
                 http::testing::json("400 Bad Request", "{\"error\":\"Not that change.\",\"code\":\"change\"}");
             let (ended, _, err, _) = against(&line, vec![ok(&terms), ok(&passed_on), refused], &state);
-            assert!(ended == FAILED && err.contains("nothing is kept of the channel"), "{err}");
+            assert!(ended == FAILED && err.contains("set aside"), "{err}");
             assert!(kept.channel(NPUB).is_none());
+            assert_eq!(kept.channels_over(NPUB).len(), 1, "the key is set aside, not thrown away");
             let not_yet =
                 http::testing::json("503 Service Unavailable", "{\"error\":\"Not known yet.\",\"code\":\"not-yet\"}");
             let (ended, _, err, _) = against(&line, vec![ok(&terms), ok(&passed_on), not_yet], &state);

@@ -883,7 +883,7 @@ pub async fn buy(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Insta
                 mint.name
             )));
         }
-        let keys = mint.change_keys(None).await.map_err(|_| Fault::MintAway(mint.name.clone()))?;
+        let keys = mint.change_now().ok_or_else(|| Fault::MintAway(mint.name.clone()))?;
         let target =
             fits_change(site, desk, caller, offer, key.as_deref(), &look, &keys, &asked_change.outputs).await?;
         Ok((look, target, Some((keys, asked_change.outputs.clone()))))
@@ -1406,8 +1406,10 @@ pub fn change_given(site: &Site, id: &str) -> Option<serde_json::Value> {
     Some(serde_json::json!({"outputs": change["outputs"], "signatures": signatures}))
 }
 
-/// The keys each mint that gives change signs sat with now, as this exit's
-/// wallet has them from the mint (docs/paying-offline.md, *When the mint's
+/// The keys each mint that gives change signs sat with, as it said when it
+/// was last reached (every 15 minutes, and sooner while it fails): nothing
+/// is asked of a mint for a request, which anyone on the mesh can send. As
+/// this exit's wallet has them from the mint (docs/paying-offline.md, *When the mint's
 /// keys changed*): for a buyer with no internet whose wallet saw other
 /// keys, which the mint would refuse its change outputs of. By the mint's
 /// address, as the terms name it: the keyset as the mint gives it (NUT-01),
@@ -1415,11 +1417,11 @@ pub fn change_given(site: &Site, id: &str) -> Option<serde_json::Value> {
 /// checks that they are the keys of that id (NUT-02: the id of version 2
 /// is of the unit, the fee and the expiry too); that they are the mint's it
 /// can check only with the mint.
-pub async fn mint_keys(site: &Site) -> Response<Full<Bytes>> {
+pub fn mint_keys(site: &Site) -> Response<Full<Bytes>> {
     let mut all = serde_json::Map::new();
     if let Some(desk) = &site.desk {
         for mint in desk.wallets.mints.iter().filter(|mint| mint.ready() && mint.gives_change()) {
-            if let Ok(keys) = mint.change_keys(None).await {
+            if let Some(keys) = mint.change_now() {
                 let by_amount: serde_json::Map<String, serde_json::Value> =
                     keys.keys.iter().map(|(amount, key)| (amount.to_string(), key.to_hex().into())).collect();
                 let mut keyset = serde_json::json!({
@@ -2770,7 +2772,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_mints_keys_are_given_for_change() {
         let w = world(0, GIVE_UP).await;
-        let answer = mint_keys(&w.site).await;
+        let answer = mint_keys(&w.site);
         assert_eq!(answer.status(), StatusCode::OK);
         let body = answer.into_body().collect().await.unwrap().to_bytes();
         let all: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -2781,9 +2783,15 @@ mod tests {
         let keyset: cdk::nuts::KeySet = serde_json::from_value(given.clone()).unwrap();
         keyset.verify_id().expect("the keys are of their id");
         assert_eq!(keyset.id, keys.id);
+        // Answered from what was kept when the mint was reached: nothing is
+        // asked of the mint for a request, which is answered while it is away.
+        w.proxy.go_away();
+        let body = mint_keys(&w.site).into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), all);
+        w.proxy.pass();
         // None for a mint that gives no change.
         w.the_mint().set_gives_change(false);
-        let body = mint_keys(&w.site).await.into_body().collect().await.unwrap().to_bytes();
+        let body = mint_keys(&w.site).into_body().collect().await.unwrap().to_bytes();
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), serde_json::json!({}));
     }
 }

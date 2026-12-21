@@ -169,8 +169,10 @@ exit, which is online, passes on the current keys of its mints:
 GET /v1/mints/keys      {"<mint url>": {"id": "01ab…", "unit": "sat", "keys": {…}, "input_fee_ppk": n, "final_expiry"?: t}, …}
 ```
 
-Each is the keyset the mint signs sat with now, as the mint gives it
-(NUT-01), for each mint that gives change. The buyer checks that the keys
+Each is the keyset the mint signs sat with, as the mint gives it (NUT-01),
+for each mint that gives change: as the mint said when the exit last
+reached it, every 15 minutes (sooner while it fails). Nothing is asked of a
+mint for this request, which anyone on the mesh can send. The buyer checks that the keys
 give their keyset id (NUT-02: an id of version 2 is of the unit, the fee
 and the expiry too, so they are passed on as well). It cannot
 check offline that the keyset is the mint's: an exit that gave keys of its

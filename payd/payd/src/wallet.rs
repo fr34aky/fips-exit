@@ -382,6 +382,10 @@ pub struct Mint {
     /// asked: what orders that gave change paid is to be found again too,
     /// as the seed's counter does not reach it.
     recounted: AtomicBool,
+    /// The keyset it signs sat with, as it said when it was last reached:
+    /// what change is made in, and what is given to buyers whose wallets
+    /// saw older keys. None until it is reached.
+    change_now: std::sync::Mutex<Option<ChangeKeys>>,
     /// What the wallet held here when that was last asked, in sat; and the
     /// most it may hold (0: any amount), from where on nothing is sold.
     held: AtomicU64,
@@ -432,6 +436,10 @@ impl Mint {
             if !keysets.iter().any(|keyset| keyset.unit == CurrencyUnit::Sat) {
                 return Err("it has no keys for sat".to_string());
             }
+            // Which it signs with now, as it says now: what the wallet keeps
+            // of it may be an hour old, or older where the mint failed to
+            // say since.
+            let signs_with = within(self.wallet.mint_connector().get_mint_keysets()).await?.keysets;
             // Whether it gives invoices, as it says itself (NUT-04).
             let version = info.version.as_ref().map(|v| format!("{} {}", v.name, v.version)).unwrap_or_default();
             *self.version.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = version;
@@ -439,6 +447,12 @@ impl Mint {
             *self.chain.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Chain::of(&info);
             self.offers.store(pays_offers(&info), Ordering::Relaxed);
             self.proves.store(info.nuts.nut12.supported, Ordering::Relaxed);
+            // The keyset change is made in, as the mint says now, and not as
+            // the wallet keeps it (for an hour, or longer where the mint
+            // fails to say): what is given and taken until it is reached
+            // again.
+            let change = self.change_keys_asked(&signs_with).await.ok();
+            *self.change_now.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = change;
             if self.count_first.load(Ordering::Relaxed) || self.look_ahead.load(Ordering::Relaxed) {
                 let _turn = self.turn.lock().await;
                 if self.count_first.load(Ordering::Relaxed) || self.behind().await? {
@@ -772,6 +786,12 @@ impl Mint {
     /// offers (NUT-25)?
     pub fn pays_offers(&self) -> bool {
         self.offers.load(Ordering::Relaxed)
+    }
+
+    /// The keyset change is made in at this mint, as it said when it was
+    /// last reached.
+    pub fn change_now(&self) -> Option<ChangeKeys> {
+        self.change_now.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
     /// Whether change is given at this mint: it proves its signatures.
@@ -1275,6 +1295,7 @@ impl Wallets {
                 offers: AtomicBool::new(remembered.as_ref().is_some_and(pays_offers)),
                 proves: AtomicBool::new(remembered.as_ref().is_some_and(|info| info.nuts.nut12.supported)),
                 recounted: AtomicBool::new(false),
+                change_now: std::sync::Mutex::new(None),
                 held: AtomicU64::new(0),
                 cap: AtomicU64::new(0),
                 out: std::sync::Mutex::new(Vec::new()),

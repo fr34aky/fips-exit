@@ -105,6 +105,26 @@ impl Mint {
         })
     }
 
+    /// The keyset the mint signs sat with now, asked of the mint itself and
+    /// not of what the wallet keeps of it, and checked to be of its id.
+    /// One question to the mint, its keysets (which [`Mint::reach`] asks
+    /// anyway), and the keys of the one it signs with only where the wallet
+    /// does not have them: a mint's requests are counted, and what is
+    /// asked here is not asked for anything else.
+    pub async fn change_keys_asked(&self, keysets: &[cdk::nuts::KeySetInfo]) -> Result<ChangeKeys, String> {
+        // Of those it signs sat with, the one that costs least to spend, as
+        // the wallet library takes it.
+        let id = keysets
+            .iter()
+            .filter(|keyset| keyset.unit == CurrencyUnit::Sat && keyset.active)
+            .min_by_key(|keyset| keyset.input_fee_ppk)
+            .ok_or("the mint signs sat with no keyset")?
+            .id;
+        // A keyset's keys are what its id says (checked): known once, they
+        // are known.
+        self.change_keys(Some(id)).await
+    }
+
     /// A scalar of the seed's for `label`.
     fn order_scalar(&self, label: &str) -> SecretKey {
         for round in 0u8..=255 {

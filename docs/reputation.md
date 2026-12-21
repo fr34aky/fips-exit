@@ -21,8 +21,7 @@ carries.
 
 ## Status
 
-Every phase is built and released but 4d, which is built and not
-released yet. What is not built is one proposal:
+Every phase is built and released. What is not built is one proposal:
 *followed by N people you follow* beside a named report (*A name to a
 report*).
 
@@ -38,7 +37,7 @@ report*).
 | 4a | Certificates stamped with OpenTimestamps; the relay on the mesh keeps the proofs; the exit's own figures in its advert | 0.17.0 | |
 | 4b | The exit's age and its own figures in `find` | 0.17.0 | |
 | 4c | The same in fips2go, behind an (i); the uplink in fips2go's exit and fips-ui's exit page | | fips2go 0.21.0, fips-ui 0.22.0 |
-| 4d | *Active packages*, by band, in the advert and in `find` | Unreleased | not yet |
+| 4d | *Active packages*, by band, in the advert and in `find`; what the advert said, in its run state for fips-ui | 0.18.0 | fips-ui (*Last advert*), fips2go to come |
 | 5 | Operators that want to be known: the operator's list, *run by* | 0.11.0, and on the relay on the mesh's host | fips2go 0.20.0, fips-ui 0.21.0 |
 
 What is marked *to be tried* is something the design rests on that nobody

@@ -101,9 +101,9 @@ carrier without one, as the daemon's, changes nothing.
 
 A wallet's first seed is made where links are refused, as in an Android
 app: it was given its name with a hard link, which Android's SELinux
-refuses to every app, so the library could not start on a phone. It is
-renamed there instead, after a look that no seed is there yet; where links
-are allowed nothing changes.
+refuses to every app, so the library could not start on a phone. On
+Android it is renamed there instead, after a look that no seed is there
+yet; elsewhere nothing changes.
 
 ## [0.18.0] - 2026-12-21
 

@@ -99,6 +99,12 @@ that writes the order; a package settled late ends with the room all the
 same; a token alone pays; and `resume` moves no end past the room's. A
 carrier without one, as the daemon's, changes nothing.
 
+A wallet's first seed is made where links are refused, as in an Android
+app: it was given its name with a hard link, which Android's SELinux
+refuses to every app, so the library could not start on a phone. It is
+renamed there instead, after a look that no seed is there yet; where links
+are allowed nothing changes.
+
 ## [0.18.0] - 2026-12-21
 
 How busy an exit is, among its own figures: phase 4d of the [reputation of

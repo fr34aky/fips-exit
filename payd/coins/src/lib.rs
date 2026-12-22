@@ -25,6 +25,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cdk::amount::{Amount, FeeAndAmounts, SplitTarget};
@@ -40,6 +41,7 @@ use cdk::wallet::types::{
 };
 use cdk::wallet::{PreparedMelt, PreparedSend, RecoveryReport, Restored, SendKind, SendOptions, Wallet};
 use cdk::{Error, ensure_cdk};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -62,6 +64,10 @@ const ASKED: u64 = 60 * 60;
 
 /// Proofs, or outputs, a mint is asked about at once: it may bound how many.
 const AT_ONCE: usize = 100;
+
+/// So many outputs in a row that the mint did not sign are the end of what a
+/// wallet made (NUT-13: three hundred).
+const EMPTY: u32 = 300;
 
 /// How long a mint may take for an exchange it was asked for before.
 const AGAIN: Duration = Duration::from_secs(8);
@@ -254,46 +260,205 @@ pub async fn strike_spent(wallet: &Wallet, each: Duration, looked: &mut Looked) 
     Ok(())
 }
 
-/// Find again, from its seed, what the wallet has at the mint: the library's
-/// own, which gives back every proof that is unspent, whoever holds it. What
-/// an exchange that was cut off holds, or a token that is out, or a payment
-/// under way, it holds again after, also where the mint took longer than
-/// `most`: that is not for the caller to give up on.
-pub async fn restore(wallet: &Wallet, most: Duration) -> Result<Restored, Error> {
-    cut_off(wallet).await?;
-    let store = &wallet.localstore;
-    let mut held = Vec::new();
-    for saga in begun(wallet).await? {
-        held.push((saga.id, store.get_reserved_proofs(&saga.id).await?));
+/// Where more of a wallet's may be than [`restore`] finds: of each keyset,
+/// from which of its outputs on, and to which. [`look_further`] goes on with
+/// what is left of it, and it can be kept meanwhile.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Further(Vec<(Id, u32, u32)>);
+
+impl Further {
+    /// Whether nothing is left of it.
+    pub fn is_done(&self) -> bool {
+        self.0.is_empty()
     }
-    let found = tokio::time::timeout(most, wallet.restore()).await.unwrap_or(Err(Error::Timeout));
-    for (id, its) in held.into_iter().filter(|(_, its)| !its.is_empty()) {
-        let there = store.get_proofs_by_ys(its.iter().map(|its| its.y).collect()).await?;
-        // Found at the mint, and nobody's now. Pending is what the mint is
-        // still at work on: for the same.
-        let freed = |y: &PublicKey| {
-            there.iter().any(|info| {
-                info.y == *y
-                    && info.used_by_operation != Some(id)
-                    && matches!(info.state, State::Unspent | State::Pending)
-            })
-        };
-        let freed: Vec<_> = its.iter().filter(|its| freed(&its.y)).collect();
-        if freed.is_empty() {
-            continue;
+}
+
+/// Find again, from its seed, what the wallet has at the mint, for `most`
+/// long: what was found until then is kept. What an exchange that was cut
+/// off holds, or a token that is out, or a payment under way, stays with
+/// that. `seed` is as in [`token`]. Looked for is what comes from the first
+/// output on, and from the wallet's own count on, each till there is no
+/// more for a while.
+///
+/// The library's own (cdk 0.18.3) gives those back too, and counts on by as
+/// far as the wallet had come, each time, in place of going on from there:
+/// what a wallet in use made after it is then too far on to be found from
+/// the seed. Where there may be such is given back, for [`look_further`].
+pub async fn restore(wallet: &Wallet, seed: &[u8; 64], most: Duration) -> Result<(Restored, Further), Error> {
+    let (mut sums, mut further) = (Restored::default(), Further::default());
+    let search = async {
+        // What is learnt of its keysets is kept under a mint that is known.
+        if wallet.localstore.get_mint(wallet.mint_url.clone()).await?.is_none() {
+            wallet.fetch_mint_info().await?;
         }
-        let ys: Vec<_> = freed.iter().map(|its| its.y).collect();
-        store.update_proofs_state(ys.clone(), State::Unspent).await?;
-        store.reserve_proofs(ys, &id).await?;
-        // Those of a token that is out are kept as that, not as reserved.
-        for state in [State::PendingSpent, State::Pending] {
-            let ys: Vec<_> = freed.iter().filter(|its| its.state == state).map(|its| its.y).collect();
-            if !ys.is_empty() {
-                store.update_proofs_state(ys, state).await?;
+        for keyset in wallet.keysets(KeysetLoadPolicy::Refresh).await? {
+            let count = wallet.localstore.increment_keyset_counter(&keyset.id, 0).await?;
+            let (mut looked, mut next) = find(wallet, seed, &keyset, 0..EMPTY, &mut sums).await?;
+            let end = count.saturating_add(EMPTY);
+            if end > looked {
+                if count > looked {
+                    further.0.push((keyset.id, looked, count));
+                }
+                let (to, more) = find(wallet, seed, &keyset, looked.max(count)..end, &mut sums).await?;
+                (looked, next) = (to, next.max(more));
+            }
+            if skipped(next) > looked {
+                further.0.push((keyset.id, looked, skipped(next)));
             }
         }
+        Ok(())
+    };
+    tokio::time::timeout(most, search).await.unwrap_or(Err(Error::Timeout))?;
+    Ok((sums, further))
+}
+
+/// Look where more may be, and on from what is found there: through `most`
+/// hundreds of outputs, each of which takes the mint two requests at the
+/// most. What is found is added to `sums`, and what was looked through is
+/// taken off `further`: this can be given up on at any time, and goes on
+/// from there. A keyset the mint does not answer for is left for last, here
+/// and the next time, and why is given back.
+pub async fn look_further(
+    wallet: &Wallet,
+    seed: &[u8; 64],
+    further: &mut Further,
+    sums: &mut Restored,
+    most: usize,
+) -> Result<(), Error> {
+    let (mut failed, mut why) = (0, None);
+    for _ in 0..most {
+        let Some(&(id, from, _)) = further.0.get(..further.0.len().saturating_sub(failed)).and_then(<[_]>::first)
+        else {
+            break;
+        };
+        // Behind the others till it is answered, also where this is given
+        // up on meanwhile.
+        further.0.rotate_left(1);
+        let asked = match wallet.keyset(id).await {
+            Ok(keyset) => batch(wallet, seed, &keyset, from, sums).await,
+            Err(e) => Err(e),
+        };
+        let next = match asked {
+            Ok(next) => next,
+            // Its mint has no such keyset any more.
+            Err(Error::UnknownKeySet) => {
+                further.0.retain(|(of, ..)| *of != id);
+                continue;
+            }
+            Err(e) => {
+                (failed, why) = (failed + 1, Some(e));
+                continue;
+            }
+        };
+        further.0.rotate_right(1);
+        let last = further.0.iter_mut().filter(|(of, ..)| *of == id).max_by_key(|(.., to)| *to);
+        if let (Some((.., to)), Some(next)) = (last, next) {
+            *to = (*to).max(skipped(next));
+        }
+        let (_, looked, to) = &mut further.0[0];
+        *looked = from.saturating_add(AT_ONCE as u32);
+        if *looked >= *to {
+            further.0.remove(0);
+        }
     }
-    found
+    why.map_or(Ok(()), Err)
+}
+
+/// How far on there may be more, after the library skipped twice as much as
+/// there was (`next`: what comes after the last of that).
+fn skipped(next: u32) -> u32 {
+    next.saturating_mul(3).saturating_add(EMPTY)
+}
+
+/// Find what the wallet has of `keyset` among the outputs `there`, and on
+/// from any found till no more is. How far that went, and what comes after
+/// the last that was found (0 where none was).
+async fn find(
+    wallet: &Wallet,
+    seed: &[u8; 64],
+    keyset: &KeySet,
+    there: Range<u32>,
+    sums: &mut Restored,
+) -> Result<(u32, u32), Error> {
+    let (mut from, mut till, mut next) = (there.start, there.end, 0);
+    while from < till {
+        if let Some(more) = batch(wallet, seed, keyset, from, sums).await? {
+            next = more;
+            till = till.max(more.saturating_add(EMPTY));
+        }
+        from = from.saturating_add(AT_ONCE as u32);
+    }
+    Ok((from, next))
+}
+
+/// The same of the hundred outputs from `from` on, at once: what comes after
+/// the last that was found. Whoever gives up on this can ask it again.
+async fn batch(
+    wallet: &Wallet,
+    seed: &[u8; 64],
+    keyset: &KeySet,
+    from: u32,
+    sums: &mut Restored,
+) -> Result<Option<u32>, Error> {
+    let (store, mint) = (&wallet.localstore, wallet.mint_connector());
+    let not_said = |what: &str| Error::InvalidMintResponse(what.into());
+    let secrets = PreMintSecrets::restore_batch(keyset.id, seed, from, from.saturating_add(AT_ONCE as u32))?;
+    let answer = mint.post_restore(RestoreRequest { outputs: secrets.blinded_messages() }).await?;
+    // It says for what sum it signed each: that was not kept.
+    let signed = |mut output: BlindedMessage| {
+        let at = answer.outputs.iter().position(|said| said.blinded_secret == output.blinded_secret)?;
+        let signature = answer.signatures.get(at)?.clone();
+        output.amount = signature.amount;
+        Some((output, signature))
+    };
+    let (outputs, signed): (Vec<_>, Vec<_>) = secrets.blinded_messages().into_iter().filter_map(signed).unzip();
+    ensure_cdk!(
+        answer.outputs.len() == answer.signatures.len() && answer.outputs.len() == outputs.len(),
+        not_said("what it signed is not what it was asked for")
+    );
+    let mut made = made_of(wallet, keyset, &outputs, signed, secrets)?;
+    let Some(last) = made.iter().filter_map(|made| made.derivation_index).max() else { return Ok(None) };
+
+    let ys: Vec<_> = made.iter().map(|made| made.y).collect();
+    let said = mint.post_check_state(CheckStateRequest { ys }).await?.states;
+    let mut its = Restored::default();
+    for made in &mut made {
+        let state = said.iter().find(|said| said.y == made.y).map(|said| said.state);
+        let sum = match state {
+            Some(State::Unspent) => &mut its.unspent,
+            Some(State::Pending) => &mut its.pending,
+            Some(State::Spent) => &mut its.spent,
+            _ => return Err(not_said("it is to say of each proof whether it is spent")),
+        };
+        *sum = sum.checked_add(made.proof.amount).ok_or(Error::AmountOverflow)?;
+        made.state = state.unwrap_or(State::Pending);
+    }
+    let sum = |a: Amount, b: Amount| a.checked_add(b).ok_or(Error::AmountOverflow);
+    let all = Restored {
+        unspent: sum(sums.unspent, its.unspent)?,
+        spent: sum(sums.spent, its.spent)?,
+        pending: sum(sums.pending, its.pending)?,
+    };
+    // Those that are spent are that, whoever holds them.
+    let spent: Vec<_> = made.iter().filter(|made| made.state == State::Spent).map(|made| made.y).collect();
+    if !spent.is_empty() {
+        store.update_proofs_state(spent, State::Spent).await?;
+    }
+    let mut held = HashSet::new();
+    for saga in begun(wallet).await? {
+        held.extend(store.get_reserved_proofs(&saga.id).await?.into_iter().map(|its| its.y));
+    }
+    made.retain(|made| made.state != State::Spent && !held.contains(&made.y));
+    if !made.is_empty() {
+        store.update_proofs(made, vec![]).await?;
+    }
+    // It goes on from there, once they are kept.
+    let (next, count) = (last.saturating_add(1), store.increment_keyset_counter(&keyset.id, 0).await?);
+    if next > count {
+        store.increment_keyset_counter(&keyset.id, next - count).await?;
+    }
+    *sums = all;
+    Ok(Some(next))
 }
 
 /// Whether an exchange that was cut off is left, whatever it holds.

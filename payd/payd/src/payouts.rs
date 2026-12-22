@@ -162,6 +162,9 @@ pub async fn start(site: &Site) {
         if let Err(e) = mint.let_go().await {
             eprintln!("fips-exit-payd: {}: what was held for a token is not let go: {e}", mint.name);
         }
+        if let Err(e) = mint.keep_out_found().await {
+            eprintln!("fips-exit-payd: {}: the tokens that are out are not kept as that: {e}", mint.name);
+        }
         let _ = mint.balance().await;
     }
 }
@@ -503,7 +506,8 @@ pub async fn settle(site: &Site, mint: &Mint) -> usize {
         }
     };
     let to_finish = mint.to_finish().await;
-    if begun.is_empty() && out.is_empty() && !mint.to_look_over() && !to_finish {
+    let to_look = mint.to_look_over() || mint.to_look_further().await;
+    if begun.is_empty() && out.is_empty() && !to_look && !to_finish {
         return 0;
     }
     let _turn = mint.turn.lock().await;
@@ -581,6 +585,7 @@ pub async fn settle(site: &Site, mint: &Mint) -> usize {
         );
     }
     mint.glance_over().await;
+    mint.glance_further().await;
     let _ = mint.balance().await;
     under_way
 }

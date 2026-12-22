@@ -2654,6 +2654,52 @@ mod tests {
         assert!(!dir.join("seed").exists());
     }
 
+    /// What a wallet made too far on to be counted from its seed at once is
+    /// looked for after that, a little at a time, and on from there after a
+    /// stop.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_seed_finds_what_is_further_on_too() {
+        let w = world(0, GIVE_UP).await;
+        for skipped in [150, 400] {
+            w.site.desk.as_ref().unwrap().wallets.mints[0].skip_outputs(skipped).await;
+            w.buy(BUYER, "small", &w.token(64).await, None).await.unwrap();
+        }
+        let dir = w.dir.join("moved");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::copy(w.dir.join("seed"), dir.join("seed")).unwrap();
+        let kept = || {
+            let mut files = std::fs::read_dir(&dir).unwrap().map(|file| file.unwrap());
+            let file = files.find(|file| file.file_name().to_string_lossy().starts_with("further-"))?;
+            Some(std::fs::read_to_string(file.path()).unwrap())
+        };
+        let wallets = Wallets::open(&dir, std::slice::from_ref(&w.mint)).await.unwrap();
+        wallets.mints[0].reach().await.unwrap();
+        assert_eq!(wallets.mints[0].balance().await.unwrap(), (64, 0));
+        let first = kept().expect("that there may be more is written down");
+        drop(wallets);
+        // Where that cannot be read, it is counted again.
+        let mut files = std::fs::read_dir(&dir).unwrap().map(|file| file.unwrap().path());
+        let file = files.find(|file| file.to_string_lossy().contains("further-")).unwrap();
+        std::fs::write(&file, "[[").unwrap();
+        let wallets = Wallets::open(&dir, std::slice::from_ref(&w.mint)).await.unwrap();
+        wallets.mints[0].reach().await.unwrap();
+        assert_eq!(kept().as_ref(), Some(&first));
+        drop(wallets);
+        let wallets = Wallets::open(&dir, std::slice::from_ref(&w.mint)).await.unwrap();
+        let mint = &wallets.mints[0];
+        assert!(!mint.to_look_further().await, "not before it is reached");
+        mint.reach().await.unwrap();
+        // The service does so once a minute: the library lets it ask twenty
+        // times in one.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        {
+            let _turn = mint.turn.lock().await;
+            mint.glance_further().await;
+        }
+        assert_eq!(mint.balance().await.unwrap(), (128, 0));
+        assert_ne!(kept(), Some(first), "how far it came is written down");
+    }
+
     /// A wallet's file that is older than its seed's use (an old copy put
     /// back) is found to be behind when the mint is reached, and counts
     /// again before anything is sold.

@@ -510,6 +510,25 @@ and NUT-09. An order that is neither signed nor spent is asked about for
 ten minutes, and for as long after that as the wallet may still be asking
 the mint itself, and then forgotten.
 
+What leaves the wallet can be cut off too. A sum it has no proofs for is
+exchanged at the mint first, and always as a thing of its own, before the
+token or the payment it is for is begun. Inside those, the wallet library
+(cdk 0.18.3) would hold the proofs in their name: after a lost answer it
+finishes the exchange, gives up the token or the payment, and with that
+gives back the proofs the mint took. By itself, an exchange that was cut
+off holds only its own proofs back, until the mint says what became of it:
+the same request is sent again, and where that is refused, the mint is
+asked which of the proofs are spent (NUT-07) and what it signed for them
+(NUT-09). It is undone on the mint's own word, or where the mint knows
+nothing of it an hour after it was last asked for: a request that was not
+answered may still arrive. `payd/coins` does that, and picks what is spent;
+what the mint took for such an exchange is a withdrawal of its own. After
+each start, and after the library may have given something up, the mint is
+asked which of the wallet's proofs are spent, and those are struck off:
+before something leaves the wallet, or else by itself, a few seconds each
+minute, so that no buyer waits for it for long. A mint that does not say is
+asked again a quarter of an hour later.
+
 For an invoice there are two grounds as well. Either the mint said the
 invoice is paid and the wallet then minted for its quote without a hitch;
 or the mint says the quote is minted, which it does only for the wallet

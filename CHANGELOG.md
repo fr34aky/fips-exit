@@ -105,6 +105,20 @@ refuses to every app, so the library could not start on a phone. On
 Android it is renamed there instead, after a look that no seed is there
 yet; elsewhere nothing changes.
 
+The wallet does not count spent proofs as its own after a lost answer. For
+a token (`wallet token`) or an invoice (`wallet pay`, and what is sent on
+by itself) whose sum it has no proofs for, it has the mint exchange some
+first. The wallet library (cdk 0.18.3) did that inside the token or the
+payment, and where the mint's answer to it was lost, kept both what it got
+and what it gave: `wallet` said more than there was, and a token with such
+a proof in it was refused whole. The exchange is a thing of its own now,
+before the token or the payment: where it is cut off, the mint is asked
+what became of it, and it is finished or undone by that. Until the mint
+says, what was exchanged is held back (`wallet` says it is under way), and
+the rest can be spent. What the mint took for it is among the withdrawals
+(`wallet out`), as an `exchange`. Proofs an earlier version left behind are
+struck off once the service has started.
+
 ## [0.18.0] - 2026-12-21
 
 How busy an exit is, among its own figures: phase 4d of the [reputation of

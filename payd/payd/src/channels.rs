@@ -1237,7 +1237,7 @@ async fn collect(site: &Site, desk: &Desk, mint: &Mint, kept: &store::Channel, n
             // began; and where it has nothing to finish, its file is behind
             // what its seed has at the mint, and it counts again.
             _ => {
-                orders::finish(site, mint).await;
+                orders::finish(site, mint, &mut fips_exit_coins::Done::default()).await;
                 match mint.taken_in(&kept.id).await? {
                     Some(arrived) => arrived,
                     None => {

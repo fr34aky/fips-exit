@@ -1671,6 +1671,18 @@ impl Store {
         Ok(())
     }
 
+    /// `cost_sat` left the wallet at `mint` for nothing that was to leave
+    /// it: what the mint took for something that was cut off (`kind`).
+    pub fn withdrawal_lost(&self, mint: &str, kind: &str, cost_sat: u64, now: u64) -> Result<(), Refused> {
+        let id = format!("w{}", hex(&random(8).map_err(|e| Refused::Store(e.to_string()))?));
+        self.db().execute(
+            "INSERT INTO withdrawals (id, created, mint, kind, sat, cost_sat, state, ended)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, 'failed', ?2)",
+            params![id, as_i64(now), mint, kind, as_i64(cost_sat)],
+        )?;
+        Ok(())
+    }
+
     /// What left the wallet so far for withdrawal `id`, which is under way:
     /// as it was measured, in place of the most it might be.
     pub fn withdrawal_cost(&self, id: &str, cost_sat: u64) -> Result<(), Refused> {

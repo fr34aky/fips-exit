@@ -56,8 +56,9 @@ use cdk::wallet::types::{
     KeysetLoadPolicy, OperationData, ReceiveSagaState, SendSagaState, TransactionDirection, TransactionId,
     TransactionStatus, WalletSagaState,
 };
-use cdk::wallet::{ReceiveOptions, SendOptions, Wallet};
+use cdk::wallet::{ReceiveOptions, Wallet};
 use cdk_sqlite::wallet::WalletSqliteDatabase;
+use fips_exit_coins::{Done, Looked};
 use sha2::{Digest, Sha256};
 
 use crate::store::random;
@@ -65,6 +66,11 @@ use crate::store::random;
 /// How long anything asked of a mint may take. The library sets no limit
 /// of its own on a request.
 pub const MINT_TIME: Duration = Duration::from_secs(25);
+/// How long an operator waits, at the most, for which of the wallet's proofs
+/// are spent before something leaves it ([`Mint::look_over`]); and how long
+/// a buyer may have to, while that is asked with nobody waiting for it.
+pub const LOOK_TIME: Duration = Duration::from_secs(50);
+const GLANCE_TIME: Duration = Duration::from_secs(5);
 /// How long a mint may take to pay an invoice before the payment is left
 /// as under way: a Lightning payment finds its way, or does not, in about
 /// that.
@@ -382,6 +388,16 @@ pub struct Mint {
     /// asked: what orders that gave change paid is to be found again too,
     /// as the seed's counter does not reach it.
     recounted: AtomicBool,
+    /// The mint said which of the wallet's proofs are spent
+    /// ([`Mint::looked_over`]).
+    looked_over: AtomicBool,
+    /// When it is next asked that, where it did not say.
+    look_again: AtomicU64,
+    /// When it is next asked what became of an exchange, where it took too
+    /// long for that ([`Mint::to_finish`]).
+    finish_again: AtomicU64,
+    /// How far [`Mint::look_over`] has come.
+    looked: tokio::sync::Mutex<Looked>,
     /// The keyset it signs sat with, as it said when it was last reached:
     /// what change is made in, and what is given to buyers whose wallets
     /// saw older keys. None until it is reached.
@@ -654,8 +670,12 @@ impl Mint {
     /// again, or giving up what the mint did not take. The caller holds
     /// [`Mint::turn`], and has kept the outputs of everything unfinished
     /// first: what the wallet concludes here is not what the exit goes by.
+    ///
+    /// An exchange that was cut off is left as it is: that is for
+    /// [`Mint::finish_exchanges`].
     pub async fn put_right(&self) -> Result<(), String> {
-        let report = within(self.wallet.recover_incomplete_sagas()).await?;
+        self.may_give_back().await?;
+        let report = within(fips_exit_coins::recover(&self.wallet)).await?;
         if report.recovered + report.compensated + report.skipped + report.failed > 0 {
             eprintln!(
                 "fips-exit-payd: {}: the wallet put right what it was interrupted in: {} finished, {} given up, \
@@ -687,6 +707,45 @@ impl Mint {
         Ok(sat)
     }
 
+    /// Exchange all the wallet holds for as few proofs as there can be.
+    #[cfg(test)]
+    pub async fn in_few_proofs(&self) {
+        let all = self.wallet.get_unspent_proofs().await.unwrap();
+        let few = SplitTarget::Values(vec![cdk::Amount::from(1024)]);
+        self.wallet.swap(None, few, all, None, false, false).await.unwrap();
+    }
+
+    /// The proofs the wallet has to spend, in sat each.
+    #[cfg(test)]
+    pub async fn proofs_held(&self) -> Vec<u64> {
+        self.wallet.get_unspent_proofs().await.unwrap().iter().map(|proof| proof.amount.to_u64()).collect()
+    }
+
+    /// An exchange for a token, begun and left: for the first sum the
+    /// wallet has no proofs for.
+    #[cfg(test)]
+    pub async fn leave_an_exchange(&self) {
+        for sat in 1.. {
+            match fips_exit_coins::token(&self.wallet, &self.seed, sat, &mut Done::default()).await {
+                Ok(fits) => fits.cancel().await.unwrap(),
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// All the proofs the wallet has to spend, as a token.
+    #[cfg(test)]
+    pub async fn all_as_a_token(&self) -> String {
+        let all = self.wallet.get_unspent_proofs().await.unwrap();
+        Token::new(self.url.clone(), all, None, CurrencyUnit::Sat).to_string()
+    }
+
+    /// Count the proofs `ys` (as the store keeps them) as the wallet's own.
+    #[cfg(test)]
+    pub async fn count_as_own(&self, ys: &str) {
+        self.db.update_proofs_state(serde_json::from_str(ys).unwrap(), State::Unspent).await.unwrap();
+    }
+
     /// What the wallet's own record says of `order`'s token.
     pub async fn recorded(&self, order: &str) -> Result<Recorded, String> {
         let all = self.wallet.list_transactions(Some(TransactionDirection::Incoming)).await.map_err(said)?;
@@ -703,12 +762,15 @@ impl Mint {
         Ok(found)
     }
 
-    /// What the wallet holds at this mint, and what it has under way, in sat.
+    /// What the wallet holds at this mint, and what it has under way, in
+    /// sat: with what it holds back ([`Mint::held_back`]), which is its own
+    /// all the same.
     pub async fn balance(&self) -> Result<(u64, u64), String> {
         let holds = self.wallet.total_balance().await.map_err(said)?.to_u64();
         let pending = self.wallet.total_pending_balance().await.map_err(said)?.to_u64();
-        self.held.store(holds, Ordering::Relaxed);
-        Ok((holds, pending))
+        let back = self.held_back().await?;
+        self.held.store(holds.saturating_add(back), Ordering::Relaxed);
+        Ok((holds, pending.saturating_add(back)))
     }
 
     /// `sat` more arrived: counted to what is held until that is asked
@@ -734,18 +796,155 @@ impl Mint {
     /// A token worth `sat` to whoever redeems it: what its mint takes for
     /// redeeming it is added to it. Its text. `named` is told the name the
     /// wallet keeps it by, before it is made: what is written down of it
-    /// then says, after a stop, whether it was. The caller holds
+    /// then says, after a stop, whether it was. What was exchanged for it
+    /// comes to `done`, whatever becomes of the token. The caller holds
     /// [`Mint::turn`].
     ///
     /// The text is the money: whoever has it has what it is worth.
-    pub async fn token_out(&self, sat: u64, named: impl FnOnce(&str) -> Result<(), String>) -> Result<String, String> {
-        let options = SendOptions { include_fee: true, ..SendOptions::default() };
-        let prepared = within(self.wallet.prepare_send(cdk::Amount::from(sat), options)).await?;
+    pub async fn token_out(
+        &self,
+        sat: u64,
+        done: &mut Done,
+        named: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<String, String> {
+        let prepared = within(fips_exit_coins::token(&self.wallet, &self.seed, sat, done)).await;
+        self.exchanged(done);
+        let prepared = prepared?;
         if let Err(e) = named(&prepared.operation_id().to_string()) {
             let _ = prepared.cancel().await;
             return Err(e);
         }
         Ok(within(prepared.confirm(None)).await?.to_string())
+    }
+
+    /// What the wallet holds back in exchanges it was cut off in, in sat:
+    /// a sum it had no proofs for has the mint exchange some first
+    /// (`fips_exit_coins`), and what became of that is not known yet.
+    pub async fn held_back(&self) -> Result<u64, String> {
+        fips_exit_coins::held_back(&self.wallet).await.map_err(said)
+    }
+
+    /// Whether [`Mint::finish_exchanges`] is due without anyone waiting for
+    /// it: the wallet holds proofs for something it has not finished, or has
+    /// an exchange on record that was cut off. Not for a while where the mint
+    /// took too long for that.
+    pub async fn to_finish(&self) -> bool {
+        if crate::sync::unix_now() < self.finish_again.load(Ordering::Relaxed) {
+            return false;
+        }
+        let holds = self.wallet.total_reserved_balance().await.map_or(true, |sat| sat.to_u64() > 0);
+        holds || fips_exit_coins::any_open(&self.wallet).await.unwrap_or(true)
+    }
+
+    /// Ask the mint what became of those exchanges, and of nothing else, and
+    /// finish or undo them by that. One the mint does not say it of stays as
+    /// it is. What it came to is added to `done`, whether or not all of it
+    /// was heard. The caller holds [`Mint::turn`].
+    pub async fn finish_exchanges(&self, done: &mut Done) -> Result<(), String> {
+        let finish = fips_exit_coins::finish(&self.wallet, &self.seed, done);
+        let finished = tokio::time::timeout(MINT_TIME, finish).await;
+        self.exchanged(done);
+        if finished.is_err() {
+            self.finish_again.store(crate::sync::unix_now() + 300, Ordering::Relaxed);
+        }
+        finished.map_err(|_| "the mint did not answer in time".to_string())?.map(|_| ()).map_err(said)
+    }
+
+    /// Exchanges came to `done`: said in the log where that is not as it
+    /// should be, and counted again where the wallet's file is behind.
+    fn exchanged(&self, done: &Done) {
+        if done.struck > 0 {
+            eprintln!(
+                "fips-exit-payd: {}: {} sat the wallet counted as its own are spent, and struck off",
+                self.name, done.struck
+            );
+        }
+        if done.behind {
+            self.suspect();
+        }
+    }
+
+    /// What the wallet has at this mint, with what it holds back for
+    /// something that is not finished, in sat.
+    pub async fn all_held(&self) -> Result<u64, String> {
+        let holds = self.wallet.total_balance().await.map_err(said)?.to_u64();
+        Ok(holds.saturating_add(self.wallet.total_reserved_balance().await.map_err(said)?.to_u64()))
+    }
+
+    /// Whether the mint has said which of the wallet's proofs are spent, since
+    /// the start and since the library may last have given something up: none
+    /// of those it counts as its own is, then.
+    pub fn looked_over(&self) -> bool {
+        self.looked_over.load(Ordering::Relaxed)
+    }
+
+    /// Whether it is time to ask the mint that ([`Mint::look_over`]).
+    pub fn to_look_over(&self) -> bool {
+        !self.looked_over() && crate::sync::unix_now() >= self.look_again.load(Ordering::Relaxed)
+    }
+
+    /// The library is about to finish what it began: what it gives up of
+    /// that it holds again, and spent proofs with it, perhaps.
+    async fn may_give_back(&self) -> Result<(), String> {
+        if fips_exit_coins::may_give_back(&self.wallet).await.map_err(said)? {
+            self.looked_over.store(false, Ordering::Relaxed);
+            *self.looked.lock().await = Looked::default();
+        }
+        Ok(())
+    }
+
+    /// Strike off, of the proofs the wallet counts as its own to spend,
+    /// those the mint calls spent, if that was not done yet. The library
+    /// leaves such behind where it gives up a token or a payment inside
+    /// which the mint had exchanged some (`fips_exit_coins`), as an earlier
+    /// version had it do. A token with one in it is refused whole, so this
+    /// goes before something leaves the wallet; nothing that is sold rests
+    /// on it, and no buyer waits for it. A mint that does not say is asked
+    /// again in a quarter of an hour. It takes as long as `most` (a mint
+    /// answers for a hundred proofs at once, and the library asks twenty
+    /// times in a row and then every three seconds), and goes on from there
+    /// the next time. Whether it is any further. The caller holds
+    /// [`Mint::turn`].
+    pub async fn look_over(&self, most: Duration) -> bool {
+        if self.looked_over() {
+            return true;
+        }
+        let mut looked = self.looked.lock().await;
+        let before = looked.asked();
+        let strike = fips_exit_coins::strike_spent(&self.wallet, MINT_TIME, &mut looked);
+        let done = tokio::time::timeout(most, strike).await.unwrap_or(Err(cdk::Error::Timeout));
+        self.exchanged(&Done { struck: std::mem::take(&mut looked.struck), ..Done::default() });
+        // Where there are more than it was asked about in that time, it is
+        // asked about the others when it next can be.
+        let further = done.is_ok() || looked.asked() > before;
+        let again = if further { 0 } else { crate::sync::unix_now() + 900 };
+        self.look_again.store(again, Ordering::Relaxed);
+        match done {
+            Ok(()) => {
+                *looked = Looked::default();
+                self.looked_over.store(true, Ordering::Relaxed);
+            }
+            Err(e) if !further => {
+                eprintln!("fips-exit-payd: {}: not asked which of the wallet's proofs are spent: {e}", self.name);
+            }
+            Err(_) => {}
+        }
+        further
+    }
+
+    /// The same where nobody waits for it, but a buyer may have to: for a
+    /// few seconds, and if it is time for it.
+    pub async fn glance_over(&self) {
+        if self.to_look_over() {
+            self.look_over(GLANCE_TIME).await;
+        }
+    }
+
+    /// Let go of the proofs a stop left held while a token was being
+    /// prepared, of which nothing was asked of the mint. For a wallet that
+    /// was just opened, and is not at work on anything.
+    pub async fn let_go(&self) -> Result<(), String> {
+        fips_exit_coins::let_go(&self.wallet).await.map_err(said)
     }
 
     /// What the wallet has, at this mint, of the token it keeps as `name`.
@@ -925,14 +1124,17 @@ impl Mint {
     }
 
     /// Have the mint pay what `quote` is for, with what the wallet holds.
-    /// The caller holds [`Mint::turn`].
+    /// What was exchanged for it comes to `done`. The caller holds
+    /// [`Mint::turn`].
     ///
     /// What is said is what is known: a payment whose end is not known
     /// after `wait` (the mint took its time, or could not be asked what
     /// became of it) is under way, and [`Mint::payment`] says later what
     /// became of it.
-    pub async fn pay(&self, quote: &str, wait: Duration) -> Left {
-        let prepared = match within(self.wallet.prepare_melt(quote, HashMap::new())).await {
+    pub async fn pay(&self, quote: &str, wait: Duration, done: &mut Done) -> Left {
+        let prepared = within(fips_exit_coins::payment(&self.wallet, &self.seed, quote, done)).await;
+        self.exchanged(done);
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(e) => return Left::Not(e),
         };
@@ -962,6 +1164,7 @@ impl Mint {
     /// fee is not said here: the most it may have been is what the quote
     /// said. The caller holds [`Mint::turn`].
     pub async fn payment(&self, quote: &str) -> Result<Left, String> {
+        self.may_give_back().await?;
         let now = within(self.wallet.check_melt_quote_status(quote)).await?;
         Ok(match now.state {
             MeltQuoteState::Paid => {
@@ -1129,11 +1332,9 @@ impl Mint {
     /// Find again, from the seed, what this wallet has at the mint
     /// (NUT-09). The caller holds [`Mint::turn`].
     pub async fn count_again(&self) -> Result<String, String> {
-        let found = tokio::time::timeout(MINT_TIME * 8, self.wallet.restore())
-            .await
-            .map_err(|_| "the mint did not answer in time".to_string())?
-            .map_err(said)?;
+        let found = fips_exit_coins::restore(&self.wallet, MINT_TIME * 8).await;
         self.keep_out().await?;
+        let found = found.map_err(said)?;
         Ok(format!("{} sat found again at the mint, {} spent, {} under way", found.unspent, found.spent, found.pending))
     }
 }
@@ -1325,6 +1526,10 @@ impl Wallets {
                 offers: AtomicBool::new(remembered.as_ref().is_some_and(pays_offers)),
                 proves: AtomicBool::new(remembered.as_ref().is_some_and(|info| info.nuts.nut12.supported)),
                 recounted: AtomicBool::new(false),
+                looked_over: AtomicBool::new(false),
+                look_again: AtomicU64::new(0),
+                finish_again: AtomicU64::new(0),
+                looked: tokio::sync::Mutex::default(),
                 change_now: std::sync::Mutex::new(None),
                 held: AtomicU64::new(0),
                 cap: AtomicU64::new(0),

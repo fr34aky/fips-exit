@@ -881,10 +881,13 @@ impl Store {
         Ok(now)
     }
 
-    /// In a pause, package `id` is held from `now`, where it was not and
-    /// has come to life: given, topped up or paid into. To be called after
-    /// each of those.
+    /// Package `id` was given, topped up or paid into: to be called after
+    /// each of those. Where buyers are forgotten, it is not stopped (it is
+    /// found so again when it is): a week is counted from its last life.
+    /// In a pause, it is held from `now`, where it was not and has come to
+    /// life.
     pub(crate) fn hold_in(db: &Connection, id: &str, now: u64) -> rusqlite::Result<()> {
+        db.execute("UPDATE packages SET stopped = NULL WHERE id = ?1 AND stopped IS NOT NULL", [id])?;
         db.execute(
             "UPDATE packages SET held_since = MAX(?2, (SELECT MIN(began) FROM pauses WHERE ended = 0))
               WHERE id = ?1 AND held_since IS NULL AND revoked = 0 AND (until = 0 OR until > ?2)
@@ -1456,9 +1459,10 @@ impl Store {
     /// live, and take the addresses off what stopped [`KEPT_AFTER`] before
     /// `now`: its members, the buyer of each order it was paid with and of
     /// each channel that ended as long ago, and the npubs of addresses
-    /// named nowhere else. A package something still pays into (a channel
-    /// not ended, an order not settled or given up) keeps its members, to
-    /// be carried when it is paid. Its sums, and the orders', are kept.
+    /// named nowhere else. A package something may still pay into (a
+    /// channel not ended; an order not settled or given up, or an address
+    /// on the chain still looked at) keeps its members, to be carried when
+    /// it is paid. Its sums, and the orders', are kept.
     pub fn forget_buyers(&self, now: u64) -> Result<Forgotten, Refused> {
         let mut db = self.db();
         let tx = db.transaction()?;
@@ -1483,7 +1487,10 @@ impl Store {
         let old = "SELECT id FROM packages WHERE stopped IS NOT NULL AND stopped <= ?1
                    AND id NOT IN (SELECT package FROM channels WHERE ended = 0 AND package IS NOT NULL)
                    AND id NOT IN (SELECT target FROM channels WHERE ended = 0 AND target IS NOT NULL)
-                   AND id NOT IN (SELECT target FROM orders WHERE settled = 0 AND ended = 0 AND target IS NOT NULL)";
+                   AND id NOT IN (SELECT package FROM orders WHERE package IS NOT NULL AND ended = 0
+                                  AND (settled = 0 OR method = 'onchain'))
+                   AND id NOT IN (SELECT target FROM orders WHERE target IS NOT NULL AND ended = 0
+                                  AND (settled = 0 OR method = 'onchain'))";
         let members = tx.execute(&format!("DELETE FROM members WHERE package IN ({old})"), [before])?;
         let orders = tx
             .execute(&format!("UPDATE orders SET buyer = '' WHERE buyer != '' AND package IN ({old})"), [before])?
@@ -2440,5 +2447,55 @@ mod tests {
         assert_eq!((store.package_of(a(3)).unwrap(), store.package_of(a(4)).unwrap()), (None, None));
         assert_eq!(store.package_of(a(2)).unwrap().map(|p| p.id), Some(live), "live without an end");
         assert_eq!(store.forget_buyers(ends + KEPT_AFTER + 1), Ok(Forgotten::default()), "once");
+    }
+
+    /// A package an address on the chain may still pay into keeps its
+    /// buyer; and a package that came back to life and stopped again
+    /// between two looks is counted from its last life.
+    #[test]
+    fn forgotten_buyers_wait_for_what_may_still_pay() {
+        let store = Store::in_memory();
+        let day = 86_400;
+        let address = NewInvoice {
+            method: ONCHAIN,
+            buyer: a(1),
+            mint: "https://mint.example",
+            offer: "1gb",
+            bytes: 1000,
+            sat: 10,
+            term: Term::Days(1),
+            target: None,
+            quote: "q1",
+            quote_key: None,
+            request: "bc1qexample",
+            expires: NOW + 2 * day,
+        };
+        store.invoice_begin("o1", &address, NOW).unwrap();
+        let bought = store.order_credit("o1", 10, NOW).unwrap().unwrap().package.id;
+        store.grant(1000, 1, &[a(2)], "", NOW).unwrap();
+        assert_eq!(store.forget_buyers(NOW + day), Ok(Forgotten::default()));
+        // A week after both ended: the address is still looked at, and what
+        // comes to it goes to that package.
+        let later = NOW + day + KEPT_AFTER;
+        let gone = store.forget_buyers(later).unwrap();
+        assert_eq!(gone, Forgotten { members: 1, orders: 0, channels: 0, names: 0 }, "the given one alone");
+        assert_eq!(store.package_of(a(1)).unwrap().map(|p| p.id), Some(bought.clone()));
+        assert_eq!(store.order("o1").unwrap().unwrap().buyer, a(1));
+        // Nothing more is looked for there: forgotten.
+        store.invoice_end("o1", later).unwrap();
+        let gone = store.forget_buyers(later + 1).unwrap();
+        assert_eq!(gone, Forgotten { members: 1, orders: 1, channels: 0, names: 0 });
+
+        // Topped up a week after it was found over, and used up again
+        // before the next look: a week from now, not from before.
+        let (back, _) = store.grant(1000, 1, &[a(3)], "", later).unwrap();
+        assert_eq!(store.forget_buyers(later + day), Ok(Forgotten::default()));
+        let revived = later + day + KEPT_AFTER + 60;
+        store.top_up(&back, 1000, 1, revived).unwrap();
+        store.fold_usage(&back, 1000, 1000).unwrap();
+        assert_eq!(store.forget_buyers(revived + 600), Ok(Forgotten::default()), "its last life was just now");
+        assert_eq!(store.package_of(a(3)).unwrap().map(|p| p.id), Some(back.clone()));
+        let gone = store.forget_buyers(revived + 600 + KEPT_AFTER).unwrap();
+        assert_eq!(gone, Forgotten { members: 1, orders: 0, channels: 0, names: 0 });
     }
 }

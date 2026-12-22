@@ -70,12 +70,21 @@ impl Service {
         let store = Arc::new(store::Store::open(&state.join("payd.db"))?);
         let seats = sync::Seats::default();
         let changed = Arc::new(tokio::sync::Notify::new());
-        let mut tasks = vec![tokio::spawn(sync::keep(store.clone(), carrier.clone(), seats.clone(), changed.clone()))];
         let mut site = Site::new(config, exit, store, seats, changed);
         // The wallet, on an exit that names a mint: what is paid arrives
-        // there.
-        if !site.config.mints.is_empty() {
-            let wallets = Arc::new(wallet::Wallets::open(state, &site.config.mints).await?);
+        // there. Opened before anything is started, so that a service that
+        // cannot start leaves nothing running.
+        let wallets = match site.config.mints.is_empty() {
+            true => None,
+            false => Some(Arc::new(wallet::Wallets::open(state, &site.config.mints).await?)),
+        };
+        let mut tasks = vec![tokio::spawn(sync::keep(
+            site.store.clone(),
+            carrier.clone(),
+            site.seats.clone(),
+            site.changed.clone(),
+        ))];
+        if let Some(wallets) = wallets {
             wallets.set_cap(site.config.wallet_cap);
             eprintln!(
                 "fips-exit-payd: the wallet is kept in {}: its seed (the file `seed`) is what it holds, to be kept safe",
@@ -197,6 +206,8 @@ mod tests {
     #[derive(Default)]
     struct Table {
         accounts: Mutex<HashMap<String, (u64, Vec<Ipv6Addr>)>>,
+        /// How often it was asked for its epoch: once a round.
+        asked: std::sync::atomic::AtomicUsize,
     }
 
     impl Table {
@@ -207,6 +218,7 @@ mod tests {
 
     impl Carrier for Table {
         fn epoch(&self) -> Answer<'_, String> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { Ok("1".to_string()) })
         }
 
@@ -303,6 +315,30 @@ mod tests {
         site.changed.notify_one();
         tokio::time::sleep(sync::EVERY + Duration::from_secs(1)).await;
         assert!(!table.held().contains_key(&later), "a stopped service put {later}");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A service that cannot start (its wallet cannot be opened) leaves
+    /// nothing running: the carrier is never asked.
+    #[tokio::test]
+    async fn a_service_that_cannot_start_leaves_nothing_running() {
+        let state = std::env::temp_dir().join(format!("fips-exit-payd-lib-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        std::fs::create_dir_all(state.join("seed")).unwrap();
+        let settings = "ACCESS=paid\nPRICE_MSAT_PER_GB=2000000\nMINTS=https://mint.example.org\n";
+        let config = Config::from_settings(&config::settings(settings)).unwrap().unwrap();
+        let exit = Exit {
+            npub: "npub1Example".into(),
+            address: "fd14::1".parse().unwrap(),
+            name: String::new(),
+            about: String::new(),
+            country: None,
+        };
+        let table = Arc::new(Table::default());
+        let failed = Service::start(config, exit, &state, table.clone(), Limits::default()).await;
+        assert!(failed.is_err(), "a seed that is a directory");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(table.asked.load(std::sync::atomic::Ordering::Relaxed), 0);
         let _ = std::fs::remove_dir_all(&state);
     }
 }

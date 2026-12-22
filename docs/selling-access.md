@@ -570,8 +570,10 @@ only as long as it needs: a week (the time a buyer may ask for its change
 again) after a package was last live, it takes the members off it, the
 buyer off each order it was paid with, and the npubs of addresses named
 nowhere else; and the buyer off each channel a week after it ended. A
-package that an open channel or an order not yet paid would add to keeps
-its members until that ends. What is left are the sums: the package's
-bytes, used and granted, its end, and what was paid. It looks once an
-hour; since when a package is not live is what it finds then (its end,
-for one that ran out of time), and kept in its store.
+package that something may still pay into (a channel not ended, an order
+not yet paid, an address on the chain still looked at) keeps its members
+until that ends. What is left are the sums: the package's bytes, used and
+granted, its end, and what was paid. It looks once an hour; since when a
+package is not live is what it finds then (its end, for one that ran out
+of time), kept in its store, and counted again from when it is next
+topped up or paid into.

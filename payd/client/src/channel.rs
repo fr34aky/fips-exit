@@ -560,6 +560,8 @@ impl Run {
         // locked, maybe not the first signature, of nothing, without which
         // it cannot close it: sent again (the same again is no payment).
         let behind = view["balance"].as_u64().is_some_and(|theirs| theirs < record.balance);
+        // Not while the exit is paused: it takes nothing more then.
+        let behind = behind && view["paused"] != true;
         if view["state"] == "open" && (behind || (record.by_exit && record.balance == 0)) {
             return self.channel_paid(record);
         }
@@ -582,6 +584,10 @@ impl Run {
             }
             Ok(Ok(view)) => Ok(view),
             Ok(Err(answer)) if answer.body["code"] == "closed" => Err(Stop::Failed(self.closed_said())),
+            // Paused, or its daemon down: not now, and not never.
+            Ok(Err(answer)) if answer.body["code"] == "exit-down" => {
+                Err(Stop::Waiting(format!("{}. {kept}", refusal(&answer))))
+            }
             Ok(Err(answer)) => Err(Stop::Failed(refusal(&answer))),
             Err(Stop::Waiting(why)) => Err(Stop::Waiting(format!("{why}. {kept}"))),
             Err(other) => Err(other),
@@ -781,7 +787,17 @@ impl Run {
                         // price, a sat at the least.
                         let wanted = u128::from(ahead.saturating_mul(2).saturating_sub(left)) * u128::from(price);
                         let sat = u64::try_from(wanted.div_ceil(1_000_000_000_000)).unwrap_or(u64::MAX).clamp(1, room);
-                        let paid = self.channel_pay(&mut record, sat)?;
+                        // Paused since it was looked at, say: kept, and sent
+                        // again once the exit takes it.
+                        let paid = match self.channel_pay(&mut record, sat) {
+                            Err(Stop::Waiting(why)) if silent < SILENT => {
+                                note!(around, "fips-exit-pay: {why}");
+                                silent += 1;
+                                std::thread::sleep(self.pace(around, PACE));
+                                continue;
+                            }
+                            paid => paid?,
+                        };
                         match self.json() {
                             true => self.line(around, &paid),
                             false => say!(

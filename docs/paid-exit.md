@@ -371,8 +371,10 @@ Paused, it carries no package and sells nothing: an order, a channel
 opened or funded, or a payment on one is refused with `exit-down`, which
 clients from before pauses take as a refusal before anything reached the
 mint. Each package that was live then is *paused* (its standing in
-`/v1/terms`), and when the exit goes on its end moves later by the time
-the pause lasted, from when the package was given where that was later.
+`/v1/terms`), and so is one that comes to life in the pause (given,
+topped up, or paid for on the chain): when the exit goes on, each one's
+end moves later by the time it was held, from the pause's start or from
+when it came to life. Time added in a pause counts from then too.
 Buyers' clients count that time apart, neither served nor unserved, and
 show how often an exit paused (docs/reputation.md, *By package*).
 

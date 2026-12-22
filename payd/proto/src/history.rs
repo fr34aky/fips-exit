@@ -272,7 +272,9 @@ pub enum Standing {
     /// Neither: sessions that did not reach it, too few or on one day.
     None,
     /// The newest [`AVOID_AFTER`] sessions in [`WINDOW`] did not reach it,
-    /// on [`AVOID_DAYS`] days at least; or of its packages in [`WINDOW`]
+    /// on [`AVOID_DAYS`] days at least (of those that are not passed over
+    /// as paused: one that did not reach it while it said it was paused);
+    /// or of its packages in [`WINDOW`]
     /// that are over, those not served as paid weigh more than those that
     /// were ([`InUse::served`], [`summary_weighed`]).
     Avoid,
@@ -453,14 +455,21 @@ pub fn summary_weighed(
     }
     // The newest first.
     of.sort_by(|a, b| (b.start, b.end).cmp(&(a.start, a.end)));
-    let newest = &of[..of.len().min(AVOID_AFTER)];
+    // A session that did not reach the exit while it said it was paused
+    // says nothing of whether it can be reached: passed over here.
+    let telling: Vec<&Session> = of.iter().copied().filter(|s| s.reached || s.pauses == 0).collect();
+    let newest = &telling[..telling.len().min(AVOID_AFTER)];
     let mut days: Vec<u64> = newest.iter().map(|s| s.start / DAY).collect();
     days.dedup();
     let reached = of.iter().filter(|s| s.reached).count();
     let packages = packages(&of, now);
-    // Over, and in use: one never used is not judged.
-    let ended: Vec<&Package> =
-        packages.iter().filter(|(p, over)| *over && p.in_use.seconds > 0).map(|(p, _)| p).collect();
+    // Over, and in use: one never used, or used only while it was paused,
+    // is not judged.
+    let ended: Vec<&Package> = packages
+        .iter()
+        .filter(|(p, over)| *over && p.in_use.seconds.saturating_sub(p.in_use.paused_seconds) > 0)
+        .map(|(p, _)| p)
+        .collect();
     let paid = |p: &Package| p.id.and_then(sat_of).filter(|&sat| sat > 0);
     let otherwise = middle(ended.iter().filter_map(|p| paid(p)).collect()).unwrap_or(1);
     let (mut served, mut unserved) = (0u64, 0u64);

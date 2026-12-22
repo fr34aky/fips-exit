@@ -303,6 +303,10 @@ const SCHEMA: &[&str] = &[
         began INTEGER NOT NULL,
         ended INTEGER NOT NULL DEFAULT 0
     );
+    -- In a pause, since when a package is held: when the pause began, for
+    -- one live then; when it was given, topped up or paid into, for one
+    -- that came to life in it. Its end moves later by the time since.
+    ALTER TABLE packages ADD COLUMN held_since INTEGER;
 ",
 ];
 
@@ -410,8 +414,10 @@ pub struct Package {
     pub created: u64,
     pub revoked: bool,
     pub members: Vec<Ipv6Addr>,
-    /// When the pause under way began, where there is one ([`Store::pause`]).
+    /// When the pause under way began, where there is one ([`Store::pause`]);
+    /// and since when this package is held in it, where it is.
     pub paused: Option<u64>,
+    pub held: Option<u64>,
 }
 
 /// A payment as it is kept.
@@ -609,11 +615,14 @@ impl Package {
         self.granted.saturating_sub(self.used())
     }
 
-    /// The time its date is measured from at `now`: in a pause, when the
-    /// pause began, or when it was granted where that was later, since the
-    /// time a pause lasts is given back when it ends ([`Store::resume`]).
+    /// The time its date is measured from at `now`: in a pause, since when
+    /// it is held there, as that time is given back when the pause ends
+    /// ([`Store::resume`]).
     pub fn at(&self, now: u64) -> u64 {
-        self.paused.map_or(now, |start| now.min(start.max(self.created)))
+        match (self.paused, self.held) {
+            (Some(_), Some(held)) => held.min(now),
+            _ => now,
+        }
     }
 
     /// Its time is over at `now`, as [`at`](Package::at) has it.
@@ -621,7 +630,8 @@ impl Package {
         self.until != 0 && self.at(now) >= self.until
     }
 
-    /// In a pause, one live when it began, or granted since, is paused.
+    /// In a pause, one live when it began, or come to life since, is
+    /// paused.
     pub fn standing(&self, now: u64) -> Standing {
         if self.revoked {
             Standing::Revoked
@@ -787,7 +797,8 @@ impl Store {
     fn package_in(db: &Connection, id: &str) -> rusqlite::Result<Option<Package>> {
         let found = db
             .query_row(
-                "SELECT id, label, granted, used_in, used_out, until, created, revoked FROM packages WHERE id = ?1",
+                "SELECT id, label, granted, used_in, used_out, until, created, revoked, held_since
+                   FROM packages WHERE id = ?1",
                 [id],
                 |row| {
                     Ok(Package {
@@ -801,6 +812,7 @@ impl Store {
                         revoked: row.get::<_, i64>(7)? != 0,
                         members: Vec::new(),
                         paused: None,
+                        held: row.get::<_, Option<i64>>(8)?.map(as_u64),
                     })
                 },
             )
@@ -827,21 +839,41 @@ impl Store {
     }
 
     /// The exit pauses at `now`: it sells nothing, and carries nobody, till
-    /// it [`resume`](Store::resume)s. When the pause began: now, or before,
-    /// where one is under way already.
+    /// it [`resume`](Store::resume)s. Each package live now is held from
+    /// now. When the pause began: now, or before, where one is under way
+    /// already.
     pub fn pause(&self, now: u64) -> Result<u64, Refused> {
-        let db = self.db();
-        if let Some(start) = Store::paused_in(&db)? {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        if let Some(start) = Store::paused_in(&tx)? {
             return Ok(start);
         }
-        db.execute("INSERT INTO pauses (began) VALUES (?1)", [as_i64(now)])?;
+        tx.execute("INSERT INTO pauses (began) VALUES (?1)", [as_i64(now)])?;
+        tx.execute(
+            "UPDATE packages SET held_since = ?1
+              WHERE revoked = 0 AND (until = 0 OR until > ?1) AND used_in + used_out < granted",
+            [as_i64(now)],
+        )?;
+        tx.commit()?;
         Ok(now)
     }
 
-    /// The pause under way ends at `now`: each package it paused has its
-    /// end moved later by the time it was paused (from the pause's start,
-    /// or from when it was granted, where that was later). How long the
-    /// pause lasted, where there was one.
+    /// In a pause, package `id` is held from `now`, where it was not and
+    /// has come to life: given, topped up or paid into. To be called after
+    /// each of those.
+    pub(crate) fn hold_in(db: &Connection, id: &str, now: u64) -> rusqlite::Result<()> {
+        db.execute(
+            "UPDATE packages SET held_since = MAX(?2, (SELECT MIN(began) FROM pauses WHERE ended = 0))
+              WHERE id = ?1 AND held_since IS NULL AND revoked = 0 AND (until = 0 OR until > ?2)
+                AND used_in + used_out < granted AND EXISTS (SELECT 1 FROM pauses WHERE ended = 0)",
+            params![id, as_i64(now)],
+        )?;
+        Ok(())
+    }
+
+    /// The pause under way ends at `now`: each package it held has its end
+    /// moved later by the time it was held. How long the pause lasted,
+    /// where there was one.
     pub fn resume(&self, now: u64) -> Result<Option<u64>, Refused> {
         let mut db = self.db();
         let tx = db.transaction()?;
@@ -850,11 +882,11 @@ impl Store {
         };
         let end = now.max(start);
         tx.execute(
-            "UPDATE packages SET until = until + (?2 - MAX(?1, created))
-              WHERE revoked = 0 AND until != 0 AND until > MAX(?1, created) AND created <= ?2
-                AND used_in + used_out < granted",
-            params![as_i64(start), as_i64(end)],
+            "UPDATE packages SET until = until + (?1 - MIN(held_since, ?1))
+              WHERE held_since IS NOT NULL AND revoked = 0 AND until != 0",
+            [as_i64(end)],
         )?;
+        tx.execute("UPDATE packages SET held_since = NULL WHERE held_since IS NOT NULL", [])?;
         tx.execute("UPDATE pauses SET ended = ?2 WHERE ended = 0 AND began = ?1", params![as_i64(start), as_i64(end)])?;
         tx.commit()?;
         Ok(Some(end - start))
@@ -963,6 +995,7 @@ impl Store {
             "INSERT INTO packages (id, key_hash, label, granted, until, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![id, key_hash(&key), label, as_i64(bytes), as_i64(until), as_i64(now)],
         )?;
+        Store::hold_in(db, &id, now)?;
         Store::seat(db, &id, members, now, mover)?;
         Ok((id, key))
     }
@@ -984,6 +1017,7 @@ impl Store {
             "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
             params![id, as_i64(granted), as_i64(until)],
         )?;
+        Store::hold_in(&db, id, now)?;
         Ok(())
     }
 
@@ -1601,6 +1635,7 @@ impl Store {
                     "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
                     params![package.id, as_i64(granted), as_i64(until)],
                 )?;
+                Store::hold_in(&tx, &package.id, now)?;
                 (package.id, None)
             }
             None => {
@@ -1675,12 +1710,13 @@ impl Store {
                 // As an invoice's order: one without an end keeps none.
                 let until = match (package.until, order.term.seconds()) {
                     (0, _) | (_, 0) => package.until,
-                    (until, _) => until.max(now).saturating_add(time),
+                    (until, _) => until.max(package.at(now)).saturating_add(time),
                 };
                 tx.execute(
                     "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
                     params![package.id, as_i64(granted), as_i64(until)],
                 )?;
+                Store::hold_in(&tx, &package.id, now)?;
                 package.id
             }
             None => {
@@ -1990,6 +2026,9 @@ mod tests {
         let (over, _) = store.grant(1000, 1, &[a(4)], "", NOW - 2 * 86_400).unwrap();
         let (taken, _) = store.grant(1000, 1, &[a(5)], "", NOW).unwrap();
         store.revoke(&taken).unwrap();
+        let (topped, _) = store.grant(1000, 1, &[a(7)], "", NOW).unwrap();
+        let (revived, _) = store.grant(1000, 1, &[a(8)], "", NOW).unwrap();
+        store.fold_usage(&revived, 1000, 0).unwrap();
         assert_eq!(store.paused().unwrap(), None);
         assert_eq!(store.resume(NOW).unwrap(), None, "no pause, nothing to end");
 
@@ -2008,12 +2047,15 @@ mod tests {
         // Bytes alone are taken for one paused past its end on the clock;
         // days are added to its end, as the pause is when it ends.
         store.top_up(&live, 10, 0, start + 86_400).unwrap();
-        let (topped, _) = store.grant(1000, 1, &[a(7)], "", NOW).unwrap();
         store.top_up(&topped, 0, 1, start + 86_400).unwrap();
         assert_eq!(store.package(&topped).unwrap().unwrap().until, NOW + 2 * 86_400);
-        // One over before the pause, given days in it: from the pause's
-        // start, and the pause added when it ends.
+        // One over before the pause, given days in it: held from then, and
+        // that time added when it ends. One used up, given bytes: the same.
         store.top_up(&over, 0, 1, start + 60).unwrap();
+        assert_eq!(standing(&over, start + 60), Standing::Paused);
+        assert_eq!(standing(&revived, start + 3600), Standing::UsedUp, "used up when it began: not held");
+        store.top_up(&revived, 500, 0, start + 3600).unwrap();
+        assert_eq!(standing(&revived, start + 3600), Standing::Paused);
         // One granted in the pause is paused from then on.
         let (late, _) = store.grant(1000, 1, &[a(6)], "", start + 1800).unwrap();
         assert_eq!(standing(&late, start + 1800), Standing::Paused);
@@ -2031,6 +2073,7 @@ mod tests {
         assert_eq!(until(&used), NOW + 86_400, "used up when it began: not paused");
         assert_eq!(until(&topped), NOW + 2 * 86_400 + 7200);
         assert_eq!(until(&over), start + 86_400 + 7200, "a day from when it was resumed");
+        assert_eq!(until(&revived), NOW + 86_400 + 3600, "held for the last hour of it alone");
         assert_eq!(until(&taken), NOW + 86_400);
         assert_eq!(standing(&live, end), Standing::Live);
         assert_eq!(standing(&live, NOW + 86_400 + 7199), Standing::Live);

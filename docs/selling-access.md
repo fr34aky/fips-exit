@@ -547,8 +547,10 @@ sudo fips-exit resume    # sold and carried again; each package paused ends late
   `exit-down`, the token untouched), and says each package that was live
   is *paused*, not live: a buyer's client counts that time neither as
   served nor as unserved (docs/reputation.md, *By package*).
-- Resumed, each package that was live when the pause began, or was given
-  since, ends later by the time it was paused. One used up, over or taken
-  back then is left as it was.
+- Resumed, each package that was live when the pause began ends later by
+  the time the pause lasted; one that came to life in it (given, topped
+  up, paid for), by the time since then. One used up, over or taken back
+  and left so is left as it was. Days added in a pause count from the
+  package's end, or from when it was held where that has passed.
 - A pause outlasts a restart of the service: it is kept in its store until
   `resume`.

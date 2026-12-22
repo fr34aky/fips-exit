@@ -1950,6 +1950,10 @@ mod tests {
         assert_eq!(terms["you"]["package"]["standing"], "paused", "{terms}");
         let page = String::from_utf8(asked("/").await.to_vec()).unwrap();
         assert!(page.contains("this exit is paused") && !page.contains("<textarea"), "{page}");
+        assert!(
+            page.contains("so far. The exit is paused: nobody is carried") && !page.contains("taken back"),
+            "{page}"
+        );
         w.site.store.resume(unix_now()).unwrap();
         let terms: serde_json::Value = serde_json::from_slice(&asked("/v1/terms").await).unwrap();
         assert!(terms.get("paused").is_none(), "not said where it is not");

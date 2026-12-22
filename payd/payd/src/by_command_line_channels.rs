@@ -184,10 +184,15 @@ async fn a_channel_from_the_command_line_pays_as_it_goes_and_what_is_left_comes_
     assert_eq!(shop.kept_channel()["add"], shop.kept_key().1.as_str(), "kept, for an offer that is made again");
     let second = shop.kept_channel()["channel"].as_str().unwrap().to_string();
     assert_ne!(second, id);
-    // Paused, the exit carries nobody, and nothing is paid ahead till it
-    // goes on: long enough for the client to have asked (it says so).
+    // Paused, the exit takes nothing: what is paid is signed and kept, and
+    // sent again once it goes on. Nothing is paid ahead meanwhile, nor is
+    // what was kept sent again: long enough for the client to have asked
+    // (it says so).
     let granted = shop.site.store.package(&package).unwrap().unwrap().granted;
     shop.site.store.pause(unix_now()).unwrap();
+    let (ended, out, err) = shop.run("channel pay 10", "").await;
+    assert_eq!(ended, WAITING, "{out}{err}");
+    assert!(err.contains("The exit is paused") && err.contains("It is signed and kept"), "{err}");
     let ((ended, out, err), ()) = tokio::join!(shop.run("channel keep --ahead 500", ""), async {
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert_eq!(shop.site.store.package(&package).unwrap().unwrap().granted, granted, "nothing paid while paused");
@@ -195,7 +200,8 @@ async fn a_channel_from_the_command_line_pays_as_it_goes_and_what_is_left_comes_
     });
     assert_eq!(ended, DONE, "{out}{err}");
     assert_eq!(err.matches("the exit is paused: nothing is paid ahead till it goes on").count(), 1, "{err}");
-    assert!(out.contains("paid 160 sat more (160 of 160)"), "{out}");
+    assert!(!err.contains("exit-down"), "what was kept is not sent while it is paused: {err}");
+    assert!(out.contains("paid 150 sat more (160 of 160)"), "{out}");
     let package = shop.site.store.package(&package).unwrap().unwrap();
     assert_eq!(package.granted, 100_000_000, "20 MB of the first channel and 80 MB of the second");
     assert_eq!(shop.site.store.packages().unwrap().len(), 1);

@@ -315,6 +315,11 @@ pub fn page(terms: &Terms) -> String {
             };
             let now = match p.standing.as_str() {
                 "live" => format!("<strong>{}</strong> left{until}.", bytes_shown(p.bytes_left)),
+                "paused" => format!(
+                    "<strong>{}</strong> left{until} so far. The exit is paused: nobody is carried till it goes on, \
+                     and the end moves later by the time the pause lasts.",
+                    bytes_shown(p.bytes_left)
+                ),
                 "used-up" => "It is used up.".to_string(),
                 "over" => "Its time is over.".to_string(),
                 _ => "It was taken back by the operator.".to_string(),

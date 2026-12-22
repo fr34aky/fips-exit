@@ -253,13 +253,16 @@ unserved for much of its time says that what was paid for was not given.
   for it either. A time said unserved and then paused is each from then
   on, and no second is both. A client from before pauses reads *paused* as
   not live, and takes the package for over till a later session finds it
-  live again.
+  live again. A session that did not reach the exit while it said it was
+  paused (as one started in a pause, when nothing is carried) says nothing
+  of whether it can be reached (*The states*).
 - **Over.** A package is over where its newest session says so (a later
   one that finds it live again, as after a top-up, says it is not), where
   its date is past, or where a later session names another package.
 - **Judged.** Once over, it is *not served as paid* where more than a
   tenth of its time in use (its sessions' `seconds`, less their
-  `paused_seconds`) went unserved, and served otherwise. One that was never in use is not judged. One still in
+  `paused_seconds`) went unserved, and served otherwise. One that was in
+  use only while it was paused is not judged. One that was never in use is not judged. One still in
   use is not judged either: what of it went unserved so far is shown, and
   nothing more.
 - **Weighed in sat.** Of an exit's packages that are over, in the last 90
@@ -280,7 +283,8 @@ unserved for much of its time says that what was paid for was not given.
 Decided on the last 90 days of the client's own history:
 
 - ***Avoid***: the newest three sessions did not reach the exit, and they
-  were on two days at least; or, of its packages that are over, those not
+  were on two days at least (a session that did not reach it while it said
+  it was paused is passed over); or, of its packages that are over, those not
   served as paid weigh more, in sat, than those served. A paid exit that
   stops carrying while it says the package is live is the one thing a
   buyer cannot tell from an honest fault, so it is said as what happened,

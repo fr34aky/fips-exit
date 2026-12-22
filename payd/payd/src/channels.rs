@@ -214,6 +214,11 @@ impl Channels {
 /// a wallet that may hold more, and found to do what a channel rests on.
 fn mints(site: &Site) -> Vec<&Arc<Mint>> {
     let Some(desk) = &site.desk else { return Vec::new() };
+    // A channel lives two hours at the least: none where the carrier
+    // serves for a while only.
+    if site.room().is_some() {
+        return Vec::new();
+    }
     let named = |mint: &&Arc<Mint>| site.config.channel_mints.contains(&mint.name);
     desk.wallets.mints.iter().filter(named).filter(|mint| mint.sells() && desk.channels.is_tested(mint)).collect()
 }

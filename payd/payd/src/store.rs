@@ -16,6 +16,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use fips_exit_proto::Term;
+
+use crate::carrier::{Room, SALE_MARGIN};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
@@ -694,6 +696,9 @@ pub enum Refused {
     /// far no longer end: another request was given some meanwhile.
     #[cfg(feature = "channels")]
     TokensMoved,
+    /// It does not fit in what the carrier still has room for
+    /// ([`Room`]).
+    NoRoom,
     /// The database said no.
     Store(String),
 }
@@ -713,6 +718,7 @@ impl std::fmt::Display for Refused {
             Refused::ChannelClosed => f.write_str("channel-closed"),
             #[cfg(feature = "channels")]
             Refused::TokensMoved => f.write_str("tokens-moved"),
+            Refused::NoRoom => f.write_str("no-room (the carrier has no room left for it)"),
             Refused::Store(e) => write!(f, "store {e}"),
         }
     }
@@ -901,6 +907,13 @@ impl Store {
     /// moved later by the time it was held. How long the pause lasted,
     /// where there was one.
     pub fn resume(&self, now: u64) -> Result<Option<u64>, Refused> {
+        self.resume_by(now, None)
+    }
+
+    /// The same, with no end moved past `latest`, where it is given (the
+    /// end of the carrier's [`Room`]): what the pause took past it is lost,
+    /// as with any exit that stops. An end past it already stays.
+    pub fn resume_by(&self, now: u64, latest: Option<u64>) -> Result<Option<u64>, Refused> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let Some(start) = Store::paused_in(&tx)? else {
@@ -908,9 +921,9 @@ impl Store {
         };
         let end = now.max(start);
         tx.execute(
-            "UPDATE packages SET until = until + (?1 - MIN(held_since, ?1))
+            "UPDATE packages SET until = MIN(until + (?1 - MIN(held_since, ?1)), MAX(until, ?2))
               WHERE held_since IS NOT NULL AND revoked = 0 AND until != 0",
-            [as_i64(end)],
+            params![as_i64(end), as_i64(latest.unwrap_or(u64::MAX))],
         )?;
         tx.execute("UPDATE packages SET held_since = NULL WHERE held_since IS NOT NULL", [])?;
         tx.execute("UPDATE pauses SET ended = ?2 WHERE ended = 0 AND began = ?1", params![as_i64(start), as_i64(end)])?;
@@ -1222,23 +1235,30 @@ impl Store {
     /// given.
     #[cfg(test)]
     pub fn order_begin(&self, id: &str, new: &NewOrder<'_>, now: u64) -> Result<Begun, Refused> {
-        self.order_begin_with(id, new, &[], now)
+        self.order_begin_with(id, new, &[], now, None)
     }
 
     /// The same, with the blinded messages to be signed as its `tokens`,
     /// kept with it in one transaction. A token there is an order for
-    /// already keeps the tokens of that order.
+    /// already keeps the tokens of that order. Under a `room`, an order
+    /// that does not fit in it ([`Store::fits_in`]) is refused.
     pub fn order_begin_with(
         &self,
         id: &str,
         new: &NewOrder<'_>,
         tokens: &[BlindedToken],
         now: u64,
+        room: Option<Room>,
     ) -> Result<Begun, Refused> {
         let mut db = self.db();
         let tx = db.transaction()?;
         if let Some(known) = Store::orders_where(&tx, "WHERE receipt = ?1", &[&new.receipt.as_slice()])?.pop() {
             return Ok(Begun::Known(Box::new(known)));
+        }
+        if let Some(room) = room
+            && !Store::fits_in(&tx, room, new, now)?
+        {
+            return Err(Refused::NoRoom);
         }
         Store::tokens_in(&tx, id, tokens, now)?;
         tx.execute(
@@ -1272,6 +1292,42 @@ impl Store {
 
     pub fn order_with_receipt(&self, receipt: &[u8; 32]) -> Result<Option<Order>, Refused> {
         Ok(Store::orders_where(&self.db(), "WHERE receipt = ?1", &[&receipt.as_slice()])?.pop())
+    }
+
+    /// What is owed at `now`, in bytes: what every live package may still
+    /// use, and what every order not yet paid or ended is for.
+    pub fn owed(&self, now: u64) -> Result<u64, Refused> {
+        Ok(Store::owed_in(&self.db(), now)?)
+    }
+
+    fn owed_in(db: &Connection, now: u64) -> rusqlite::Result<u64> {
+        let live: i64 = db.query_row(
+            "SELECT COALESCE(SUM(granted - used_in - used_out), 0) FROM packages
+              WHERE revoked = 0 AND (until = 0 OR until > ?1) AND used_in + used_out < granted",
+            [as_i64(now)],
+            |row| row.get(0),
+        )?;
+        let ordered: i64 =
+            db.query_row("SELECT COALESCE(SUM(bytes), 0) FROM orders WHERE paid = 0 AND ended = 0", [], |row| {
+                row.get(0)
+            })?;
+        Ok(u64::try_from(live).unwrap_or(0).saturating_add(u64::try_from(ordered).unwrap_or(0)))
+    }
+
+    /// Whether `new`, ordered at `now`, fits in `room` ([`Room::fits`]):
+    /// its package, or the one it adds to, ends by the room's end though it
+    /// is granted [`SALE_MARGIN`] later; and its bytes fit with all that is
+    /// owed. Added to a package that is not there, it fits nowhere.
+    fn fits_in(db: &Connection, room: Room, new: &NewOrder<'_>, now: u64) -> Result<bool, Refused> {
+        let granted = now.saturating_add(SALE_MARGIN);
+        let until = match new.target {
+            Some(target) => match Store::package_in(db, target)? {
+                Some(package) => until_with(new.term, Some(package.until), package.at(granted)),
+                None => return Ok(false),
+            },
+            None => until_with(new.term, None, granted),
+        };
+        Ok(room.fits(Store::owed_in(db, now)?, new.bytes, until))
     }
 
     /// The orders whose token is not known to have arrived, oldest first.
@@ -2227,6 +2283,82 @@ mod tests {
         let settled = store.order_settle("o1", 10, NOW).unwrap();
         assert_eq!(settled.package.until, NOW + 5400);
         assert_eq!(columns("credits"), (1, Some(5400)));
+    }
+
+    /// What is owed is what the live packages may still use and what the
+    /// orders not yet paid are for. Under a room, an order is begun only
+    /// where its package, or the one it adds to, ends by the room's end
+    /// though granted a margin later, and its bytes fit with what is owed.
+    /// A pause's end gives back no time past the room's end.
+    #[test]
+    fn under_a_room_an_order_fits_or_is_refused() {
+        fn order<'a>(receipt: &'a [u8; 32], bytes: u64, term: Term, target: Option<&'a str>) -> NewOrder<'a> {
+            NewOrder {
+                buyer: a(9),
+                mint: "https://mint.example",
+                offer: "o",
+                bytes,
+                sat: 10,
+                term,
+                target,
+                receipt,
+                value: 10,
+                inputs: "[]",
+                change: None,
+            }
+        }
+        let store = Store::in_memory();
+        let (live, _) = store.grant(1000, 1, &[a(1)], "", NOW).unwrap();
+        store.fold_usage(&live, 300, 100).unwrap();
+        let (used, _) = store.grant(1000, 1, &[a(2)], "", NOW).unwrap();
+        store.fold_usage(&used, 1000, 0).unwrap();
+        store.grant(1000, 1, &[a(3)], "", NOW - 2 * 86_400).unwrap();
+        let (taken, _) = store.grant(1000, 1, &[a(4)], "", NOW).unwrap();
+        store.revoke(&taken).unwrap();
+        assert_eq!(store.owed(NOW).unwrap(), 600, "what the live one may still use");
+
+        let (hour, three_hours) = (Term::Seconds(3600), Term::Seconds(3 * 3600));
+        let room = Room { until: NOW + 2 * 3600, bytes: 1600 };
+        let begin = |id: &str, new: &NewOrder<'_>, room: Option<Room>| store.order_begin_with(id, new, &[], NOW, room);
+        assert!(matches!(begin("o1", &order(&[1; 32], 1000, hour, None), Some(room)), Ok(Begun::New(_))));
+        assert_eq!(store.owed(NOW).unwrap(), 1600, "and what an open order is for");
+        assert_eq!(begin("o2", &order(&[2; 32], 1, hour, None), Some(room)), Err(Refused::NoRoom), "no bytes left");
+        assert!(matches!(begin("o1", &order(&[1; 32], 1000, hour, None), Some(room)), Ok(Begun::Known(_))));
+        assert!(matches!(begin("o2", &order(&[2; 32], 1, hour, None), None), Ok(Begun::New(_))), "no room, no bound");
+        store.order_drop("o2").unwrap();
+
+        let roomy = Room { bytes: u64::MAX, ..room };
+        let late = |receipt, term| begin("o3", &order(receipt, 1, term, None), Some(roomy));
+        assert_eq!(late(&[3; 32], three_hours), Err(Refused::NoRoom), "past the room's end");
+        assert_eq!(late(&[3; 32], Term::Days(1)), Err(Refused::NoRoom));
+        assert_eq!(
+            late(&[3; 32], Term::Seconds(2 * 3600 - SALE_MARGIN as u32 + 1)),
+            Err(Refused::NoRoom),
+            "the margin"
+        );
+        assert!(matches!(late(&[3; 32], Term::Seconds(2 * 3600 - SALE_MARGIN as u32)), Ok(Begun::New(_))));
+        store.order_drop("o3").unwrap();
+
+        // Added to: by the end of the package it adds to.
+        let package = store.order_settle("o1", 10, NOW).unwrap().package;
+        assert_eq!(package.until, NOW + 3600);
+        let top_up = |id: &str, receipt| begin(id, &order(receipt, 1, hour, Some(&package.id)), Some(roomy));
+        assert!(matches!(top_up("o4", &[4; 32]), Ok(Begun::New(_))));
+        assert_eq!(store.order_settle("o4", 10, NOW).unwrap().package.until, NOW + 2 * 3600, "the room's end");
+        assert_eq!(top_up("o5", &[5; 32]), Err(Refused::NoRoom), "an hour more would end past it");
+        let nowhere = begin("o5", &order(&[5; 32], 1, hour, Some("p0000000000000000")), Some(roomy));
+        assert_eq!(nowhere, Err(Refused::NoRoom), "added to what is not there");
+        assert_eq!(late(&[3; 32], hour), Ok(Begun::New("o3".into())));
+
+        // A pause gives back no time past the room's end; an end past it
+        // already stays, and gets no more.
+        store.pause(NOW + 60).unwrap();
+        assert_eq!(store.resume_by(NOW + 1860, Some(room.until)).unwrap(), Some(1800));
+        assert_eq!(store.package(&package.id).unwrap().unwrap().until, room.until);
+        assert_eq!(store.package(&live).unwrap().unwrap().until, NOW + 86_400);
+        store.pause(NOW + 2000).unwrap();
+        store.resume_by(NOW + 2100, None).unwrap();
+        assert_eq!(store.package(&live).unwrap().unwrap().until, NOW + 86_400 + 100, "no room, no bound");
     }
 
     #[test]

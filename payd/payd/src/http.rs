@@ -34,10 +34,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
+use crate::carrier::{Room, SALE_MARGIN};
 use crate::config::Config;
 use crate::invoices;
 use crate::orders::{self, Desk, Kind};
-use crate::store::{BOLT11, CASHU, ONCHAIN, Store};
+use crate::store::{BOLT11, CASHU, ONCHAIN, Store, until_with};
 use crate::sync::{Seats, unix_now};
 use crate::terms::{self, Exit, YourPackage};
 
@@ -107,7 +108,7 @@ impl Site {
 
     /// The ways of paying that work now: a token of a mint that is
     /// reached; an invoice where one of those gives any; and bitcoin on
-    /// the chain where one takes that.
+    /// the chain where one takes that. Under a [`Room`], a token alone.
     pub fn methods(&self) -> Vec<String> {
         let Some(desk) = self.desk.as_ref().filter(|desk| desk.wallets.ready()) else { return Vec::new() };
         // Paused, nothing is sold: a client buys nothing while none is said.
@@ -115,6 +116,12 @@ impl Site {
             return Vec::new();
         }
         let mut ways = vec![CASHU.to_string()];
+        // A token pays at once. An invoice or an address can be paid long
+        // after it is given, and a channel lives two hours at the least:
+        // either could end past the carrier's end.
+        if self.room().is_some() {
+            return ways;
+        }
         if desk.wallets.invoicing() {
             ways.push(BOLT11.to_string());
         }
@@ -126,6 +133,25 @@ impl Site {
             ways.push("channel".to_string());
         }
         ways
+    }
+
+    /// What the carrier can still take on, where that is bounded: on an
+    /// exit that sells.
+    pub fn room(&self) -> Option<Room> {
+        self.desk.as_ref().and_then(|desk| desk.room())
+    }
+
+    /// What is offered at `now`: every package of the config; under a
+    /// [`Room`], those that end by its end though granted [`SALE_MARGIN`]
+    /// from now, and whose bytes fit in it with all that is owed
+    /// ([`Store::owed`]). Nothing, where what is owed cannot be read.
+    pub fn offered(&self, now: u64) -> Vec<fips_exit_proto::Package> {
+        let Some(room) = self.room() else { return self.config.packages.clone() };
+        let Ok(owed) = self.store.owed(now) else { return Vec::new() };
+        let fits = |offer: &&fips_exit_proto::Package| {
+            room.fits(owed, offer.bytes, until_with(offer.term, None, now.saturating_add(SALE_MARGIN)))
+        };
+        self.config.packages.iter().filter(fits).cloned().collect()
     }
 
     /// The package `caller` is in, as the caller may see it.
@@ -239,7 +265,8 @@ pub fn route<B>(site: &Site, peer: Ipv6Addr, request: &Request<B>, body: &[u8]) 
     let method = request.method();
     let reading = method == Method::GET || method == Method::HEAD;
     let terms = || {
-        let terms = terms::terms(&site.config, &site.exit, peer, site.package_of(peer), site.methods());
+        let offers = site.offered(unix_now());
+        let terms = terms::terms(&site.config, &offers, &site.exit, peer, site.package_of(peer), site.methods());
         let terms = terms::Terms { tokens: crate::tokens::terms(site, crate::sync::unix_now()), ..terms };
         // Change is given where a token is taken, at a mint that proves its
         // signatures.

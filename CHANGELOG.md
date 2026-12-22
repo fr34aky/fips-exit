@@ -89,6 +89,14 @@ buyers' addresses are taken off it, off the orders it was paid with and
 off channels that ended as long ago, and npubs named nowhere else are
 forgotten; the sums are kept. Off by default.
 
+A carrier's room ([Paid exits](docs/paid-exit.md), *As a library*), for a
+phone that sells for a session: `Carrier::room` says until when it carries
+and how many bytes it may still carry. Under one, only packages that end
+by then and fit with what is owed (what live packages may still use, and
+open orders) are offered and sold, checked again in the transaction that
+writes the order; a token alone pays; and `resume` moves no end past the
+room's. A carrier without one, as the daemon's, changes nothing.
+
 ## [0.18.0] - 2026-12-21
 
 How busy an exit is, among its own figures: phase 4d of the [reputation of

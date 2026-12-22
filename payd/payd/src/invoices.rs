@@ -251,6 +251,15 @@ pub async fn order(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Ins
             "an invoice or an address is asked for, and a token was sent too: one or the other".into(),
         ));
     }
+    // Under a room, a token alone pays (`Site::methods`): an invoice or an
+    // address could be paid after the carrier's end.
+    if site.room().is_some() {
+        return Err(Fault::NoInvoice(
+            "This exit serves for a while only, and is paid by a token: an invoice or an address could be paid \
+             after it stops."
+                .into(),
+        ));
+    }
     let offer = site
         .config
         .packages

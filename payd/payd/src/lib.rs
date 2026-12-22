@@ -43,7 +43,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task::JoinHandle;
 
-pub use crate::carrier::{Carrier, ControlSocket};
+pub use crate::carrier::{Carrier, ControlSocket, Room};
 pub use crate::config::Config;
 pub use crate::http::{Limits, Site};
 pub use crate::terms::Exit;

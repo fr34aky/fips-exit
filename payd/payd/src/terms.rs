@@ -130,15 +130,18 @@ pub struct Terms {
     pub you: You,
 }
 
+/// The terms, as `caller` is told them: `offers` are the packages offered
+/// now ([`crate::http::Site::offered`]).
 pub fn terms(
     config: &Config,
+    offers: &[Package],
     exit: &Exit,
     caller: Ipv6Addr,
     package: Option<YourPackage>,
     methods: Vec<String>,
 ) -> Terms {
     let (in_days, in_seconds): (Vec<&Package>, Vec<&Package>) =
-        config.packages.iter().partition(|package| matches!(package.term, Term::Days(_)));
+        offers.iter().partition(|package| matches!(package.term, Term::Days(_)));
     Terms {
         version: VERSION,
         exit: exit.clone(),
@@ -436,7 +439,8 @@ mod tests {
     #[test]
     fn the_terms_are_the_config_and_the_caller() {
         let caller: Ipv6Addr = "fd99::2".parse().unwrap();
-        let json = serde_json::to_value(terms(&config(), &exit(), caller, None, Vec::new())).unwrap();
+        let json =
+            serde_json::to_value(terms(&config(), &config().packages, &exit(), caller, None, Vec::new())).unwrap();
         assert_eq!(
             json,
             serde_json::json!({
@@ -462,7 +466,7 @@ mod tests {
             .packages
             .insert(0, Package { id: "3h".into(), bytes: 1_000_000_000, sat: 100, term: Term::Seconds(10_800) });
         config.packages.push(Package { id: "90m".into(), bytes: 500_000_000, sat: 60, term: Term::Seconds(5400) });
-        let said = terms(&config, &exit(), "fd99::2".parse().unwrap(), None, Vec::new());
+        let said = terms(&config, &config.packages, &exit(), "fd99::2".parse().unwrap(), None, Vec::new());
         let json = serde_json::to_value(&said).unwrap();
         assert_eq!(
             json["packages"],
@@ -480,13 +484,20 @@ mod tests {
         let form = buy_form(&config.packages, None, &["cashu".to_string()]);
         assert!(form.contains("<option value=\"3h\">3h: 1 GB, 3 h, 100 sat</option>"), "{form}");
         // None in seconds: not said at all.
-        let days = serde_json::to_value(terms(&self::config(), &exit(), "fd99::2".parse().unwrap(), None, vec![]));
+        let days = serde_json::to_value(terms(
+            &self::config(),
+            &self::config().packages,
+            &exit(),
+            "fd99::2".parse().unwrap(),
+            None,
+            vec![],
+        ));
         assert!(days.unwrap().get("packages_seconds").is_none());
     }
 
     #[test]
     fn the_page_shows_the_terms_and_nothing_as_markup() {
-        let page = page(&terms(&config(), &exit(), "fd99::2".parse().unwrap(), None, Vec::new()));
+        let page = page(&terms(&config(), &config().packages, &exit(), "fd99::2".parse().unwrap(), None, Vec::new()));
         assert!(page.contains("<title>An &lt;b&gt;exit&lt;/b&gt; &amp; &quot;more&quot;</title>"));
         assert!(!page.contains("<b>exit</b>"), "the operator's text is not markup");
         assert!(page.contains("<code>https://mint.example.org/&lt;x&gt;</code>"));
@@ -500,7 +511,7 @@ mod tests {
         let none = Terms {
             packages: vec![],
             mints: vec![],
-            ..terms(&config(), &exit(), "fd99::2".parse().unwrap(), None, Vec::new())
+            ..terms(&config(), &config().packages, &exit(), "fd99::2".parse().unwrap(), None, Vec::new())
         };
         let none = super::page(&none);
         assert!(none.contains("No packages are offered.") && none.contains("No mint is named."));
@@ -509,7 +520,8 @@ mod tests {
     /// While a token is taken, the page has the form that buys with one.
     #[test]
     fn the_page_sells_while_something_can_be_paid_with() {
-        let selling = terms(&config(), &exit(), "fd99::2".parse().unwrap(), None, vec!["cashu".into()]);
+        let selling =
+            terms(&config(), &config().packages, &exit(), "fd99::2".parse().unwrap(), None, vec!["cashu".into()]);
         assert_eq!(serde_json::to_value(&selling).unwrap()["methods"], serde_json::json!(["cashu"]));
         let page = page(&selling);
         assert!(page.contains("<form method=\"post\" action=\"/buy\">"), "{page}");
@@ -528,7 +540,7 @@ mod tests {
         // Where a mint gives invoices, the form that asks for one comes
         // first; the one for a token is there as before.
         let both = ["cashu".to_string(), "bolt11".to_string()];
-        let selling = terms(&config(), &exit(), "fd99::2".parse().unwrap(), None, both.to_vec());
+        let selling = terms(&config(), &config().packages, &exit(), "fd99::2".parse().unwrap(), None, both.to_vec());
         let page = super::page(&selling);
         let invoice = page.find("<input type=\"hidden\" name=\"method\" value=\"bolt11\">").expect("an invoice form");
         assert!(invoice < page.find("<textarea name=\"token\"").unwrap(), "{page}");
@@ -559,7 +571,14 @@ mod tests {
             members: 2,
             ipv4: false,
         };
-        let t = terms(&config(), &exit(), "fd99::2".parse().unwrap(), Some(package.clone()), Vec::new());
+        let t = terms(
+            &config(),
+            &config().packages,
+            &exit(),
+            "fd99::2".parse().unwrap(),
+            Some(package.clone()),
+            Vec::new(),
+        );
         let json = serde_json::to_value(&t).unwrap();
         assert_eq!(
             json["you"]["package"],
@@ -570,7 +589,8 @@ mod tests {
         assert!(shown.contains("<strong>750 MB</strong> left, until 2027-01-15 08:00 UTC."), "{shown}");
         assert!(shown.contains("over IPv6 only"));
         let over = YourPackage { standing: "over".into(), ipv4: true, ..package };
-        let shown = page(&terms(&config(), &exit(), "fd99::2".parse().unwrap(), Some(over), Vec::new()));
+        let shown =
+            page(&terms(&config(), &config().packages, &exit(), "fd99::2".parse().unwrap(), Some(over), Vec::new()));
         assert!(shown.contains("Its time is over.") && !shown.contains("IPv6 only"));
     }
 

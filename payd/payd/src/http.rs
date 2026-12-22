@@ -30,7 +30,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
@@ -499,12 +499,12 @@ impl Drop for Entry {
 }
 
 /// A connection's stream, which notes when something comes from the peer.
-struct Heard {
-    stream: TcpStream,
+struct Heard<S> {
+    stream: S,
     heard: Arc<AtomicBool>,
 }
 
-impl AsyncRead for Heard {
+impl<S: AsyncRead + Unpin> AsyncRead for Heard<S> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         let before = buf.filled().len();
@@ -516,7 +516,7 @@ impl AsyncRead for Heard {
     }
 }
 
-impl AsyncWrite for Heard {
+impl<S: AsyncWrite + Unpin> AsyncWrite for Heard<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
     }
@@ -572,47 +572,54 @@ impl Drop for PeerPlace {
     }
 }
 
-/// Serve `listener` for as long as it accepts. `admit` says which peers are
-/// talked to at all ([`on_the_mesh`], except in tests); one that is not is
-/// closed without a word, and so is one more than the limits allow: more
-/// than one address may have, or more than there are places for when no
-/// connection can make room ([`Open`]).
-pub async fn serve(listener: TcpListener, site: Arc<Site>, limits: Limits, admit: fn(IpAddr) -> bool) {
-    let all = Arc::new(Semaphore::new(limits.connections));
-    let peers: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::default();
-    let open: Arc<Mutex<Open>> = Arc::default();
-    loop {
-        let (stream, from): (_, SocketAddr) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(e) => {
-                // Out of descriptors, for instance: said, and tried again.
-                eprintln!("fips-exit-payd: accept: {e}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        let peer = from.ip();
-        if !admit(peer) {
-            continue;
+/// The connections of one service, and what each peer may have of them
+/// ([`Limits`]): taken one at a time, from wherever they come.
+pub struct Server {
+    site: Arc<Site>,
+    limits: Limits,
+    all: Arc<Semaphore>,
+    peers: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    open: Arc<Mutex<Open>>,
+}
+
+impl Server {
+    pub fn new(site: Arc<Site>, limits: Limits) -> Server {
+        Server {
+            site,
+            limits,
+            all: Arc::new(Semaphore::new(limits.connections)),
+            peers: Arc::default(),
+            open: Arc::default(),
         }
-        let Some(peer_place) = PeerPlace::take(&peers, peer, limits.per_peer) else { continue };
-        let place = match all.clone().try_acquire_owned() {
+    }
+
+    /// Serve `stream`, a connection from `peer`, as the limits let it:
+    /// answered on a task of its own, or dropped. The peer is whom the
+    /// connection comes from, as the mesh vouches for it: a caller is known
+    /// by nothing else.
+    pub async fn connection<S>(&self, stream: S, peer: IpAddr)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let limits = self.limits;
+        let Some(peer_place) = PeerPlace::take(&self.peers, peer, limits.per_peer) else { return };
+        let place = match self.all.clone().try_acquire_owned() {
             Ok(place) => place,
-            Err(_) if Open::make_room(&open, limits.settle_time) => {
-                match tokio::time::timeout(ROOM_TIME, all.clone().acquire_owned()).await {
+            Err(_) if Open::make_room(&self.open, limits.settle_time) => {
+                match tokio::time::timeout(ROOM_TIME, self.all.clone().acquire_owned()).await {
                     Ok(Ok(place)) => place,
-                    _ => continue,
+                    _ => return,
                 }
             }
-            Err(_) => continue,
+            Err(_) => return,
         };
         let mesh_peer = match peer {
             IpAddr::V6(addr) => addr,
             IpAddr::V4(addr) => addr.to_ipv6_mapped(),
         };
-        let site = site.clone();
+        let site = self.site.clone();
         let (heard, leave) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
-        let entry = Arc::new(Entry::new(&open, heard.clone(), leave.clone()));
+        let entry = Arc::new(Entry::new(&self.open, heard.clone(), leave.clone()));
         tokio::spawn(async move {
             let _places = (place, peer_place);
             let ends = Instant::now() + limits.lifetime;
@@ -655,6 +662,33 @@ pub async fn serve(listener: TcpListener, site: Arc<Site>, limits: Limits, admit
             }
             let _ = tokio::time::timeout_at(ends, connection).await;
         });
+    }
+}
+
+/// Serve `listener` for as long as it accepts. `admit` says which peers are
+/// talked to at all ([`on_the_mesh`], except in tests); one that is not is
+/// closed without a word, and so is one more than the limits allow: more
+/// than one address may have, or more than there are places for when no
+/// connection can make room ([`Open`]).
+pub async fn serve(listener: TcpListener, site: Arc<Site>, limits: Limits, admit: fn(IpAddr) -> bool) {
+    accept(&Server::new(site, limits), listener, admit).await;
+}
+
+/// The same, for the connections of `server`.
+pub async fn accept(server: &Server, listener: TcpListener, admit: fn(IpAddr) -> bool) {
+    loop {
+        let (stream, from): (_, SocketAddr) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                // Out of descriptors, for instance: said, and tried again.
+                eprintln!("fips-exit-payd: accept: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        if admit(from.ip()) {
+            server.connection(stream, from.ip()).await;
+        }
     }
 }
 

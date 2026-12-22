@@ -34,7 +34,6 @@ use std::time::Duration;
 use fips_exit_proto::Term;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Notify;
 
 use crate::config::size;
 use crate::http::Site;
@@ -460,8 +459,23 @@ pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
     }
 }
 
+/// The answer to the operator's `line`, one command: its lines, the last
+/// beginning `ok` or `err`. What changes the packages is told to the
+/// carrier now, not in a while.
+pub async fn command(site: &Site, line: &str) -> String {
+    let reply = match of_the_site(site, line).await {
+        Some(reply) => reply,
+        None => answer(&site.store, line, unix_now()),
+    };
+    let first = line.split_whitespace().next().unwrap_or("");
+    let changes = ["grant", "top-up", "members", "revoke", "pause", "resume"].contains(&first);
+    if changes && reply.lines().last().is_some_and(|last| last.starts_with("ok")) {
+        site.changed.notify_one();
+    }
+    reply
+}
+
 async fn session(site: Arc<Site>, stream: UnixStream) {
-    let (store, changed): (&Store, &Notify) = (&site.store, &site.changed);
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader).take(MAX_LINE as u64 * 64);
     loop {
@@ -473,18 +487,8 @@ async fn session(site: Arc<Site>, stream: UnixStream) {
         if read == 0 {
             return;
         }
-        let reply = if line.len() > MAX_LINE {
-            "err line\n".to_string()
-        } else if let Some(reply) = of_the_site(&site, line.trim_end()).await {
-            reply
-        } else {
-            answer(store, line.trim_end(), unix_now())
-        };
-        let changes = ["grant", "top-up", "members", "revoke"].iter().any(|word| line.trim_start().starts_with(word));
-        if changes && reply.lines().last().is_some_and(|last| last.starts_with("ok")) {
-            // Something changed: the daemon is told now, not in a while.
-            changed.notify_one();
-        }
+        let reply =
+            if line.len() > MAX_LINE { "err line\n".to_string() } else { command(&site, line.trim_end()).await };
         if writer.write_all(reply.as_bytes()).await.is_err() {
             return;
         }
@@ -761,7 +765,7 @@ mod tests {
             w.site.exit.clone(),
             Arc::new(Store::in_memory()),
             crate::sync::Seats::default(),
-            Arc::new(Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
         );
         assert_eq!(of_the_site(&free, "token-keys").await.unwrap(), "ok 0\n");
         assert_eq!(crate::tokens::terms(&free, unix_now()), None);

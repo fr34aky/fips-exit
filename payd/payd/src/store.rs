@@ -308,6 +308,14 @@ const SCHEMA: &[&str] = &[
     -- that came to life in it. Its end moves later by the time since.
     ALTER TABLE packages ADD COLUMN held_since INTEGER;
 ",
+    "
+    -- Where buyers are forgotten (FORGET_BUYERS=on): since when a package
+    -- is not live, as first found (its end, for one that ran out of time);
+    -- NULL while it is. Once that is older than the time a buyer may ask
+    -- for its change again, the addresses are taken off it and what it
+    -- was paid with, and its sums are kept.
+    ALTER TABLE packages ADD COLUMN stopped INTEGER;
+",
 ];
 
 /// `term` as the store writes it: its days, whole and rounded up, and its
@@ -401,6 +409,21 @@ pub struct TokenAsked {
 pub const MAX_BYTES: u64 = u64::MAX / 4;
 /// The most members a package may have: what the daemon takes.
 pub const MAX_MEMBERS: usize = 32;
+
+/// Where buyers are forgotten (`FORGET_BUYERS=on`), how long after a
+/// package was last live its buyer's address is kept: the time a buyer may
+/// ask for its change again.
+pub const KEPT_AFTER: u64 = crate::orders::CHANGE_KEPT;
+
+/// What [`Store::forget_buyers`] took off: members, buyers of orders and of
+/// channels, and npubs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Forgotten {
+    pub members: usize,
+    pub orders: usize,
+    pub channels: usize,
+    pub names: usize,
+}
 
 /// A package as it is kept.
 #[derive(Debug, Clone, PartialEq)]
@@ -1429,6 +1452,56 @@ impl Store {
         )?)
     }
 
+    /// Where buyers are forgotten: note since when each package is not
+    /// live, and take the addresses off what stopped [`KEPT_AFTER`] before
+    /// `now`: its members, the buyer of each order it was paid with and of
+    /// each channel that ended as long ago, and the npubs of addresses
+    /// named nowhere else. A package something still pays into (a channel
+    /// not ended, an order not settled or given up) keeps its members, to
+    /// be carried when it is paid. Its sums, and the orders', are kept.
+    pub fn forget_buyers(&self, now: u64) -> Result<Forgotten, Refused> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let ids: Vec<(String, Option<i64>)> = {
+            let mut query = tx.prepare("SELECT id, stopped FROM packages")?;
+            query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+        };
+        for (id, stopped) in ids {
+            let Some(package) = Store::package_in(&tx, &id)? else { continue };
+            match (package.standing(now).holds(), stopped) {
+                (true, Some(_)) => {
+                    tx.execute("UPDATE packages SET stopped = NULL WHERE id = ?1", [&id])?;
+                }
+                (false, None) => {
+                    let since = if package.until != 0 && package.until <= now { package.until } else { now };
+                    tx.execute("UPDATE packages SET stopped = ?2 WHERE id = ?1", params![id, as_i64(since)])?;
+                }
+                _ => {}
+            }
+        }
+        let before = as_i64(now.saturating_sub(KEPT_AFTER));
+        let old = "SELECT id FROM packages WHERE stopped IS NOT NULL AND stopped <= ?1
+                   AND id NOT IN (SELECT package FROM channels WHERE ended = 0 AND package IS NOT NULL)
+                   AND id NOT IN (SELECT target FROM channels WHERE ended = 0 AND target IS NOT NULL)
+                   AND id NOT IN (SELECT target FROM orders WHERE settled = 0 AND ended = 0 AND target IS NOT NULL)";
+        let members = tx.execute(&format!("DELETE FROM members WHERE package IN ({old})"), [before])?;
+        let orders = tx
+            .execute(&format!("UPDATE orders SET buyer = '' WHERE buyer != '' AND package IN ({old})"), [before])?
+            + tx.execute(
+                "UPDATE orders SET buyer = '' WHERE buyer != '' AND package IS NULL AND ended != 0 AND ended <= ?1",
+                [before],
+            )?;
+        let channels =
+            tx.execute("UPDATE channels SET buyer = '' WHERE buyer != '' AND ended != 0 AND ended <= ?1", [before])?;
+        let names = tx.execute(
+            "DELETE FROM names WHERE address NOT IN (SELECT address FROM members)
+             AND address NOT IN (SELECT buyer FROM orders) AND address NOT IN (SELECT buyer FROM channels)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(Forgotten { members, orders, channels, names })
+    }
+
     /// Forget order `id`, which came to nothing: its token was not taken.
     /// One that is paid is not forgotten.
     pub fn order_drop(&self, id: &str) -> Result<(), Refused> {
@@ -2273,5 +2346,99 @@ mod tests {
         assert_eq!(store.name_of(a(2)), a(2).to_string());
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where buyers are forgotten: what stopped long enough ago keeps its
+    /// sums and loses its addresses; what is live, or still paid into, or
+    /// came back, keeps them.
+    #[test]
+    fn forgotten_buyers_leave_only_the_sums() {
+        let store = Store::in_memory();
+        fn order<'a>(buyer: Ipv6Addr, receipt: &'a [u8; 32], target: Option<&'a str>) -> NewOrder<'a> {
+            NewOrder {
+                buyer,
+                mint: "https://mint.example",
+                offer: "1gb",
+                bytes: 1000,
+                sat: 10,
+                term: Term::Days(1),
+                target,
+                receipt,
+                value: 10,
+                inputs: "[]",
+                change: None,
+            }
+        }
+        // Bought, for a day; given, without an end; paid into by a channel
+        // still open; to be added to by an order not paid yet; taken back.
+        store.order_begin("o1", &order(a(1), &[1; 32], None), NOW).unwrap();
+        let old = store.order_settle("o1", 10, NOW).unwrap().package.id;
+        store.fold_usage(&old, 300, 400).unwrap();
+        let (live, _) = store.grant(1000, 0, &[a(2)], "", NOW).unwrap();
+        let (channeled, _) = store.grant(500, 1, &[a(3)], "", NOW).unwrap();
+        let (targeted, _) = store.grant(500, 1, &[a(4)], "", NOW).unwrap();
+        let (revoked, _) = store.grant(500, 1, &[a(5)], "", NOW).unwrap();
+        store.revoke(&revoked).unwrap();
+        store.order_begin("o2", &order(a(4), &[2; 32], Some(&targeted)), NOW).unwrap();
+        // An order given up, and a channel that ended.
+        store.order_begin("o3", &order(a(7), &[3; 32], None), NOW).unwrap();
+        let channel =
+            "INSERT INTO channels (id, created, buyer, mint, params, funding, capacity, expiry, closes, package)
+                       VALUES (?1, ?2, ?3, 'https://mint.example', '{}', '[]', 100, ?4, ?4, ?5)";
+        {
+            let db = store.db();
+            db.execute("UPDATE orders SET ended = ?1 WHERE id = 'o3'", [as_i64(NOW)]).unwrap();
+            db.execute(channel, params!["c1", as_i64(NOW), a(3).to_string(), as_i64(NOW + 86_400), channeled]).unwrap();
+            db.execute(channel, params!["c2", as_i64(NOW), a(6).to_string(), as_i64(NOW + 86_400), None::<String>])
+                .unwrap();
+            db.execute("UPDATE channels SET state = 'collected', ended = ?1 WHERE id = 'c2'", [as_i64(NOW + 1)])
+                .unwrap();
+        }
+        for n in 1..=7 {
+            store.remember(a(n), &format!("npub1buyer{n}")).unwrap();
+        }
+        let buyer = |id: &str| store.order(id).unwrap().unwrap().buyer;
+
+        // Nothing is forgotten before its time: the one taken back is seen
+        // to be so from now.
+        assert_eq!(store.forget_buyers(NOW), Ok(Forgotten::default()));
+        let day = 86_400;
+        assert_eq!(store.forget_buyers(NOW + KEPT_AFTER - 1), Ok(Forgotten::default()));
+        // The day's package ended at its end, NOW + 1 day: forgotten a week
+        // after that, with the one taken back, its order, the order given
+        // up, the channel that ended, and the npubs named nowhere else.
+        let gone = store.forget_buyers(NOW + day + KEPT_AFTER).unwrap();
+        assert_eq!(gone, Forgotten { members: 2, orders: 2, channels: 1, names: 4 });
+        assert_eq!(store.package_of(a(1)).unwrap(), None);
+        assert_eq!(store.package_of(a(5)).unwrap(), None);
+        assert_eq!((buyer("o1"), buyer("o3")), (Ipv6Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED));
+        assert_eq!(buyer("o2"), a(4), "not paid yet");
+        for n in [1, 5, 6, 7] {
+            assert_eq!(store.name_of(a(n)), a(n).to_string(), "{n}");
+        }
+        // The sums are kept.
+        let kept = store.package(&old).unwrap().unwrap();
+        assert_eq!((kept.granted, kept.used_in, kept.used_out, kept.members.len()), (1000, 300, 400, 0));
+        assert!(store.order("o1").unwrap().unwrap().paid);
+        assert_eq!(store.sold("https://mint.example"), Ok(10));
+        // Live, paid into by an open channel, or to be added to: kept.
+        assert_eq!(store.package_of(a(2)).unwrap().map(|p| p.id), Some(live.clone()));
+        assert_eq!(store.package_of(a(3)).unwrap().map(|p| p.id), Some(channeled.clone()));
+        assert_eq!(store.package_of(a(4)).unwrap().map(|p| p.id), Some(targeted.clone()));
+        assert_eq!(store.name_of(a(2)), "npub1buyer2");
+        // The order is paid: the package is live again, and its end is
+        // counted afresh.
+        let later = NOW + day + KEPT_AFTER;
+        store.order_settle("o2", 10, later).unwrap();
+        assert_eq!(store.forget_buyers(later + 1), Ok(Forgotten::default()));
+        let ends = store.package(&targeted).unwrap().unwrap().until;
+        assert_eq!(store.forget_buyers(ends + KEPT_AFTER - 1), Ok(Forgotten::default()));
+        // The channel ends: then its package and its buyer go too.
+        store.db().execute("UPDATE channels SET state = 'empty', ended = ?1 WHERE id = 'c1'", [as_i64(ends)]).unwrap();
+        let gone = store.forget_buyers(ends + KEPT_AFTER).unwrap();
+        assert_eq!(gone, Forgotten { members: 2, orders: 1, channels: 1, names: 2 });
+        assert_eq!((store.package_of(a(3)).unwrap(), store.package_of(a(4)).unwrap()), (None, None));
+        assert_eq!(store.package_of(a(2)).unwrap().map(|p| p.id), Some(live), "live without an end");
+        assert_eq!(store.forget_buyers(ends + KEPT_AFTER + 1), Ok(Forgotten::default()), "once");
     }
 }

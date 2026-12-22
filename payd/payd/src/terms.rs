@@ -73,7 +73,7 @@ pub struct You {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct YourPackage {
     pub id: String,
-    /// `live`, `used-up`, `over` or `revoked`.
+    /// `live`, `paused`, `used-up`, `over` or `revoked`.
     pub standing: String,
     pub bytes_left: u64,
     /// Unix seconds, or none.
@@ -429,6 +429,7 @@ mod tests {
             sweep_to: None,
             sweep_above: 0,
             channel_mints: Vec::new(),
+            forget_buyers: false,
         }
     }
 

@@ -75,6 +75,20 @@ did not reach the exit while it was paused does not make it one to avoid
 shows how often an exit paused. `fips-exit-pay channel keep` pays
 nothing while the exit is paused, and its `terms` say so.
 
+The payment service as a library ([Paid exits](docs/paid-exit.md), *As a
+library*), for a phone that sells its internet: `fips-exit-payd` is now
+the daemon on top of `fips_exit_payd`, which keeps its accounts through a
+`Carrier` (the daemon's control socket, or an app's own forwarding),
+answers a connection over any stream, and takes the operator's commands
+as lines. The daemon behaves as before, but for a connection to the
+control socket for each command, and `pause` and `resume` telling the
+daemon at once. Paying a BIP-353 name is a feature, `bip353`, on by
+default. And `FORGET_BUYERS=on` ([Selling access](docs/selling-access.md),
+*What is kept of a buyer*): a week after a package was last live its
+buyers' addresses are taken off it, off the orders it was paid with and
+off channels that ended as long ago, and npubs named nowhere else are
+forgotten; the sums are kept. Off by default.
+
 ## [0.18.0] - 2026-12-21
 
 How busy an exit is, among its own figures: phase 4d of the [reputation of

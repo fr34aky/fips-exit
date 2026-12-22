@@ -11,25 +11,6 @@
 //! which arrive in a wallet of its own. What is to come is in
 //! docs/paid-exit.md.
 
-mod admin;
-#[cfg(test)]
-mod by_command_line;
-#[cfg(feature = "channels")]
-mod channels;
-mod config;
-mod http;
-mod identity;
-mod invoices;
-mod manage;
-mod orders;
-mod payouts;
-mod qr;
-mod store;
-mod sync;
-mod terms;
-mod tokens;
-mod wallet;
-
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,9 +18,8 @@ use std::time::Duration;
 
 use tokio::net::TcpListener;
 
-use crate::config::Config;
-use crate::identity::{key_address, npub_key};
-use crate::terms::Exit;
+use fips_exit_payd::identity::{key_address, npub_key};
+use fips_exit_payd::{Config, ControlSocket, Exit, Service, admin, config, http};
 
 struct Args {
     config: String,
@@ -199,70 +179,22 @@ async fn run() -> Result<(), String> {
         }
     );
     // The packages, kept; the daemon kept as they say; the operator's way in.
-    let store = Arc::new(store::Store::open(&args.state.join("payd.db"))?);
-    let seats = sync::Seats::default();
-    let changed = Arc::new(tokio::sync::Notify::new());
     let admin = admin::listen(&args.admin)?;
+    let carrier = Arc::new(ControlSocket::new(args.control.clone()));
+    let service = Service::start(config, exit, &args.state, carrier, http::Limits::default()).await?;
+    let site = service.site.clone();
     eprintln!(
         "fips-exit-payd: {} package(s) kept in {}; the operator's socket is {}; the daemon's, {}",
-        store.packages().map_err(|e| e.to_string())?.len(),
+        site.store.packages().map_err(|e| e.to_string())?.len(),
         args.state.display(),
         args.admin.display(),
         args.control.display()
     );
-    tokio::spawn(sync::keep(store.clone(), args.control.clone(), seats.clone(), changed.clone()));
-    let mut site = http::Site::new(config, exit, store, seats, changed);
-    // The wallet, on an exit that names a mint: what is paid arrives there.
-    if !site.config.mints.is_empty() {
-        let wallets = Arc::new(wallet::Wallets::open(&args.state, &site.config.mints).await?);
-        wallets.set_cap(site.config.wallet_cap);
-        eprintln!(
-            "fips-exit-payd: the wallet is kept in {}: its seed (the file `seed`) is what it holds, to be kept safe",
-            args.state.display()
-        );
-        site.desk = Some(Arc::new(orders::Desk::new(wallets.clone(), args.control.clone())));
-        tokio::spawn(wallets.keep());
-    }
-    let site = Arc::new(site);
-    // The token keys: made from the seed where the store has none of the
-    // current period (docs/reputation.md, *Token keys*), off the service's
-    // threads, while it answers. The terms name no key set until then.
-    tokio::spawn(tokens::keep(site.clone()));
-    // And the tokens of what was paid, signed: when an order is paid.
-    tokio::spawn(tokens::signing(site.clone()));
-    // Which tokens are out, and what each mint's wallet holds, before
-    // anything is sold: a wallet that is full sells nothing from the start.
-    payouts::start(&site).await;
-    // What an earlier run left open is decided before anything new.
-    tokio::spawn(orders::keep(site.clone()));
-    tokio::spawn(invoices::keep(site.clone()));
-    tokio::spawn(payouts::keep(site.clone()));
-    #[cfg(feature = "channels")]
-    tokio::spawn(channels::keep(site.clone()));
-    #[cfg(not(feature = "channels"))]
-    {
-        if !site.config.channel_mints.is_empty() {
-            eprintln!(
-                "fips-exit-payd: CHANNEL_MINTS is set, and this build takes no payment channels: none is offered \
-                 (build with --features channels)"
-            );
-        }
-        // Channels an earlier build opened are money that only a build
-        // which takes channels collects.
-        match site.store.channels_left() {
-            0 => {}
-            left => eprintln!(
-                "fips-exit-payd: {left} PAYMENT CHANNEL(S) ARE OPEN, AND THIS BUILD TAKES NONE TO THE MINT: what is \
-                 this exit's in them is lost when they expire. Install the build that takes channels \
-                 (./install.sh channels) until they are closed"
-            ),
-        }
-    }
-    tokio::spawn(admin::serve(admin, site.clone()));
+    tokio::spawn(admin::serve(admin, site));
     // With --listen, which tests use, a peer from anywhere is talked to.
     let admit: fn(IpAddr) -> bool = if args.listen.is_some() { |_| true } else { http::on_the_mesh };
     tokio::select! {
-        () = http::serve(listener, site, http::Limits::default(), admit) => Ok(()),
+        () = service.serve(listener, admit) => Ok(()),
         // Stopped, or no way to be told to stop: the second is a failure,
         // so that systemd starts the service again.
         stopped = tokio::signal::ctrl_c() => stopped.map_err(|e| format!("cannot wait for a signal: {e}")),

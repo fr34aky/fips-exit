@@ -878,11 +878,15 @@ impl Mint {
                 let options = Some(MeltOptions::new_amountless(msat));
                 within(self.wallet.melt_quote(bolt12(), offer, options, None)).await?
             }
+            #[cfg(feature = "bip353")]
             Payee::Name(name) => {
                 self.offers_paid_here()?;
                 let asked = self.wallet.melt_bip353_quote(name, cdk::Amount::from(msat), bitcoin::Network::Bitcoin);
                 within(asked).await?
             }
+            // Refused when the config is read: a payee from before is not.
+            #[cfg(not(feature = "bip353"))]
+            Payee::Name(_) => return Err("this build pays no BIP-353 name (it is built without bip353)".into()),
         };
         let to_whom = match payee {
             Payee::Name(name) => format!("{name}:{}", quote.request.to_ascii_lowercase()),

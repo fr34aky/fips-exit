@@ -62,6 +62,10 @@ pub struct Config {
     /// taken: mints the operator does not run. Read in every build; only
     /// one built to take channels does anything with it.
     pub channel_mints: Vec<String>,
+    /// Whether a buyer's address is taken off a package once it has been
+    /// over for [`crate::store::KEPT_AFTER`] (`FORGET_BUYERS=on`): the
+    /// sums are kept, and nothing that names who had it.
+    pub forget_buyers: bool,
 }
 
 /// The most a number of sat in the config may be: all there will ever be.
@@ -93,6 +97,9 @@ impl Payee {
     /// why it is none of them.
     pub fn of(text: &str) -> Result<Payee, String> {
         if let Some(name) = text.strip_prefix('₿') {
+            if !cfg!(feature = "bip353") {
+                return Err("this build pays no BIP-353 name (it is built without bip353)".into());
+            }
             // Looked up as <user>.user._bitcoin-payment.<domain>: every label
             // of that is 63 bytes at the most, and all of it 253.
             let fits = name.split_once('@').is_some_and(|(user, domain)| {
@@ -331,6 +338,11 @@ impl Config {
                 return Err(Wrong(format!("CHANNEL_MINTS: {mint} twice")));
             }
         }
+        let forget_buyers = match get("FORGET_BUYERS") {
+            "" | "off" => false,
+            "on" => true,
+            text => return Err(Wrong(format!("FORGET_BUYERS={text:.200}: on or off"))),
+        };
         Ok(Some(Config {
             port,
             mesh_if: match get("MESH_IF") {
@@ -347,6 +359,7 @@ impl Config {
             sweep_to,
             sweep_above,
             channel_mints,
+            forget_buyers,
         }))
     }
 }
@@ -357,6 +370,19 @@ mod tests {
 
     fn config(text: &str) -> Result<Option<Config>, Wrong> {
         Config::from_settings(&settings(text))
+    }
+
+    /// Buyers are kept unless the operator asks for them to be forgotten.
+    #[test]
+    fn buyers_are_forgotten_when_asked() {
+        let base = "ACCESS=paid\nPRICE_MSAT_PER_GB=1000\n";
+        assert!(!config(base).unwrap().unwrap().forget_buyers);
+        assert!(!config(&format!("{base}FORGET_BUYERS=off\n")).unwrap().unwrap().forget_buyers);
+        assert!(config(&format!("{base}FORGET_BUYERS=on\n")).unwrap().unwrap().forget_buyers);
+        for wrong in ["yes", "7", "ON"] {
+            let said = config(&format!("{base}FORGET_BUYERS={wrong}\n")).unwrap_err();
+            assert!(said.to_string().contains("on or off"), "{said}");
+        }
     }
 
     #[test]
@@ -377,8 +403,12 @@ mod tests {
             let said = config(&format!("{base}SWEEP_TO={written}\n")).unwrap().unwrap();
             assert_eq!(said.sweep_to, Some(Payee::Offer(offer.clone())));
         }
-        let said = config(&format!("{base}SWEEP_TO=₿me@example.org\n")).unwrap().unwrap();
-        assert_eq!(said.sweep_to, Some(Payee::Name("₿me@example.org".into())));
+        let said = config(&format!("{base}SWEEP_TO=₿me@example.org\n"));
+        match cfg!(feature = "bip353") {
+            true => assert_eq!(said.unwrap().unwrap().sweep_to, Some(Payee::Name("₿me@example.org".into()))),
+            // A build without it says so, and does not take the name.
+            false => assert!(said.unwrap_err().to_string().contains("built without bip353")),
+        }
         // An offer that names an amount would refuse what is sent on.
         let fixed = fips_exit_test_mint::offer(Some(1000));
         let refused = config(&format!("{base}SWEEP_TO={fixed}\n")).unwrap_err();

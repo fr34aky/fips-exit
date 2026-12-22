@@ -54,7 +54,6 @@
 
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,10 +64,11 @@ use serde::Deserialize;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use crate::carrier::{Carrier, Seat};
 use crate::http::{Site, answer};
 use crate::manage;
 use crate::store::{Begun, MAX_BYTES, NewOrder, Order, Refused, Settled, Store};
-use crate::sync::{seat_of, unix_now};
+use crate::sync::unix_now;
 use crate::terms::{bytes_shown, date, escape, shell};
 use crate::wallet::{self, ChangeKeys, Inputs, MINT_TIME, Mint, NotSwapped, Own, Recorded, Refusal, Wallets};
 
@@ -411,10 +411,10 @@ impl From<Refused> for Fault {
 /// Where tokens are taken: the wallets, and what bounds their use.
 pub struct Desk {
     pub wallets: Arc<Wallets>,
-    /// The daemon's control socket: it is asked whether an address can be
-    /// served before anything is sold to it.
-    control: PathBuf,
-    /// One question to the daemon at a time: it takes few connections.
+    /// What carries the packages' members: it is asked whether an address
+    /// can be served before anything is sold to it.
+    carrier: Arc<dyn Carrier>,
+    /// One question to it at a time.
     asking: tokio::sync::Mutex<()>,
     /// The orders a request is working on now, and who asked: those are not
     /// the reconciler's to decide.
@@ -454,10 +454,10 @@ impl Drop for AtWork {
 }
 
 impl Desk {
-    pub fn new(wallets: Arc<Wallets>, control: PathBuf) -> Desk {
+    pub fn new(wallets: Arc<Wallets>, carrier: Arc<dyn Carrier>) -> Desk {
         Desk {
             wallets,
-            control,
+            carrier,
             asking: tokio::sync::Mutex::new(()),
             at_work: Mutex::default(),
             places: Arc::new(Semaphore::new(AT_ONCE)),
@@ -503,17 +503,15 @@ impl Desk {
     /// to be running, and that is all.
     pub(crate) async fn can_serve(&self, caller: Ipv6Addr, of_its_own: bool) -> Result<(), Fault> {
         let _one = self.asking.lock().await;
-        let seat = tokio::time::timeout(Duration::from_secs(5), seat_of(&self.control, caller))
+        let seat = tokio::time::timeout(Duration::from_secs(5), self.carrier.check(caller))
             .await
             .map_err(|_| Fault::ExitDown)?
             .map_err(|_| Fault::ExitDown)?;
-        let words: Vec<&str> = seat.split_whitespace().collect();
-        match words[..] {
+        match seat {
             _ if !of_its_own => Ok(()),
-            ["static"] => Err(Fault::Listed),
-            [.., "no4"] => Err(Fault::NoIpv4),
-            ["free", "v4"] | ["member", _, "v4"] => Ok(()),
-            _ => Err(Fault::ExitDown),
+            Seat::Listed => Err(Fault::Listed),
+            Seat::Member { v4: false, .. } | Seat::Free { v4: false } => Err(Fault::NoIpv4),
+            Seat::Member { v4: true, .. } | Seat::Free { v4: true } => Ok(()),
         }
     }
 }
@@ -1502,6 +1500,7 @@ pub fn refuse_as(kind: Kind, fault: &Fault, with_token: bool) -> Response<Full<B
 #[cfg(test)]
 pub mod testing {
     use std::collections::HashMap;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use fips_exit_test_mint::Proxy;
@@ -1609,7 +1608,7 @@ pub mod testing {
         for mint in &wallets.mints {
             mint.reach().await.unwrap();
         }
-        let mut desk = Desk::new(wallets, control);
+        let mut desk = Desk::new(wallets, Arc::new(crate::carrier::ControlSocket::new(control)));
         desk.give_up = give_up;
         // What is sent on to a Lightning address goes to an invoice of the
         // tests' own making, which meets the fate the test says: no host of
@@ -1629,6 +1628,11 @@ pub mod testing {
     }
 
     impl World {
+        /// The test daemon, at its socket, as the service talks to it.
+        pub fn carrier(&self) -> Arc<dyn crate::carrier::Carrier> {
+            Arc::new(crate::carrier::ControlSocket::new(self.dir.join("control.sock")))
+        }
+
         /// A token of `sat` of the exit's mint, from a wallet of a buyer's.
         pub async fn token(&self, sat: u64) -> String {
             fips_exit_test_mint::new_token(&self.mint, sat, false).await.unwrap()
@@ -1668,7 +1672,7 @@ pub mod testing {
         /// The same exit with `wallets` in place of its own: as after its
         /// wallet's file was lost, or with a second service on its seed.
         pub fn with_wallets(&self, wallets: Wallets) -> Arc<Site> {
-            let mut desk = Desk::new(Arc::new(wallets), self.dir.join("control.sock"));
+            let mut desk = Desk::new(Arc::new(wallets), self.carrier());
             desk.invoices.at_once(0);
             let mut site = Site::new(
                 self.site.config.clone(),
@@ -1685,7 +1689,7 @@ pub mod testing {
         /// which ends within `life` seconds.
         pub fn with_invoice_life(&self, life: u64) -> Arc<Site> {
             let wallets = self.site.desk.as_ref().unwrap().wallets.clone();
-            let mut desk = Desk::new(wallets, self.dir.join("control.sock"));
+            let mut desk = Desk::new(wallets, self.carrier());
             desk.invoices.at_once(life);
             let mut site = Site::new(
                 self.site.config.clone(),
@@ -1713,7 +1717,7 @@ pub mod testing {
         /// The same exit again, under the name `npub`.
         pub fn as_exit(&self, npub: &str, set: impl FnOnce(&mut crate::invoices::Waiting)) -> Arc<Site> {
             let wallets = self.site.desk.as_ref().unwrap().wallets.clone();
-            let mut desk = Desk::new(wallets, self.dir.join("control.sock"));
+            let mut desk = Desk::new(wallets, self.carrier());
             desk.invoices.at_once(0);
             set(&mut desk.invoices);
             let mut site = Site::new(

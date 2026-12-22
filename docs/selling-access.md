@@ -77,6 +77,8 @@ WALLET_CAP=500000                           # optional, the default: the most th
 SWEEP_TO="you@example.org"                  # optional: where the wallet is sent on: a Lightning address of yours,
                                             # a BOLT12 offer (lno1…) or a BIP-353 name (₿you@example.org)
 SWEEP_ABOVE=20000                           # optional, the default: above how many sat at a mint it is sent on
+FORGET_BUYERS=off                           # optional, the default: on takes a buyer's address off a package a week after
+                                            # it was last live (*What is kept of a buyer*)
 ```
 
 ```sh
@@ -554,3 +556,24 @@ sudo fips-exit resume    # sold and carried again; each package paused ends late
   package's end, or from when it was held where that has passed.
 - A pause outlasts a restart of the service: it is kept in its store until
   `resume`.
+
+### What is kept of a buyer
+
+A package is bound to its buyers' fips addresses (its members; the
+address that ordered it, or opened the channel that pays into it), and an
+address to the npub it was named by. So while those are kept, a package's
+times and bytes can be linked to whoever had it, though never to where
+its traffic went: the service sees no destination.
+
+By default all of it is kept. With `FORGET_BUYERS=on` the service keeps it
+only as long as it needs: a week (the time a buyer may ask for its change
+again) after a package was last live, it takes the members off it, the
+buyer off each order it was paid with, and the npubs of addresses named
+nowhere else; and the buyer off each channel a week after it ended. A
+package that something may still pay into (a channel not ended, an order
+not yet paid, an address on the chain still looked at) keeps its members
+until that ends. What is left are the sums: the package's bytes, used and
+granted, its end, and what was paid. It looks once an hour; since when a
+package is not live is what it finds then (its end, for one that ran out
+of time), kept in its store, and counted again from when it is next
+topped up or paid into.

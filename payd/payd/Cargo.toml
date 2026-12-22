@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 description = "The payment service of a paid fips exit: its terms, over the mesh"
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "fips-exit-payd"
 path = "src/main.rs"
@@ -15,6 +18,12 @@ path = "src/main.rs"
 # for: a channel rests on a draft (docs/paid-exit.md, *Channels*), and an
 # exit built without this takes none and says so.
 channels = ["dep:fips-exit-channel", "fips-exit-pay/channels"]
+# Paying a BIP-353 name (₿name@domain, in SWEEP_TO): its offer is in a
+# DNSSEC-signed TXT record, which the wallet library proves. On by default;
+# an app that links this service may leave it out (and its resolver with
+# it), and a name is then refused when the config is read.
+bip353 = ["cdk/bip353"]
+default = ["bip353"]
 
 [dependencies]
 # With the tokens a purchase is given (docs/reputation.md, phase 3): blind
@@ -48,9 +57,8 @@ sha2 = "0.10"
 rusqlite = { version = "0.31", features = ["bundled"] }
 # The Cashu wallet, and its store: the one wallet library, so that nothing
 # of minting or of blind signatures is written here. Pinned exactly, as the
-# family of crates is. With `bip353`: a payment sent on to a name of the
-# form ₿name@domain, whose offer is in a DNSSEC-signed TXT record.
-cdk = { version = "=0.18.3", default-features = false, features = ["wallet", "bip353"] }
+# family of crates is. With `bip353` where that feature is (above).
+cdk = { version = "=0.18.3", default-features = false, features = ["wallet"] }
 # A BOLT12 offer read before it is paid (or named in SWEEP_TO): the
 # Lightning library the wallet library reads offers with, at its version.
 lightning = { version = "0.2.8", default-features = false, features = ["std"] }

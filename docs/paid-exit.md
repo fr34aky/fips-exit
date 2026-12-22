@@ -324,6 +324,28 @@ for it.
 its release profile. It runs as a fixed unprivileged user under a sandboxed
 unit and listens on the exit's mesh address only.
 
+### As a library
+
+The service is a library (`fips_exit_payd`), and `fips-exit-payd` is the
+daemon on top of it: an app that is an exit of its own, a phone that sells
+its internet (fips2go's `docs/selling-internet.md`), links the same code.
+What ties it to this exit is one interface, `Carrier`: the epoch, the
+usage, `put`, `drop` and `check` of the control socket above, typed.
+`ControlSocket` is the daemon's, a connection for each command so that
+the operator's tools find one of the four free; an app gives its own
+forwarding's. `Service::start` opens the store and the wallet in a
+directory and starts the background (the carrier kept as the store says,
+the wallet, the token keys, what an earlier run left open);
+`Service::connection` answers one connection over any stream, from the
+peer address the mesh vouches for; `Service::command` answers one of the
+operator's commands as the operator's socket does. A service dropped
+stops its background. A phone keeps no more of its buyers than it needs:
+`FORGET_BUYERS=on` takes their addresses off what stopped a week ago
+([Selling access](selling-access.md), *What is kept of a buyer*). Paying
+a BIP-353 name is the `bip353` feature, on by default: a build without it
+(and without its DNSSEC prover) refuses a `₿` name in `SWEEP_TO` when it
+reads the config.
+
 ### What a client asks it
 
 - `GET /v1/terms`: the price, the mints, the packages, the ways of paying

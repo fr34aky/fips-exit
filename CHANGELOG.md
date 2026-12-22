@@ -119,6 +119,14 @@ the rest can be spent. What the mint took for it is among the withdrawals
 (`wallet out`), as an `exchange`. Proofs an earlier version left behind are
 struck off once the service has started.
 
+A wallet that counted again what its seed has at a mint goes on from where
+it was. The wallet library (cdk 0.18.3) counted on by as far as it had come,
+each time: what a wallet of more than three hundred outputs made after that
+was too far on to be found, had its file been lost and only the seed been
+left. After a start with the seed alone, such proofs are looked for too: a
+few hundred outputs each minute, once the mint is reached and tokens of it
+are taken.
+
 ## [0.18.0] - 2026-12-21
 
 How busy an exit is, among its own figures: phase 4d of the [reputation of

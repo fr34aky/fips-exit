@@ -1,9 +1,12 @@
+use std::num::NonZeroU32;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use cdk::cdk_database::WalletDatabase;
 use cdk::nuts::nut00::KnownMethod;
 use cdk::nuts::{CurrencyUnit, PaymentMethod, SecretKey};
 use cdk::secret::Secret;
+use cdk::wallet::{RateLimitConfig, WalletBuilder};
 use fips_exit_test_mint as mint;
 
 use super::*;
@@ -233,7 +236,7 @@ async fn an_exchange_keeps_what_it_holds() {
         w.proxy.refuse_swaps();
         assert_eq!(recover(&w.wallet).await.unwrap().compensated, 0);
         assert_eq!(held_back(&w.wallet).await.unwrap(), 64);
-        restore(&w.wallet, ANSWER).await.unwrap();
+        restore(&w.wallet, &SEED, ANSWER).await.unwrap();
         // Where it was made, that finds what it brought, and what it took.
         let (holds, back) = if made { (320, 0) } else { (256, 64) };
         assert_eq!((w.holds().await, held_back(&w.wallet).await.unwrap()), (holds, back));
@@ -315,7 +318,7 @@ async fn a_token_that_is_out_stays_out_when_all_is_found_again() {
         if !there {
             w.proxy.go_away();
         }
-        assert_eq!(restore(&w.wallet, ANSWER).await.is_ok(), there);
+        assert_eq!(restore(&w.wallet, &SEED, ANSWER).await.is_ok(), there);
         w.proxy.pass();
         recover(&w.wallet).await.unwrap();
         let its = w.wallet.localstore.get_reserved_proofs(&id).await.unwrap();
@@ -327,10 +330,132 @@ async fn a_token_that_is_out_stays_out_when_all_is_found_again() {
     // It is known for what it is once it is taken.
     let theirs = mint::wallet(&w.mint).await.unwrap();
     theirs.receive_proofs(given, Default::default(), None, None).await.unwrap();
-    restore(&w.wallet, ANSWER).await.unwrap();
+    restore(&w.wallet, &SEED, ANSWER).await.unwrap();
     recover(&w.wallet).await.unwrap();
     assert!(begun(&w.wallet).await.unwrap().is_empty());
     assert_eq!(w.holds().await, 256);
+}
+
+type Store = Arc<dyn WalletDatabase<cdk::cdk_database::Error> + Send + Sync>;
+
+/// The wallet in `store`, asking its mint as often as it likes: the library
+/// waits otherwise, by what is in the store, once it has asked twenty times.
+fn unhurried(mint: &str, store: Store) -> Wallet {
+    let new = WalletBuilder::new().mint_url(mint.parse().unwrap()).unit(CurrencyUnit::Sat);
+    new.localstore(store).seed(SEED).without_rate_limiting().build().unwrap()
+}
+
+/// What a wallet with nothing but the seed finds at `mint`.
+async fn from_the_seed(mint: &str) -> u64 {
+    let new = unhurried(mint, Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()));
+    let (mut sums, mut further) = restore(&new, &SEED, ANSWER).await.unwrap();
+    look_further(&new, &SEED, &mut further, &mut sums, usize::MAX).await.unwrap();
+    assert!(further.is_done());
+    assert_eq!(new.total_balance().await.unwrap(), sums.unspent);
+    sums.unspent.to_u64()
+}
+
+/// A wallet of 322 sat that made more than three hundred outputs, and how
+/// many.
+async fn in_use() -> (Held, Id, u32) {
+    let w = held(0, &[256, 64]).await;
+    let id = w.wallet.active_keyset().await.unwrap().id;
+    for _ in 0..2 {
+        // As if so many were made in between, that are nothing by now.
+        w.wallet.localstore.increment_keyset_counter(&id, 160).await.unwrap();
+        mint::fill(&w.wallet, 1).await.unwrap();
+    }
+    let made = w.wallet.localstore.increment_keyset_counter(&id, 0).await.unwrap();
+    assert!(made > EMPTY);
+    (w, id, made)
+}
+
+/// A wallet in use has all found again, and goes on from where it was: what
+/// it makes after that is found from its seed too.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_made_after_a_restore_is_found_from_the_seed() {
+    let (w, id, made) = in_use().await;
+    let store = &w.wallet.localstore;
+    for _ in 0..2 {
+        let wallet = unhurried(&w.proxy.url, store.clone());
+        assert_eq!(restore(&wallet, &SEED, ANSWER).await.unwrap().0.unspent.to_u64(), 322);
+        assert_eq!(store.increment_keyset_counter(&id, 0).await.unwrap(), made);
+    }
+    mint::fill(&w.wallet, 32).await.unwrap();
+    assert_eq!((w.holds().await, from_the_seed(&w.mint).await), (354, 354));
+}
+
+/// Where the library found all of a wallet in use again, twice, it counted
+/// on too far: what was made since is found all the same, and what was made
+/// after it did so once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_made_too_far_on_is_found() {
+    let (w, id, made) = in_use().await;
+    let library = unhurried(&w.proxy.url, w.wallet.localstore.clone());
+    let mut holds = 322;
+    for (times, sat) in [(2, 32), (1, 16)] {
+        for _ in 0..times {
+            library.restore().await.unwrap();
+        }
+        mint::fill(&w.wallet, sat).await.unwrap();
+        holds += sat;
+        assert_eq!((w.holds().await, from_the_seed(&w.mint).await), (holds, holds));
+    }
+    let count = w.wallet.localstore.increment_keyset_counter(&id, 0).await.unwrap();
+    assert!(count > 4 * made);
+    // An old copy of the wallet that had come so far looks there at once.
+    let copy = unhurried(&w.mint, Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap()));
+    copy.active_keyset().await.unwrap();
+    copy.localstore.increment_keyset_counter(&id, count - 1).await.unwrap();
+    let (sums, _) = restore(&copy, &SEED, ANSWER).await.unwrap();
+    assert_eq!(sums.unspent.to_u64(), 322 + 16);
+    assert_eq!(copy.localstore.increment_keyset_counter(&id, 0).await.unwrap(), count);
+}
+
+/// A search that is given up on goes on from where it was, and what it found
+/// till then is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_given_up_on_goes_on_from_there() {
+    let (w, id, _) = in_use().await;
+    let library = unhurried(&w.proxy.url, w.wallet.localstore.clone());
+    for _ in 0..2 {
+        library.restore().await.unwrap();
+    }
+    mint::fill(&w.wallet, 32).await.unwrap();
+    let store = Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap());
+    // Asks as often as it takes to find the first, and once or twice more.
+    let slow = RateLimitConfig::new(NonZeroU32::new(18).unwrap(), NonZeroU32::MIN);
+    let new = WalletBuilder::new().mint_url(w.mint.parse().unwrap()).unit(CurrencyUnit::Sat);
+    let new = new.localstore(store.clone()).seed(SEED).with_rate_limiting_config(slow).build().unwrap();
+    let (mut sums, mut further) = restore(&new, &SEED, ANSWER).await.unwrap();
+    assert_eq!((sums.unspent.to_u64(), new.total_balance().await.unwrap().to_u64()), (322, 322));
+    let all = further.clone();
+    let look = look_further(&new, &SEED, &mut further, &mut sums, usize::MAX);
+    assert!(tokio::time::timeout(Duration::from_secs(2), look).await.is_err());
+    assert!(further != all && !further.is_done(), "{further:?} of {all:?}");
+    let new = unhurried(&w.mint, store);
+    look_further(&new, &SEED, &mut further, &mut sums, usize::MAX).await.unwrap();
+    assert_eq!((sums.unspent.to_u64(), new.total_balance().await.unwrap().to_u64()), (354, 354));
+    let count = w.wallet.localstore.increment_keyset_counter(&id, 0).await.unwrap();
+    assert_eq!(new.localstore.increment_keyset_counter(&id, 0).await.unwrap(), count);
+}
+
+/// What the mint does not answer for is left for last, and kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyset_without_an_answer_does_not_hold_up_the_others() {
+    let w = held(0, &[8]).await;
+    let id = w.wallet.active_keyset().await.unwrap().id;
+    let (first, second) = ((id, 0, 100), (id, 600, 700));
+    let (mut further, mut sums) = (Further(vec![first, second]), Restored::default());
+    w.proxy.go_away();
+    look_further(&w.wallet, &SEED, &mut further, &mut sums, 1).await.unwrap_err();
+    assert_eq!(further.0, [second, first]);
+    look_further(&w.wallet, &SEED, &mut further, &mut sums, usize::MAX).await.unwrap_err();
+    assert_eq!(further.0.len(), 2, "each asked for once, and kept");
+    w.proxy.pass();
+    look_further(&w.wallet, &SEED, &mut further, &mut sums, usize::MAX).await.unwrap();
+    assert!(further.is_done());
+    assert_eq!(sums.unspent.to_u64(), 8);
 }
 
 /// An answer that is worth nothing says nothing of the proofs that were
@@ -404,7 +529,7 @@ async fn what_a_restore_found_in_part_is_made_whole() {
     assert!(token(&w.wallet, &SEED, 3, &mut done).await.is_err());
     w.proxy.pass();
     let had = w.wallet.get_unspent_proofs().await.unwrap().ys().unwrap();
-    restore(&w.wallet, ANSWER).await.unwrap();
+    restore(&w.wallet, &SEED, ANSWER).await.unwrap();
     let now = w.wallet.get_unspent_proofs().await.unwrap().ys().unwrap();
     let brought: Vec<_> = now.into_iter().filter(|y| !had.contains(y)).collect();
     assert!(brought.len() > 3);

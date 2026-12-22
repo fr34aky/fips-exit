@@ -56,9 +56,9 @@ use cdk::wallet::types::{
     KeysetLoadPolicy, OperationData, ReceiveSagaState, SendSagaState, TransactionDirection, TransactionId,
     TransactionStatus, WalletSagaState,
 };
-use cdk::wallet::{ReceiveOptions, Wallet};
+use cdk::wallet::{ReceiveOptions, Restored, Wallet};
 use cdk_sqlite::wallet::WalletSqliteDatabase;
-use fips_exit_coins::{Done, Looked};
+use fips_exit_coins::{Done, Further, Looked};
 use sha2::{Digest, Sha256};
 
 use crate::store::random;
@@ -71,6 +71,11 @@ pub const MINT_TIME: Duration = Duration::from_secs(25);
 /// a buyer may have to, while that is asked with nobody waiting for it.
 pub const LOOK_TIME: Duration = Duration::from_secs(50);
 const GLANCE_TIME: Duration = Duration::from_secs(5);
+/// How many hundreds of outputs are looked through at once for what is
+/// further on ([`Mint::glance_further`]).
+const FURTHER: usize = 3;
+/// And how long a buyer may have to wait for that, at a mint that is slow.
+const FURTHER_TIME: Duration = Duration::from_secs(10);
 /// How long a mint may take to pay an invoice before the payment is left
 /// as under way: a Lightning payment finds its way, or does not, in about
 /// that.
@@ -396,6 +401,12 @@ pub struct Mint {
     /// When it is next asked what became of an exchange, where it took too
     /// long for that ([`Mint::to_finish`]).
     finish_again: AtomicU64,
+    /// Where more of the wallet's may be, further on from its seed, the file
+    /// that is kept in, and when it is next looked for
+    /// ([`Mint::glance_further`]).
+    further: tokio::sync::Mutex<Further>,
+    further_file: PathBuf,
+    further_again: AtomicU64,
     /// How far [`Mint::look_over`] has come.
     looked: tokio::sync::Mutex<Looked>,
     /// The keyset it signs sat with, as it said when it was last reached:
@@ -721,6 +732,14 @@ impl Mint {
         self.wallet.get_unspent_proofs().await.unwrap().iter().map(|proof| proof.amount.to_u64()).collect()
     }
 
+    /// As if the wallet had made so many outputs that are nothing by now, for
+    /// tests.
+    #[cfg(test)]
+    pub async fn skip_outputs(&self, many: u32) {
+        let keyset = self.wallet.active_keyset().await.unwrap().id;
+        self.db.increment_keyset_counter(&keyset, many).await.unwrap();
+    }
+
     /// An exchange for a token, begun and left: for the first sum the
     /// wallet has no proofs for.
     #[cfg(test)]
@@ -937,6 +956,86 @@ impl Mint {
     pub async fn glance_over(&self) {
         if self.to_look_over() {
             self.look_over(GLANCE_TIME).await;
+        }
+    }
+
+    /// Whether it is time to look for more of a wallet that was counted from
+    /// its seed ([`Mint::glance_further`]).
+    pub async fn to_look_further(&self) -> bool {
+        self.ready()
+            && crate::sync::unix_now() >= self.further_again.load(Ordering::Relaxed)
+            && !self.further.lock().await.is_done()
+    }
+
+    /// Look for what the wallet library put too far on to be found when the
+    /// wallet was counted from its seed (`fips_exit_coins::look_further`),
+    /// a few hundred outputs at a time: a buyer may have to wait for it, for
+    /// ten seconds at the most. It goes on from there the next time, also
+    /// after a stop. The caller holds [`Mint::turn`].
+    pub async fn glance_further(&self) {
+        if !self.to_look_further().await {
+            return;
+        }
+        let mut further = self.further.lock().await;
+        let (before, mut sums, asked) = (further.clone(), Restored::default(), std::time::Instant::now());
+        // A few at a time, each to its end: most of what the library lets a
+        // minute ask is left for the buyers.
+        let look = async {
+            for _ in 0..FURTHER {
+                fips_exit_coins::look_further(&self.wallet, &self.seed, &mut further, &mut sums, 1).await?;
+                if further.is_done() || asked.elapsed() > GLANCE_TIME {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        let done = tokio::time::timeout(FURTHER_TIME, look).await.unwrap_or(Err(cdk::Error::Timeout));
+        // A token that is out is its holder's, here too, and also where this
+        // was given up on after it was found.
+        if let Err(e) = self.keep_out().await {
+            eprintln!("fips-exit-payd: {}: {e}", self.name);
+        }
+        if let Err(e) = done {
+            // A mint that does not say, or is that slow, is asked again in a
+            // while.
+            self.further_again.store(crate::sync::unix_now() + 900, Ordering::Relaxed);
+            eprintln!("fips-exit-payd: {}: not asked for more of the wallet's: {e}", self.name);
+        }
+        if sums.unspent.to_u64() > 0 {
+            eprintln!("fips-exit-payd: {}: {} sat more of the wallet's found at the mint", self.name, sums.unspent);
+        }
+        if *further != before
+            && let Err(e) = self.keep_further(&further)
+        {
+            eprintln!("fips-exit-payd: {}: {e}", self.name);
+        }
+    }
+
+    /// Put the tokens that are out back as that, where a stop may have come
+    /// between their being found and that ([`Mint::glance_further`]).
+    pub async fn keep_out_found(&self) -> Result<(), String> {
+        match self.further.lock().await.is_done() {
+            true => Ok(()),
+            false => self.keep_out().await,
+        }
+    }
+
+    /// Write down what is left to look through, or that nothing is.
+    fn keep_further(&self, further: &Further) -> Result<(), String> {
+        use std::io::Write;
+        let kept = match further.is_done() {
+            true => std::fs::remove_file(&self.further_file),
+            // Whole, or as it was: a stop may come at any time.
+            false => {
+                let (kept, new) = (serde_json::to_vec(further).map_err(said)?, self.further_file.with_extension("new"));
+                std::fs::File::create(&new)
+                    .and_then(|mut file| file.write_all(&kept).and_then(|()| file.sync_all()))
+                    .and_then(|()| std::fs::rename(&new, &self.further_file))
+            }
+        };
+        match kept {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", self.further_file.display())),
+            _ => Ok(()),
         }
     }
 
@@ -1332,10 +1431,16 @@ impl Mint {
     /// Find again, from the seed, what this wallet has at the mint
     /// (NUT-09). The caller holds [`Mint::turn`].
     pub async fn count_again(&self) -> Result<String, String> {
-        let found = fips_exit_coins::restore(&self.wallet, MINT_TIME * 8).await;
+        let found = fips_exit_coins::restore(&self.wallet, &self.seed, MINT_TIME * 8).await;
         self.keep_out().await?;
-        let found = found.map_err(said)?;
-        Ok(format!("{} sat found again at the mint, {} spent, {} under way", found.unspent, found.spent, found.pending))
+        let (sums, further) = found.map_err(said)?;
+        // Counted from the seed alone: a wallet that was in use may have
+        // more, further on. That is looked for later, a little at a time.
+        if self.count_first.load(Ordering::Relaxed) {
+            self.keep_further(&further)?;
+            *self.further.lock().await = further;
+        }
+        Ok(format!("{} sat found again at the mint, {} spent, {} under way", sums.unspent, sums.spent, sums.pending))
     }
 }
 
@@ -1483,6 +1588,8 @@ impl Wallets {
         // counted again there. Written down before the file is made, and
         // until it is done for that mint: the file is there from now on.
         let marker = |name: &str| dir.join(format!("recount-{}", &crate::store::hex(&Sha256::digest(name))[..16]));
+        // Where more of such a wallet's may be, till it was looked for.
+        let further = |name: &str| dir.join(format!("further-{}", &crate::store::hex(&Sha256::digest(name))[..16]));
         // When each mint was last reached, for what the exit says it sells.
         let reached = |name: &str| dir.join(format!("reached-{}", &crate::store::hex(&Sha256::digest(name))[..16]));
         if seed_was_there && !file_was_there {
@@ -1506,6 +1613,19 @@ impl Wallets {
             let remembered = db.get_mint(url.clone()).await.ok().flatten();
             let lightning = remembered.as_ref().and_then(Lightning::of);
             let chain = remembered.as_ref().and_then(Chain::of);
+            // How far that had come. Where it cannot be read, it is counted
+            // again: nothing else says that there may be more.
+            let (left, unread) = match std::fs::read(further(name)) {
+                Ok(kept) => match serde_json::from_slice(&kept) {
+                    Ok(left) => (left, false),
+                    Err(e) => {
+                        eprintln!("fips-exit-payd: {name}: counted again: {}: {e}", further(name).display());
+                        (Further::default(), true)
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Further::default(), false),
+                Err(e) => return Err(format!("{}: {e}", further(name).display())),
+            };
             opened.push(Arc::new(Mint {
                 name: name.clone(),
                 url,
@@ -1517,7 +1637,7 @@ impl Wallets {
                     std::fs::read_to_string(reached(name)).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0),
                 ),
                 reached_file: reached(name),
-                count_first: AtomicBool::new(marker(name).exists()),
+                count_first: AtomicBool::new(marker(name).exists() || unread),
                 marker: marker(name),
                 look_ahead: AtomicBool::new(true),
                 again: again.clone(),
@@ -1529,6 +1649,9 @@ impl Wallets {
                 looked_over: AtomicBool::new(false),
                 look_again: AtomicU64::new(0),
                 finish_again: AtomicU64::new(0),
+                further: tokio::sync::Mutex::new(left),
+                further_file: further(name),
+                further_again: AtomicU64::new(0),
                 looked: tokio::sync::Mutex::default(),
                 change_now: std::sync::Mutex::new(None),
                 held: AtomicU64::new(0),

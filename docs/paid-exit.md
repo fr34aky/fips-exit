@@ -550,7 +550,10 @@ ordered, asks for one, and each key asked for replaces the one before.
 The wallet's seed is 24 words (BIP-39) in a file of the service's own. What
 the wallet asks a mint to sign follows from the seed and a counter in the
 wallet's file, so the two belong together: a start that finds the seed and
-no wallet file counts again at the mints what the seed has there (NUT-13),
+no wallet file counts again at the mints what the seed has there (NUT-13;
+and looks further on than that afterwards, a few hundred each minute, for
+what 0.18.0 or an earlier version may have put there: `further-…` beside
+the wallet's file, until it is done),
 a wallet's file with no seed is not started on, and a wallet's next requests
 are asked about at a mint before anything is sold there, in case its file
 is an old one.

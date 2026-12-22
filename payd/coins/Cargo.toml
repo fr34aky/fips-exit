@@ -14,6 +14,8 @@ cdk = { version = "=0.18.3", default-features = false, features = ["wallet"] }
 # What the library names what it does by, and holds proofs for.
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
+# How far a search has come, to be kept by whoever has it done.
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]

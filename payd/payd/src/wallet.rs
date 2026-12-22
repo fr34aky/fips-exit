@@ -1216,7 +1216,7 @@ fn seed(path: &Path, wallet_there: bool) -> Result<([u8; 64], bool), String> {
 /// given its name: a start that stops at any point leaves either no seed
 /// or the whole of one, never an empty or half-written file that would
 /// stop every start after it. A link and not a rename, as a link fails
-/// where a seed is there, which is never replaced.
+/// where a seed is there, which is never replaced ([`named`]).
 fn made(path: &Path, first: &Path) -> Result<[u8; 64], String> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1238,11 +1238,37 @@ fn made(path: &Path, first: &Path) -> Result<[u8; 64], String> {
         .map_err(|e| wrong(first, &e))?;
     file.write_all(format!("{mnemonic}\n").as_bytes()).and_then(|()| file.sync_all()).map_err(|e| wrong(first, &e))?;
     drop(file);
-    std::fs::hard_link(first, path).map_err(|e| wrong(path, &e))?;
+    let android = cfg!(target_os = "android");
+    named(first, path, |from, to| std::fs::hard_link(from, to), android).map_err(|e| wrong(path, &e))?;
     let _ = std::fs::remove_file(first);
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::File::open(dir).and_then(|dir| dir.sync_all()).map_err(|e| wrong(dir, &e))?;
     Ok(mnemonic.to_seed_normalized(""))
+}
+
+/// `first` given the name `path` by `link`, where no file has it. Where
+/// links are refused and `android` (Android lets no app make one),
+/// renamed instead, after a look that nothing is there yet: a phone's app
+/// is the one process that writes in its own directory, which no other
+/// app can, and opens its wallets one at a time, so nothing comes in
+/// between. Elsewhere two services could share a directory, where a seed
+/// could be renamed over another's: there a refused link is the error.
+fn named(
+    first: &Path,
+    path: &Path,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    android: bool,
+) -> std::io::Result<()> {
+    match link(first, path) {
+        Err(e) if android && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => std::fs::rename(first, path),
+                Err(other) => Err(other),
+            }
+        }
+        done => done,
+    }
 }
 
 impl Wallets {
@@ -1363,9 +1389,9 @@ impl Wallets {
 #[cfg(test)]
 mod seed_tests {
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use super::seed;
+    use super::{named, seed};
 
     fn dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("fips-exit-payd-seed-{name}-{}", std::process::id()));
@@ -1391,6 +1417,32 @@ mod seed_tests {
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(names(&dir), ["seed"], "nothing else is left");
         assert_eq!(seed(&path, true).unwrap(), (made, true), "and it is read again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where links are refused on Android: renamed instead, never over a
+    /// seed that is there. Elsewhere the refusal is the error.
+    #[test]
+    fn a_seed_is_named_where_links_are_refused() {
+        let dir = dir("refused");
+        let (first, path) = (dir.join("seed.new"), dir.join("seed"));
+        let refused = |_: &Path, _: &Path| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        std::fs::write(&first, "the words").unwrap();
+        let elsewhere = named(&first, &path, refused, false).unwrap_err();
+        assert_eq!(elsewhere.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(names(&dir), ["seed.new"], "not renamed off Android");
+        named(&first, &path, refused, true).unwrap();
+        assert_eq!(names(&dir), ["seed"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "the words");
+        std::fs::write(&first, "other words").unwrap();
+        let there = named(&first, &path, refused, true).unwrap_err();
+        assert_eq!(there.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "the words", "never replaced");
+        // Any other failure is that failure.
+        let full = |_: &Path, _: &Path| Err(std::io::Error::other("no room"));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(named(&first, &path, full, true).unwrap_err().to_string(), "no room");
+        assert_eq!(names(&dir), ["seed.new"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

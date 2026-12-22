@@ -380,6 +380,7 @@ impl Store {
                     "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
                     params![package.id, as_i64(granted), as_i64(until)],
                 )?;
+                Store::hold_in(&tx, &package.id, now)?;
                 (package.id, None)
             }
             None => {

@@ -55,6 +55,10 @@ And packages the operator gives away, without payment:
   fips-exit top-up <id> <size> [days]                    more bytes, and more days
   fips-exit members <id> <who>[,<who>…]                  who shares it, in place of who did
   fips-exit revoke <id>                                  take it back
+  fips-exit pause                                        sell nothing and carry nobody for a while; the packages
+                                                         are paused, not over, and buyers' clients count it apart
+  fips-exit resume                                       sell and carry again: each paused package ends later by
+                                                         the time it was paused
 
 status, accounts, wallet, orders and packages take --json: what they show, as
 one line of JSON, for programs (fips-ui); the mints are in wallet's, and the
@@ -4093,6 +4097,21 @@ def cmd_revoke(package):
     print(f"{package}: taken back; its members are no longer carried")
 
 
+def cmd_pause():
+    began = payd("pause")[-1].split()[-1]
+    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(began))) if began.isdigit() else began
+    print(f"paused since {when}: nothing is sold, and the packages' members are not carried till "
+          "fips-exit resume; their ends move later by the pause")
+
+
+def cmd_resume():
+    seconds = payd("resume")[-1].split()[-1]
+    if not seconds.isdigit():
+        print("not paused")
+        return
+    print(f"resumed after {int(seconds) // 60} min: each package paused ends that much later")
+
+
 def cmd_accounts(as_json=False):
     """The accounts the daemon holds: what each may use and has used."""
     if not paid(load_config()):
@@ -4130,7 +4149,7 @@ def main(argv):
     commands = {"up": cmd_up, "down": cmd_down, "add": cmd_add, "remove": cmd_remove,
                 "list": cmd_list, "status": cmd_status, "accounts": cmd_accounts, "advert": cmd_advert,
                 "grant": cmd_grant, "packages": cmd_packages, "top-up": cmd_top_up, "members": cmd_members,
-                "revoke": cmd_revoke, "wallet": cmd_wallet, "orders": cmd_orders, "channels": cmd_channels,
+                "revoke": cmd_revoke, "pause": cmd_pause, "resume": cmd_resume, "wallet": cmd_wallet, "orders": cmd_orders, "channels": cmd_channels,
                 "token-keys": cmd_token_keys}
     if len(argv) < 2 or argv[1] not in commands:
         sys.exit(__doc__)

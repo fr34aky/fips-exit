@@ -1956,6 +1956,37 @@ mod tests {
         assert_eq!(store.invoices_forget(u64::MAX, u64::MAX).unwrap(), 0, "and what was paid is not forgotten");
     }
 
+    /// In a pause, what arrives on the chain is counted from when its
+    /// package is held, and the pause added to it when it ends.
+    #[test]
+    fn what_arrives_on_the_chain_in_a_pause_is_counted_from_its_hold() {
+        let store = Store::in_memory();
+        let new = NewInvoice {
+            method: ONCHAIN,
+            buyer: a(BUYER),
+            mint: "https://mint.example",
+            offer: "small",
+            bytes: 1_000,
+            sat: 64,
+            term: Term::Days(1),
+            target: None,
+            quote: "q",
+            quote_key: None,
+            request: "bc1q",
+            expires: 200_000,
+        };
+        store.invoice_begin("o0000000000000002", &new, 1_000).unwrap();
+        let credited = store.order_credit("o0000000000000002", 32, 2_000).unwrap().unwrap();
+        let until = || store.package(&credited.package.id).unwrap().unwrap().until;
+        assert_eq!(until(), 2_000 + 43_200, "half the time for half the price");
+        store.pause(3_000).unwrap();
+        // Past its end on the clock, and held since the pause began.
+        store.order_credit("o0000000000000002", 64, 50_000).unwrap().unwrap();
+        assert_eq!(until(), 2_000 + 43_200 + 43_200);
+        store.resume(53_000).unwrap();
+        assert_eq!(until(), 2_000 + 43_200 + 43_200 + 50_000);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn an_order_on_the_chain_is_answered_as_json_and_as_pages() {
         let w = world_with(0, GIVE_UP, 3600, " huge:10GB:2000000:90", "").await;

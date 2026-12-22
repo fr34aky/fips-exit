@@ -937,6 +937,34 @@ async fn a_channel_is_not_funded_from_a_token_that_is_not_right() {
     assert!(matches!(post(&w.site, caller(), &asked).await, Err(Fault::NotTaken(_))));
 }
 
+/// A paused exit opens no channel, funds none (the token its sender's),
+/// and takes no more on one that is open, whose package is paused, not
+/// over; what it took before is answered as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_exit_opens_no_channel_and_funds_none() {
+    let w = world(0).await;
+    tested(&w);
+    let paused = |result: Result<Value, Fault>| matches!(result, Err(Fault::Order(orders::Fault::Paused)));
+    let open = Payer::locks(&w, 64).await;
+    open.opens(&w, 8).await.unwrap();
+    w.site.store.pause(unix_now()).unwrap();
+    let payer = Payer::locks(&w, 64).await;
+    assert!(paused(payer.opens(&w, 8).await));
+    let funder = Funder::new(&w, 64).await;
+    let token = w.token(500).await;
+    let (asked, _) = funder.asking(&token, 500 - funder.channel.params().funding);
+    assert!(paused(post(&w.site, caller(), &asked).await));
+    assert!(w.still_good(&token).await, "spent by its sender, here");
+    assert!(paused(open.pays(&w, 16).await));
+    let view = open.pays(&w, 8).await.unwrap();
+    assert_eq!((view["balance"].as_u64(), view["standing"].as_str()), (Some(8), Some("paused")), "{view}");
+    assert_eq!(view["paused"], true);
+    w.site.store.resume(unix_now()).unwrap();
+    assert_eq!(payer.opens(&w, 8).await.unwrap()["standing"], "live");
+    let view = open.pays(&w, 16).await.unwrap();
+    assert_eq!((view["balance"].as_u64(), view.get("paused")), (Some(16), None));
+}
+
 /// Two requests to fund the same channel at once: one token is sent to
 /// the mint, the other request is answered as one sent again, and its
 /// token is its sender's.

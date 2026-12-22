@@ -122,6 +122,12 @@ pub fn answer(store: &Store, line: &str, now: u64) -> String {
                 store.revoke(id).map_err(store_said)?;
                 Ok("ok\n".into())
             }
+            // When the pause began; how long it lasted, or `-` for none.
+            ["pause"] => Ok(format!("ok {}\n", store.pause(now).map_err(store_said)?)),
+            ["resume"] => Ok(match store.resume(now).map_err(store_said)? {
+                Some(seconds) => format!("ok {seconds}\n"),
+                None => "ok -\n".into(),
+            }),
             ["packages"] => {
                 let packages = store.packages().map_err(store_said)?;
                 let mut out = String::new();
@@ -525,6 +531,22 @@ mod tests {
         assert!(listed.contains(" fd99::3 "), "{listed}");
         assert_eq!(answer(&store, &format!("revoke {id}"), NOW), "ok\n");
         assert!(answer(&store, "packages", NOW).starts_with(&format!("package {id} revoked ")));
+    }
+
+    /// The operator pauses the exit, and resumes it: told when the pause
+    /// began, and how long it lasted.
+    #[test]
+    fn the_operator_pauses_and_resumes() {
+        let store = Store::in_memory();
+        let granted = answer(&store, "grant 1GB 1 fd99::2", NOW);
+        let id = granted.split_whitespace().nth(1).unwrap().to_string();
+        assert_eq!(answer(&store, "resume", NOW), "ok -\n");
+        assert_eq!(answer(&store, "pause", NOW), format!("ok {NOW}\n"));
+        assert_eq!(answer(&store, "pause", NOW + 60), format!("ok {NOW}\n"));
+        assert!(answer(&store, "packages", NOW + 60).starts_with(&format!("package {id} paused ")));
+        assert_eq!(answer(&store, "resume", NOW + 600), "ok 600\n");
+        let listed = answer(&store, "packages", NOW + 600);
+        assert!(listed.starts_with(&format!("package {id} live 1000000000 0 0 {} ", NOW + 86_400 + 600)), "{listed}");
     }
 
     /// What was paid, as the operator is told it: the wallet at each mint

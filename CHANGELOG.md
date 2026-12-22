@@ -60,6 +60,21 @@ term in seconds beside the days it reaches into, which a payment service
 from before reads. `fips-exit-pay` lists and buys them, and shows terms as
 `1 day`, `3 h`, `1 h 30 min`.
 
+Then pauses ([Selling access](docs/selling-access.md), *Pauses*). `fips-exit
+pause` stops the exit selling and carrying for a while, and `fips-exit
+resume` goes on: each package that was live ends later by the time the
+pause lasted, and one that came to life in it by the time since. Paused, `/v1/terms` says `"paused": true` and names no way of
+paying, a package's standing is `paused`, and an order, a channel opened
+or funded, or a payment on one is refused with `exit-down` (as a client
+from before knows it). `fips-exit-client` counts a time with nothing back
+that the exit says is paused apart (`pauses`, `paused_seconds` in the
+history), neither served nor unserved, and the package not over for it;
+a package is judged by its time in use less that, and a session that
+did not reach the exit while it was paused does not make it one to avoid
+([Reputation](docs/reputation.md), *By package*); `fips-exit-pay find`
+shows how often an exit paused. `fips-exit-pay channel keep` pays
+nothing while the exit is paused, and its `terms` say so.
+
 ## [0.18.0] - 2026-12-21
 
 How busy an exit is, among its own figures: phase 4d of the [reputation of

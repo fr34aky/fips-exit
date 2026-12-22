@@ -250,6 +250,11 @@ pub(crate) struct Counters {
     /// the sampler counts them, of that time, as it counts `active_secs`.
     pub(crate) unserved_stall: Mutex<Option<std::time::Instant>>,
     pub(crate) unserved_secs: AtomicU64,
+    /// The same of the time it said the package was paused, and how many
+    /// such times there were.
+    pub(crate) paused_stall: Mutex<Option<std::time::Instant>>,
+    pub(crate) paused_secs: AtomicU64,
+    pub(crate) pauses: AtomicU64,
     /// One more at each new session, for the sampler to start again.
     pub(crate) epoch: AtomicU64,
 }
@@ -309,11 +314,14 @@ impl Counters {
             &self.unserved,
             &self.over,
             &self.unserved_secs,
+            &self.paused_secs,
+            &self.pauses,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
         *self.package.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.unserved_stall.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.paused_stall.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.base_to_bytes.store(to, Ordering::Relaxed);
         self.base_from_bytes.store(from, Ordering::Relaxed);
         self.latency.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -405,19 +413,23 @@ impl State {
     /// another ends the session there, into the history, so that each
     /// package has its own time, and the next session is the new one's.
     /// Live, it is not over; not live, after one was named, it is, and what
-    /// goes unserved from then on is not counted.
+    /// goes unserved from then on is not counted. Paused, it is not over
+    /// either, and `paused`, the time with nothing back it was said to be
+    /// paused in (the sampler's start of it), is counted apart from then
+    /// on: one pause more where it is a new one.
     pub(crate) fn answered(
         &self,
         epoch: u64,
         exit: [u8; 16],
         package: &crate::served::Package,
         unserved: Option<(u64, std::time::Instant)>,
+        paused: Option<std::time::Instant>,
     ) {
         use crate::served::Package;
         let c = &self.counters;
         let ours = || c.epoch.load(Ordering::Relaxed) == epoch && self.exit() == exit;
         let another = || match package {
-            Package::Live { id: Some(id), .. } => {
+            Package::Live { id: Some(id), .. } | Package::Paused { id: Some(id), .. } => {
                 c.package.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(named, _)| named != id)
             }
             _ => false,
@@ -425,7 +437,7 @@ impl State {
         let note = || {
             let mut named = c.package.lock().unwrap_or_else(|e| e.into_inner());
             match package {
-                Package::Live { id, until, .. } => {
+                Package::Live { id, until, .. } | Package::Paused { id, until } => {
                     c.paid.store(1, Ordering::Relaxed);
                     c.over.store(0, Ordering::Relaxed);
                     if let Some(id) = id {
@@ -436,8 +448,21 @@ impl State {
                     if named.is_some() {
                         c.over.store(1, Ordering::Relaxed);
                     }
-                    *c.unserved_stall.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
+            }
+            // Each time with nothing back is what the exit says of it last:
+            // unserved, paused, or neither.
+            if !matches!(package, Package::Live { .. }) {
+                *c.unserved_stall.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            {
+                let mut stall = c.paused_stall.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(since) = paused
+                    && *stall != Some(since)
+                {
+                    c.pauses.fetch_add(1, Ordering::Relaxed);
+                }
+                *stall = paused;
             }
             if let Some((at, since)) = unserved {
                 let _ = c.unserved.compare_exchange(0, at.max(1), Ordering::Relaxed, Ordering::Relaxed);
@@ -553,6 +578,8 @@ impl State {
             until: package.and_then(|(_, until)| until),
             over: n(&c.over) != 0,
             unserved_seconds: n(&c.unserved_secs),
+            pauses: n(&c.pauses),
+            paused_seconds: n(&c.paused_secs),
         })
     }
 
@@ -1301,26 +1328,26 @@ mod tests {
         let named = || c.package.lock().unwrap().clone();
         let said = || *c.unserved_stall.lock().unwrap();
         let (one, two) = (Instant::now(), Instant::now() + Duration::from_secs(90));
-        state.answered(epoch, exit, &live, None);
+        state.answered(epoch, exit, &live, None, None);
         assert_eq!((c.paid.load(Ordering::Relaxed), c.unserved.load(Ordering::Relaxed)), (1, 0));
         assert_eq!(named(), Some(("p0123456789abcdef".to_string(), Some(1_800_086_400))));
-        state.answered(epoch, exit, &live, Some((1_800_000_000, one)));
+        state.answered(epoch, exit, &live, Some((1_800_000_000, one)), None);
         assert_eq!(said(), Some(one));
-        state.answered(epoch, exit, &live, Some((1_800_000_060, two)));
+        state.answered(epoch, exit, &live, Some((1_800_000_060, two)), None);
         assert_eq!(c.unserved.load(Ordering::Relaxed), 1_800_000_000, "the first time");
         assert_eq!(said(), Some(two), "the time said last");
         // Live with no name: paid, and the package named stays.
-        state.answered(epoch, exit, &Package::Live { ipv4: true, id: None, until: None }, None);
+        state.answered(epoch, exit, &Package::Live { ipv4: true, id: None, until: None }, None, None);
         assert_eq!(named().map(|(id, _)| id).as_deref(), Some("p0123456789abcdef"));
         assert_eq!(c.over.load(Ordering::Relaxed), 0);
         // Not live, after it was: over, and what goes unserved from then on
         // is not counted; live again, named or not: not over.
-        state.answered(epoch, exit, &Package::NotLive, None);
+        state.answered(epoch, exit, &Package::NotLive, None, None);
         assert_eq!((c.over.load(Ordering::Relaxed), said()), (1, None));
-        state.answered(epoch, exit, &Package::Live { ipv4: true, id: None, until: None }, None);
+        state.answered(epoch, exit, &Package::Live { ipv4: true, id: None, until: None }, None, None);
         assert_eq!(c.over.load(Ordering::Relaxed), 0, "live, though it names none");
-        state.answered(epoch, exit, &Package::NotLive, None);
-        state.answered(epoch, exit, &live, None);
+        state.answered(epoch, exit, &Package::NotLive, None, None);
+        state.answered(epoch, exit, &live, None, None);
         assert_eq!(c.over.load(Ordering::Relaxed), 0);
         // Another package named: the session ends there, the one before's,
         // into the history, and the next is the new one's.
@@ -1328,7 +1355,7 @@ mod tests {
         c.first_to_ms.store(1_799_999_001_000, Ordering::Relaxed);
         c.active_secs.store(900, Ordering::Relaxed);
         let other = Package::Live { ipv4: true, id: Some("pfedcba9876543210".into()), until: None };
-        state.answered(epoch, exit, &other, Some((1_800_000_090, two)));
+        state.answered(epoch, exit, &other, Some((1_800_000_090, two)), None);
         let epoch = c.epoch.load(Ordering::Relaxed);
         let written = std::fs::read_to_string(dir.join("history")).unwrap();
         let ended = written.lines().last().unwrap();
@@ -1345,15 +1372,69 @@ mod tests {
         let later = c.epoch.load(Ordering::Relaxed);
         assert_eq!((c.paid.load(Ordering::Relaxed), c.unserved.load(Ordering::Relaxed)), (0, 0));
         assert_eq!((named(), said()), (None, None));
-        state.answered(epoch, exit, &live, Some((1_800_000_200, two)));
+        state.answered(epoch, exit, &live, Some((1_800_000_200, two)), None);
         assert_eq!((c.paid.load(Ordering::Relaxed), c.unserved.load(Ordering::Relaxed)), (0, 0));
         assert_eq!((named(), said()), (None, None));
         // Another exit, the same session number: not counted either.
-        state.answered(later, "fd12::2".parse::<Ipv6Addr>().unwrap().octets(), &live, Some((1_800_000_300, two)));
+        state.answered(later, "fd12::2".parse::<Ipv6Addr>().unwrap().octets(), &live, Some((1_800_000_300, two)), None);
         assert_eq!(c.unserved.load(Ordering::Relaxed), 0);
-        state.answered(later, exit, &Package::NotLive, None);
+        state.answered(later, exit, &Package::NotLive, None, None);
         assert_eq!(c.paid.load(Ordering::Relaxed), 0, "not live is not paid");
         assert_eq!(c.over.load(Ordering::Relaxed), 0, "nor over, where none was named");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Paused, a package is paid and not over, and the time with nothing
+    /// back it was said paused in is the pause's from then on, not
+    /// unserved: one pause, however often it is asked about.
+    #[test]
+    fn a_pause_is_neither_over_nor_unserved() {
+        use crate::served::Package;
+        let dir = std::env::temp_dir().join(format!("fips-exit-client-test-{}-paused", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = state_in(&dir, "fd12::1");
+        let c = &state.counters;
+        let (exit, epoch) = (state.exit(), c.epoch.load(Ordering::Relaxed));
+        let n = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let id = Some("p0123456789abcdef".to_string());
+        let live = Package::Live { ipv4: true, id: id.clone(), until: Some(1_800_086_400) };
+        let paused = Package::Paused { id: id.clone(), until: Some(1_800_086_400) };
+        let (one, two) = (Instant::now(), Instant::now() + Duration::from_secs(90));
+        let stalls = || (*c.unserved_stall.lock().unwrap(), *c.paused_stall.lock().unwrap());
+        state.answered(epoch, exit, &live, Some((1_800_000_000, one)), None);
+        assert_eq!(stalls(), (Some(one), None));
+        state.answered(epoch, exit, &paused, None, Some(one));
+        assert_eq!(stalls(), (None, Some(one)), "the pause's from then on");
+        assert_eq!((n(&c.paid), n(&c.over), n(&c.pauses)), (1, 0, 1));
+        assert_eq!(c.package.lock().unwrap().clone(), Some(("p0123456789abcdef".into(), Some(1_800_086_400))));
+        state.answered(epoch, exit, &paused, None, Some(one));
+        assert_eq!(n(&c.pauses), 1, "the same pause");
+        // Asked with nothing under way: no pause is counted.
+        state.answered(epoch, exit, &paused, None, None);
+        assert_eq!((n(&c.pauses), stalls()), (1, (None, None)));
+        state.answered(epoch, exit, &paused, None, Some(two));
+        assert_eq!(n(&c.pauses), 2, "another");
+        // Live again: the pause is over, and so is its time.
+        state.answered(epoch, exit, &live, None, None);
+        assert_eq!((n(&c.over), stalls()), (0, (None, None)));
+        // A package from before pauses that reads "paused" as not live is
+        // over; one that reads it: not.
+        state.answered(epoch, exit, &Package::NotLive, None, None);
+        assert_eq!(n(&c.over), 1);
+        state.answered(epoch, exit, &paused, None, None);
+        assert_eq!(n(&c.over), 0);
+        // In the session's line.
+        c.first_to_ms.store(1_799_999_001_000, Ordering::Relaxed);
+        c.session_start.store(1_799_999_000, Ordering::Relaxed);
+        c.paused_secs.store(300, Ordering::Relaxed);
+        let line = state.session(1_800_000_000).unwrap().line();
+        assert!(line.ends_with(" package=p0123456789abcdef until=1800086400 pauses=2 paused_seconds=300"), "{line}");
+        // Another package named, paused: the session ends there.
+        let other = Package::Paused { id: Some("pfedcba9876543210".into()), until: None };
+        state.answered(epoch, exit, &other, None, Some(two));
+        let written = std::fs::read_to_string(dir.join("history")).unwrap();
+        assert!(written.lines().last().unwrap().contains(" pauses=2 paused_seconds=300"), "{written}");
+        assert_eq!((n(&c.pauses), n(&c.paused_secs)), (1, 0), "the new session's own");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

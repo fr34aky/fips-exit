@@ -341,6 +341,10 @@ unit and listens on the exit's mesh address only.
 - `POST /v1/channel`, in a build that takes channels: open a channel, send
   an update, ask for it to be closed; `GET /v1/channel/<id>`: what it is.
 
+While the exit is paused (*Pauses*, below), `/v1/terms` says `"paused":
+true` and names no way of paying, the caller's package says the standing
+`paused`, and a channel's view says `"paused": true`.
+
 The same service renders the shop page: plain HTML made on the server, no
 JavaScript, no fonts or scripts from elsewhere, the invoice as a QR code
 drawn as SVG.
@@ -358,6 +362,21 @@ its own address can always remove itself, or move itself to a package whose
 key it has.
 
 A package is not refunded. What is left when it expires is gone.
+
+### Pauses
+
+An exit can pause (`fips-exit pause`, and `resume`): a phone that sells
+for a few hours does on low battery, off its Wi-Fi, or with no uplink.
+Paused, it carries no package and sells nothing: an order, a channel
+opened or funded, or a payment on one is refused with `exit-down`, which
+clients from before pauses take as a refusal before anything reached the
+mint. Each package that was live then is *paused* (its standing in
+`/v1/terms`), and so is one that comes to life in the pause (given,
+topped up, or paid for on the chain): when the exit goes on, each one's
+end moves later by the time it was held, from the pause's start or from
+when it came to life. Time added in a pause counts from then too.
+Buyers' clients count that time apart, neither served nor unserved, and
+show how often an exit paused (docs/reputation.md, *By package*).
 
 ### Money in
 

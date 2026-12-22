@@ -827,8 +827,15 @@ fn history_line(summary: &Summary, now: u64) -> String {
                 said.push(format!(
                     "the package in use: {} of {} unserved so far",
                     span(running.unserved_seconds),
-                    span(running.seconds)
+                    span(running.seconds.saturating_sub(running.paused_seconds))
                 ));
+            }
+            // A pause is no fault, and costs no time; one that comes often
+            // is said all the same.
+            match summary.pauses {
+                0 => {}
+                1 => said.push(format!("paused once ({})", span(summary.paused_seconds))),
+                n => said.push(format!("paused {n} times ({})", span(summary.paused_seconds))),
             }
             format!("worked for you: {sessions}, {last}; {}", said.join(", "))
         }
@@ -895,7 +902,10 @@ fn history_json(summary: &Summary) -> Value {
         "running": summary.running.map(|running| json!({
             "seconds": running.seconds,
             "unserved_seconds": running.unserved_seconds,
+            "paused_seconds": running.paused_seconds,
         })),
+        "pauses": summary.pauses,
+        "paused_seconds": summary.paused_seconds,
     })
 }
 
@@ -1668,6 +1678,20 @@ pub(crate) mod tests {
         // far is said.
         let running = session(1, &format!("package=p3333333333333333 until={} unserved_seconds=300", now + day));
         assert!(line(&running).ends_with("no drops, the package in use: 5 min of 10 min unserved so far"));
+        // Pauses are said apart, and the time paused is not the package's
+        // in use.
+        let paused = session(
+            1,
+            &format!("package=p3333333333333333 until={} unserved_seconds=60 pauses=2 paused_seconds=240", now + day),
+        );
+        assert!(
+            line(&paused)
+                .ends_with("no drops, the package in use: 1 min of 6 min unserved so far, paused 2 times (4 min)"),
+            "{}",
+            line(&paused)
+        );
+        let once = session(1, "package=p2222222222222222 over=1 pauses=1 paused_seconds=30");
+        assert!(line(&once).ends_with("no drops, served as paid (1 package), paused once (30 s)"), "{}", line(&once));
     }
 
     #[test]

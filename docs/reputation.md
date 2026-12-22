@@ -243,12 +243,26 @@ unserved for much of its time says that what was paid for was not given.
   (`UNSERVED_AFTER`), the least that time was when it was asked, which is
   all a line of 0.13.0 says: a stall of a minute in an hour of use is
   served, in five minutes of use not.
+- **Paused.** An exit that pauses (`fips-exit pause`; a phone that sells,
+  on low battery or off its Wi-Fi) says its packages are *paused*, not
+  live: it carries nobody and sells nothing meanwhile, and each package's
+  end moves later by the time the pause lasts. A time with nothing back
+  that the exit says is paused counts apart, whole, as unserved time does
+  (`pauses`, how many such times; `paused_seconds`, their seconds of
+  `seconds`), and is neither served nor unserved: the package is not over
+  for it either. A time said unserved and then paused is each from then
+  on, and no second is both. A client from before pauses reads *paused* as
+  not live, and takes the package for over till a later session finds it
+  live again. A session that did not reach the exit while it said it was
+  paused (as one started in a pause, when nothing is carried) says nothing
+  of whether it can be reached (*The states*).
 - **Over.** A package is over where its newest session says so (a later
   one that finds it live again, as after a top-up, says it is not), where
   its date is past, or where a later session names another package.
 - **Judged.** Once over, it is *not served as paid* where more than a
-  tenth of its time in use (its sessions' `seconds`) went unserved, and
-  served otherwise. One that was never in use is not judged. One still in
+  tenth of its time in use (its sessions' `seconds`, less their
+  `paused_seconds`) went unserved, and served otherwise. One that was in
+  use only while it was paused is not judged. One that was never in use is not judged. One still in
   use is not judged either: what of it went unserved so far is shown, and
   nothing more.
 - **Weighed in sat.** Of an exit's packages that are over, in the last 90
@@ -269,7 +283,8 @@ unserved for much of its time says that what was paid for was not given.
 Decided on the last 90 days of the client's own history:
 
 - ***Avoid***: the newest three sessions did not reach the exit, and they
-  were on two days at least; or, of its packages that are over, those not
+  were on two days at least (a session that did not reach it while it said
+  it was paused is passed over); or, of its packages that are over, those not
   served as paid weigh more, in sat, than those served. A paid exit that
   stops carrying while it says the package is live is the one thing a
   buyer cannot tell from an honest fault, so it is said as what happened,
@@ -304,18 +319,22 @@ An exit, said to be in DE: paid, 1.5 sat a GB
   packages)*, or *…, 1 of 3 packages not served as paid* where those weigh
   less than the rest), and of the package in use what of it went unserved
   so far, where any did (*…, the package in use: 5 min of 3.0 h unserved
-  so far*).
+  so far*, of its time not paused), and the times the exit was paused
+  while this node used it (*…, paused 3 times (12 min)*): a pause is no
+  fault, and one that comes often is shown all the same.
 - *Used* is an exit with sessions and neither state. Below the list, when
   any line was shown, a line says these are this node's own sessions.
 - With `--json`, each exit has `history` (`state`, `sessions`, `reached`,
   `last`, `connect_ms`, `latency_ms`, `mbit_s`, `drops`, `hours`,
   `bytes_to`, `bytes_from`, `served_as_paid`, `unserved`,
-  `packages_served`, `packages_unserved` and `running`) and `known_since`.
+  `packages_served`, `packages_unserved`, `running`, `pauses` and
+  `paused_seconds`) and `known_since`.
   `served_as_paid` is true where every package that is over was served,
   false where those not served weigh more, null otherwise; `unserved` is
   when it last did not serve a package that is over as paid (the first
   time in that package's newest session that was `unserved`); `running` is
-  the package in use, its `seconds` and `unserved_seconds`, or null. The
+  the package in use, its `seconds`, `unserved_seconds` and
+  `paused_seconds`, or null. The
   line and fips2go's balloon show what is there of the same: one set of
   facts.
 - `--history <file>` reads another daemon's file; none there, no lines.

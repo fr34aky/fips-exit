@@ -105,6 +105,10 @@ pub(crate) struct Session {
     pub until: Option<u64>,
     pub over: bool,
     pub unserved_seconds: u64,
+    /// The times with nothing back it said the package was paused in, and
+    /// their seconds of `seconds`.
+    pub pauses: u64,
+    pub paused_seconds: u64,
 }
 
 impl Session {
@@ -143,6 +147,12 @@ impl Session {
         }
         if self.unserved_seconds > 0 {
             line.push_str(&format!(" unserved_seconds={}", self.unserved_seconds));
+        }
+        if self.pauses > 0 {
+            line.push_str(&format!(" pauses={}", self.pauses));
+        }
+        if self.paused_seconds > 0 {
+            line.push_str(&format!(" paused_seconds={}", self.paused_seconds));
         }
         line
     }
@@ -333,9 +343,10 @@ pub(crate) struct Sampler {
     stalled: Option<(Instant, u64, u64, Instant)>,
     /// Of the time under way with nothing back, the seconds counted as
     /// `active_secs` are, and how many of them went into `unserved_secs`
-    /// since the exit said that time was unserved.
+    /// or `paused_secs` since the exit said that time was unserved, or
+    /// paused.
     stall_secs: u64,
-    stall_unserved: u64,
+    stall_counted: u64,
     in_drop: bool,
     /// The session was said to end, for a long drop.
     ended: bool,
@@ -400,7 +411,7 @@ impl Sampler {
                 c.active_secs.fetch_add(secs, Ordering::Relaxed);
             }
             if got || wall.saturating_sub(then_wall) > ASLEEP {
-                (self.stalled, self.in_drop, self.stall_secs, self.stall_unserved) = (None, false, 0, 0);
+                (self.stalled, self.in_drop, self.stall_secs, self.stall_counted) = (None, false, 0, 0);
             } else if sent {
                 self.stall_secs += secs;
                 let (since, stalled_packets, stalled_questions, last) = self.stalled.get_or_insert((then, 0, 0, now));
@@ -421,19 +432,26 @@ impl Sampler {
                 }
             }
         }
-        // The time under way said to be unserved (served.rs): its seconds
-        // so far, and from now on as they come; none past the package's
-        // date, when nothing is owed any more.
-        let said = *c.unserved_stall.lock().unwrap_or_else(|e| e.into_inner());
+        // The time under way said to be unserved, or paused (served.rs):
+        // its seconds so far, and from now on as they come, as the exit
+        // said last; none unserved past the package's date, when nothing
+        // is owed any more.
+        let said = |stall: &std::sync::Mutex<Option<Instant>>| *stall.lock().unwrap_or_else(|e| e.into_inner());
+        let (unserved, paused) = (said(&c.unserved_stall), said(&c.paused_stall));
         if let Some((since, ..)) = self.stalled
-            && said == Some(since)
             && ours()
         {
-            let until = c.package.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(_, until)| *until);
-            if until.is_none_or(|until| wall < until) {
-                c.unserved_secs.fetch_add(self.stall_secs - self.stall_unserved, Ordering::Relaxed);
+            let more = self.stall_secs - self.stall_counted;
+            if unserved == Some(since) {
+                let until = c.package.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|(_, until)| *until);
+                if until.is_none_or(|until| wall < until) {
+                    c.unserved_secs.fetch_add(more, Ordering::Relaxed);
+                }
+                self.stall_counted = self.stall_secs;
+            } else if paused == Some(since) {
+                c.paused_secs.fetch_add(more, Ordering::Relaxed);
+                self.stall_counted = self.stall_secs;
             }
-            self.stall_unserved = self.stall_secs;
         }
         self.last = Some((now, wall, counts));
         self.window.push_back((now, from_bytes));
@@ -479,6 +497,8 @@ mod tests {
             until: None,
             over: false,
             unserved_seconds: 0,
+            pauses: 0,
+            paused_seconds: 0,
         }
     }
 
@@ -505,6 +525,8 @@ mod tests {
             until: Some(1800086400),
             over: false,
             unserved_seconds: 0,
+            pauses: 0,
+            paused_seconds: 0,
         }
         .line();
         let vectors = include_str!("../../payd/proto/vectors/history.json");
@@ -751,6 +773,52 @@ mod tests {
         *c.unserved_stall.lock().unwrap() = sampler.stalled_long(at(150));
         send(&mut sampler, 153);
         assert_eq!(c.unserved_secs.load(Ordering::Relaxed), 66, "past its date");
+    }
+
+    /// A time with nothing back the exit said was paused counts toward
+    /// `paused_secs` the same way, and not toward `unserved_secs`; one said
+    /// unserved first, and then paused, is each from then on, and no
+    /// second is counted twice.
+    #[test]
+    fn a_time_said_paused_counts_apart() {
+        let c = Counters::default();
+        let mut sampler = Sampler::default();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let send = |sampler: &mut Sampler, s: u64| {
+            c.to_exit_packets.fetch_add(10, Ordering::Relaxed);
+            sampler.tick(&c, at(s), WALL + s);
+        };
+        let n = |counter: &std::sync::atomic::AtomicU64| counter.load(Ordering::Relaxed);
+        sampler.tick(&c, at(0), WALL);
+        for s in (3..=60).step_by(3) {
+            send(&mut sampler, s);
+        }
+        let since = sampler.stalled_long(at(60)).expect("a minute of nothing back");
+        *c.unserved_stall.lock().unwrap() = Some(since);
+        send(&mut sampler, 63);
+        assert_eq!((n(&c.unserved_secs), n(&c.paused_secs)), (63, 0));
+        // Paused from now on: what comes is the pause's.
+        *c.unserved_stall.lock().unwrap() = None;
+        *c.paused_stall.lock().unwrap() = Some(since);
+        send(&mut sampler, 66);
+        send(&mut sampler, 69);
+        assert_eq!((n(&c.unserved_secs), n(&c.paused_secs)), (63, 6));
+        // Past the package's date: paused all the same, its end moving.
+        *c.package.lock().unwrap() = Some(("p0123456789abcdef".into(), Some(WALL)));
+        send(&mut sampler, 72);
+        assert_eq!(n(&c.paused_secs), 9);
+        // Something back: it ends there; the next, said paused, from its
+        // start.
+        c.from_exit_packets.fetch_add(1, Ordering::Relaxed);
+        sampler.tick(&c, at(75), WALL + 75);
+        for s in (78..=138).step_by(3) {
+            send(&mut sampler, s);
+        }
+        assert_eq!(n(&c.paused_secs), 9, "not said yet");
+        *c.paused_stall.lock().unwrap() = sampler.stalled_long(at(138));
+        send(&mut sampler, 141);
+        assert_eq!((n(&c.unserved_secs), n(&c.paused_secs)), (63, 9 + 66));
     }
 
     #[test]

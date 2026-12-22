@@ -530,3 +530,27 @@ sudo fips-exit revoke <package>                       # taken back
   daemon opens its control socket to that group in paid mode. The operator's
   commands go to the service's own socket, `/run/fips-exit-payd/admin.sock`,
   which only root and the service can open.
+
+### Pauses
+
+An exit that is to stop for a while, and go on, pauses: the buyers lose
+nothing by it.
+
+```sh
+sudo fips-exit pause     # nothing is sold, and nobody in a package is carried
+sudo fips-exit resume    # sold and carried again; each package paused ends later by the pause
+```
+
+- Paused, the service tells the daemon to carry no package, sells nothing
+  (`/v1/terms` names no way of paying and says `"paused": true`; an order,
+  a channel opened or funded, or a payment on one is refused with
+  `exit-down`, the token untouched), and says each package that was live
+  is *paused*, not live: a buyer's client counts that time neither as
+  served nor as unserved (docs/reputation.md, *By package*).
+- Resumed, each package that was live when the pause began ends later by
+  the time the pause lasted; one that came to life in it (given, topped
+  up, paid for), by the time since then. One used up, over or taken back
+  and left so is left as it was. Days added in a pause count from the
+  package's end, or from when it was held where that has passed.
+- A pause outlasts a restart of the service: it is kept in its store until
+  `resume`.

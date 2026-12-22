@@ -541,16 +541,18 @@ fn known(site: &Site, caller: Ipv6Addr, order: &Order) -> Result<Bought, Fault> 
         }
         return Err(Fault::NotYet);
     }
-    let settled = site.store.order_settle(&order.id, order.paid_sat, unix_now())?;
+    let settled =
+        site.store.order_settle_by(&order.id, order.paid_sat, unix_now(), site.room().map(|room| room.until))?;
     // The key that came with the first answer may never have arrived: a new
     // one, for a package this order made.
     let key = if settled.added { None } else { site.store.order_new_key(&order.id)? };
     Ok(Bought { order: order.id.clone(), settled: Settled { key, ..settled }, again: true })
 }
 
-/// Order `id` is paid: `paid` sat arrived.
+/// Order `id` is paid: `paid` sat arrived. Under the carrier's room, its
+/// package ends by the room's end, however late it is decided.
 pub fn settle(site: &Site, mint: &Mint, id: &str, paid: u64) -> Result<Bought, Fault> {
-    match site.store.order_settle(id, paid, unix_now()) {
+    match site.store.order_settle_by(id, paid, unix_now(), site.room().map(|room| room.until)) {
         Ok(settled) => {
             mint.holds_more(paid);
             eprintln!(
@@ -1856,6 +1858,9 @@ mod tests {
         let advert: serde_json::Value =
             serde_json::from_str(advert.lines().next().unwrap().strip_prefix("terms ").unwrap()).unwrap();
         assert_eq!(advert["methods"], serde_json::json!(["cashu"]));
+        let advertised: Vec<&str> =
+            advert["packages"].as_array().unwrap().iter().map(|offer| offer["id"].as_str().unwrap()).collect();
+        assert_eq!(advertised, ["hour"], "what is offered now");
         let unbounded = crate::admin::command(&w.site, "terms").await;
         assert!(unbounded.contains(r#""bolt11""#), "no room: as before: {unbounded}");
         let asked = |package: &str, token: &str, key: Option<&str>| Asked {
@@ -1882,6 +1887,9 @@ mod tests {
         let key = first.settled.key.clone().unwrap();
         let more = buy(&site, a(BUYER), &asked("hour", &w.token(20).await, Some(&key)), in_a_minute()).await;
         assert_eq!(more.unwrap().settled.package.until, until + 3600);
+        let topped = site.store.package(&first.settled.package.id).unwrap().unwrap();
+        assert_eq!(ids(&site), ["hour"], "a new one fits");
+        assert!(site.offered_to(unix_now(), Some(&topped)).is_empty(), "its page offers no hour more on it");
         let past = buy(&site, a(BUYER), &asked("hour", &w.token(20).await, Some(&key)), in_a_minute()).await;
         assert_eq!(past.map(|_| ()), Err(Fault::NoOffer("hour".into())), "an hour more would end past the room");
 

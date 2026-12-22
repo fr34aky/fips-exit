@@ -396,9 +396,9 @@ pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
                     methods.push("channel");
                 }
             }
-            let packages: Vec<serde_json::Value> = site
-                .config
-                .packages
+            // What is offered now: under a room, what fits in it.
+            let offered = site.offered(unix_now());
+            let packages: Vec<serde_json::Value> = offered
                 .iter()
                 .map(|p| match p.term {
                     Term::Days(days) => serde_json::json!({ "id": p.id, "bytes": p.bytes, "sat": p.sat, "days": days }),

@@ -341,6 +341,33 @@ fn term_of(days: i64, seconds: Option<i64>) -> Term {
 /// ends at `until`, when that one ends then: counted from its end, or from
 /// now if that has passed. A term of nothing, or a package without an end,
 /// keeps the end it has (0 for none).
+/// Whether `bytes` for `term`, new or added to `target`, fit in `room`
+/// at `now`, where `owed` bytes are owed ([`Store::owed`]): the package
+/// ends by the room's end though granted [`SALE_MARGIN`] later, and its
+/// bytes fit with what is owed and with what is left of a target over by
+/// time, which a top-up brings back to life uncounted till then.
+pub fn fits_room(room: Room, owed: u64, bytes: u64, term: Term, target: Option<&Package>, now: u64) -> bool {
+    let granted = now.saturating_add(SALE_MARGIN);
+    let (until, back) = match target {
+        Some(package) => (
+            until_with(term, Some(package.until), package.at(granted)),
+            if package.over(now) { package.left() } else { 0 },
+        ),
+        None => (until_with(term, None, granted), 0),
+    };
+    room.fits(owed.saturating_add(back), bytes, until)
+}
+
+/// A package's end `until`, as an order sets it, where no end may be moved
+/// past `latest` (the carrier's [`Room`]): an end there was before past it
+/// stays; one of none stays none.
+fn ended_by(until: u64, before: u64, latest: Option<u64>) -> u64 {
+    match latest {
+        Some(latest) if until != 0 => until.min(before.max(latest)),
+        _ => until,
+    }
+}
+
 pub fn until_with(term: Term, until: Option<u64>, now: u64) -> u64 {
     match (until, term.seconds()) {
         (Some(until), 0) => until,
@@ -1314,20 +1341,17 @@ impl Store {
         Ok(u64::try_from(live).unwrap_or(0).saturating_add(u64::try_from(ordered).unwrap_or(0)))
     }
 
-    /// Whether `new`, ordered at `now`, fits in `room` ([`Room::fits`]):
-    /// its package, or the one it adds to, ends by the room's end though it
-    /// is granted [`SALE_MARGIN`] later; and its bytes fit with all that is
-    /// owed. Added to a package that is not there, it fits nowhere.
+    /// Whether `new`, ordered at `now`, fits in `room` ([`fits_room`]).
+    /// Added to a package that is not there, it fits nowhere.
     fn fits_in(db: &Connection, room: Room, new: &NewOrder<'_>, now: u64) -> Result<bool, Refused> {
-        let granted = now.saturating_add(SALE_MARGIN);
-        let until = match new.target {
+        let target = match new.target {
             Some(target) => match Store::package_in(db, target)? {
-                Some(package) => until_with(new.term, Some(package.until), package.at(granted)),
+                Some(package) => Some(package),
                 None => return Ok(false),
             },
-            None => until_with(new.term, None, granted),
+            None => None,
         };
-        Ok(room.fits(Store::owed_in(db, now)?, new.bytes, until))
+        Ok(fits_room(room, Store::owed_in(db, now)?, new.bytes, new.term, target.as_ref(), now))
     }
 
     /// The orders whose token is not known to have arrived, oldest first.
@@ -1741,6 +1765,13 @@ impl Store {
     /// buyer gets a package of its own: what arrived is not kept for
     /// nothing.
     pub fn order_settle(&self, id: &str, paid_sat: u64, now: u64) -> Result<Settled, Refused> {
+        self.order_settle_by(id, paid_sat, now, None)
+    }
+
+    /// The same, with no end moved past `latest`, where it is given (the
+    /// end of the carrier's [`Room`]): an order decided late, its mint
+    /// slow, ends with the room all the same.
+    pub fn order_settle_by(&self, id: &str, paid_sat: u64, now: u64, latest: Option<u64>) -> Result<Settled, Refused> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let order = Store::orders_where(&tx, "WHERE id = ?1", &[&id])?.pop().ok_or(Refused::NoOrder)?;
@@ -1767,6 +1798,7 @@ impl Store {
             Some(package) => {
                 let granted = package.granted.saturating_add(order.bytes).min(MAX_BYTES);
                 let until = until_with(order.term, Some(package.until), package.at(now));
+                let until = ended_by(until, package.until, latest);
                 tx.execute(
                     "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
                     params![package.id, as_i64(granted), as_i64(until)],
@@ -1776,7 +1808,7 @@ impl Store {
             }
             None => {
                 let label = format!("bought: {}", order.offer);
-                let until = until_with(order.term, None, now);
+                let until = ended_by(until_with(order.term, None, now), 0, latest);
                 let (package, key) =
                     Store::grant_in(&tx, order.bytes, until, &[order.buyer], &label, now, Some(order.buyer))?;
                 (package, Some(key))
@@ -1818,6 +1850,19 @@ impl Store {
     /// One transaction for each arrival, with a credit whose key can exist
     /// once. None when `arrived` is no more than was credited already.
     pub fn order_credit(&self, id: &str, arrived: u64, now: u64) -> Result<Option<Credited>, Refused> {
+        self.order_credit_by(id, arrived, now, None)
+    }
+
+    /// The same, with no end moved past `latest`, where it is given (the
+    /// end of the carrier's [`Room`]): an address paid into late, given
+    /// before there was a room, ends with the room all the same.
+    pub fn order_credit_by(
+        &self,
+        id: &str,
+        arrived: u64,
+        now: u64,
+        latest: Option<u64>,
+    ) -> Result<Option<Credited>, Refused> {
         let mut db = self.db();
         let tx = db.transaction()?;
         let order = Store::orders_where(&tx, "WHERE id = ?1 AND method = 'onchain'", &[&id])?.pop();
@@ -1848,6 +1893,7 @@ impl Store {
                     (0, _) | (_, 0) => package.until,
                     (until, _) => until.max(package.at(now)).saturating_add(time),
                 };
+                let until = ended_by(until, package.until, latest);
                 tx.execute(
                     "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
                     params![package.id, as_i64(granted), as_i64(until)],
@@ -1858,6 +1904,7 @@ impl Store {
             None => {
                 let label = format!("bought: {}", order.offer);
                 let until = if order.term.seconds() == 0 { 0 } else { now.saturating_add(time.max(60)) };
+                let until = ended_by(until, 0, latest);
                 Store::grant_in(&tx, bytes.max(1), until, &[order.buyer], &label, now, Some(order.buyer))?.0
             }
         };
@@ -2312,7 +2359,7 @@ mod tests {
         store.fold_usage(&live, 300, 100).unwrap();
         let (used, _) = store.grant(1000, 1, &[a(2)], "", NOW).unwrap();
         store.fold_usage(&used, 1000, 0).unwrap();
-        store.grant(1000, 1, &[a(3)], "", NOW - 2 * 86_400).unwrap();
+        let (over, _) = store.grant(1000, 1, &[a(3)], "", NOW - 2 * 86_400).unwrap();
         let (taken, _) = store.grant(1000, 1, &[a(4)], "", NOW).unwrap();
         store.revoke(&taken).unwrap();
         assert_eq!(store.owed(NOW).unwrap(), 600, "what the live one may still use");
@@ -2349,6 +2396,24 @@ mod tests {
         let nowhere = begin("o5", &order(&[5; 32], 1, hour, Some("p0000000000000000")), Some(roomy));
         assert_eq!(nowhere, Err(Refused::NoRoom), "added to what is not there");
         assert_eq!(late(&[3; 32], hour), Ok(Begun::New("o3".into())));
+
+        // Decided late, its mint slow: it ends with the room all the same.
+        let settled = store.order_settle_by("o3", 10, NOW + 6000, Some(room.until)).unwrap();
+        assert_eq!(settled.package.until, room.until);
+        assert_eq!(ended_by(NOW + 9000, NOW + 3000, Some(NOW + 7200)), NOW + 7200);
+        assert_eq!(ended_by(NOW + 9000, NOW + 8000, Some(NOW + 7200)), NOW + 8000, "past it before: stays");
+        assert_eq!(ended_by(0, 0, Some(NOW + 7200)), 0, "none stays none");
+        assert_eq!(ended_by(NOW + 9000, 0, None), NOW + 9000);
+
+        // Added to one over by time: what is left of it comes back to life,
+        // and counts with what is owed.
+        let owed = store.owed(NOW).unwrap();
+        let revive = |receipt, bytes| {
+            let room = Room { bytes: owed + bytes, ..roomy };
+            begin("o6", &order(receipt, 10, hour, Some(&over)), Some(room))
+        };
+        assert_eq!(revive(&[6; 32], 1009), Err(Refused::NoRoom), "its 1000 bytes left, and 10 more");
+        assert!(matches!(revive(&[6; 32], 1010), Ok(Begun::New(_))));
 
         // A pause gives back no time past the room's end; an end past it
         // already stays, and gets no more.

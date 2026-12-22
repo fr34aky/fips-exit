@@ -608,7 +608,7 @@ async fn look_at_address(site: &Site, desk: &Desk, mint: &Mint, order: &Order, q
         }
     }
     if arrived > order.paid_sat {
-        match site.store.order_credit(&order.id, arrived, unix_now()) {
+        match site.store.order_credit_by(&order.id, arrived, unix_now(), site.room().map(|room| room.until)) {
             Ok(Some(credited)) => {
                 mint.holds_more(credited.sat);
                 eprintln!(

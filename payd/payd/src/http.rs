@@ -34,11 +34,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
-use crate::carrier::{Room, SALE_MARGIN};
+use crate::carrier::Room;
 use crate::config::Config;
 use crate::invoices;
 use crate::orders::{self, Desk, Kind};
-use crate::store::{BOLT11, CASHU, ONCHAIN, Store, until_with};
+use crate::store::{BOLT11, CASHU, ONCHAIN, Store, fits_room};
 use crate::sync::{Seats, unix_now};
 use crate::terms::{self, Exit, YourPackage};
 
@@ -142,15 +142,19 @@ impl Site {
     }
 
     /// What is offered at `now`: every package of the config; under a
-    /// [`Room`], those that end by its end though granted [`SALE_MARGIN`]
+    /// [`Room`], those that end by its end though granted [`SALE_MARGIN`](crate::carrier::SALE_MARGIN)
     /// from now, and whose bytes fit in it with all that is owed
     /// ([`Store::owed`]). Nothing, where what is owed cannot be read.
     pub fn offered(&self, now: u64) -> Vec<fips_exit_proto::Package> {
+        self.offered_to(now, None)
+    }
+
+    /// The same, for adding to `target` where it is given: under a room,
+    /// by that package's end and with what is left of it ([`fits_room`]).
+    pub fn offered_to(&self, now: u64, target: Option<&crate::store::Package>) -> Vec<fips_exit_proto::Package> {
         let Some(room) = self.room() else { return self.config.packages.clone() };
         let Ok(owed) = self.store.owed(now) else { return Vec::new() };
-        let fits = |offer: &&fips_exit_proto::Package| {
-            room.fits(owed, offer.bytes, until_with(offer.term, None, now.saturating_add(SALE_MARGIN)))
-        };
+        let fits = |offer: &&fips_exit_proto::Package| fits_room(room, owed, offer.bytes, offer.term, target, now);
         self.config.packages.iter().filter(fits).cloned().collect()
     }
 

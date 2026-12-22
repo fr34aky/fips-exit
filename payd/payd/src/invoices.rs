@@ -251,6 +251,15 @@ pub async fn order(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Ins
             "an invoice or an address is asked for, and a token was sent too: one or the other".into(),
         ));
     }
+    // Under a room, a token alone pays (`Site::methods`): an invoice or an
+    // address could be paid after the carrier's end.
+    if site.room().is_some() {
+        return Err(Fault::NoInvoice(
+            "This exit serves for a while only, and is paid by a token: an invoice or an address could be paid \
+             after it stops."
+                .into(),
+        ));
+    }
     let offer = site
         .config
         .packages
@@ -599,7 +608,7 @@ async fn look_at_address(site: &Site, desk: &Desk, mint: &Mint, order: &Order, q
         }
     }
     if arrived > order.paid_sat {
-        match site.store.order_credit(&order.id, arrived, unix_now()) {
+        match site.store.order_credit_by(&order.id, arrived, unix_now(), site.room().map(|room| room.until)) {
             Ok(Some(credited)) => {
                 mint.holds_more(credited.sat);
                 eprintln!(

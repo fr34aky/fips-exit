@@ -4,7 +4,9 @@
 //! packages, and tells the carrier whom to carry ([`crate::sync`]) and asks
 //! it whether an address can be served before anything is sold to it
 //! ([`crate::orders::Desk::can_serve`]); the carrier counts what each
-//! account used.
+//! account used. A carrier that serves for a while only, and up to so many
+//! bytes (a phone that sells for a session), says what it still has room
+//! for ([`Room`]), and nothing is sold beyond it.
 //!
 //! [`ControlSocket`] is the daemon's, as its control socket speaks it
 //! (docs/paid-exit.md, *The control socket*).
@@ -72,6 +74,31 @@ pub enum Seat {
     Free { v4: bool },
 }
 
+/// What a carrier that serves for a while, and up to so many bytes, can
+/// still take on: nothing is sold that would end after `until`, or that
+/// would have it carry more than `bytes` with all that is owed already
+/// ([`crate::store::Store::owed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// When it stops carrying anybody, in unix seconds.
+    pub until: u64,
+    /// How many bytes it may carry from now on, of all accounts together.
+    pub bytes: u64,
+}
+
+/// How long a sale may take, from its order to its package: a package sold
+/// under a [`Room`] ends by the room's end though it is granted this long
+/// after it was ordered. An order is decided within a minute, as a rule.
+pub const SALE_MARGIN: u64 = 300;
+
+impl Room {
+    /// Whether a package of `bytes` that ends at `until` (0: never) fits,
+    /// where `owed` bytes are owed already.
+    pub fn fits(&self, owed: u64, bytes: u64, until: u64) -> bool {
+        until != 0 && until <= self.until && owed.saturating_add(bytes) <= self.bytes
+    }
+}
+
 /// What carries the packages' members. Each of its answers may take a
 /// while; [`crate::sync`] asks every few seconds, and at once after a
 /// change.
@@ -89,6 +116,12 @@ pub trait Carrier: Send + Sync {
     fn drop<'a>(&'a self, name: &'a str) -> Answer<'a, ()>;
     /// How `address` sits.
     fn check(&self, address: Ipv6Addr) -> Answer<'_, Seat>;
+    /// What it can still take on, where that is bounded ([`Room`]):
+    /// answered at once, from what it holds. None, the default: no bound,
+    /// as the exit's daemon has none.
+    fn room(&self) -> Option<Room> {
+        None
+    }
 }
 
 /// How long one answer of the daemon's may take.

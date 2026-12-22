@@ -473,6 +473,11 @@ impl Desk {
         }
     }
 
+    /// What the carrier can still take on, where that is bounded.
+    pub fn room(&self) -> Option<crate::carrier::Room> {
+        self.carrier.room()
+    }
+
     /// One token's worth of the budget, if there is any. An invoice asked
     /// of a mint is paid for from the same.
     pub fn spend(&self) -> bool {
@@ -536,16 +541,18 @@ fn known(site: &Site, caller: Ipv6Addr, order: &Order) -> Result<Bought, Fault> 
         }
         return Err(Fault::NotYet);
     }
-    let settled = site.store.order_settle(&order.id, order.paid_sat, unix_now())?;
+    let settled =
+        site.store.order_settle_by(&order.id, order.paid_sat, unix_now(), site.room().map(|room| room.until))?;
     // The key that came with the first answer may never have arrived: a new
     // one, for a package this order made.
     let key = if settled.added { None } else { site.store.order_new_key(&order.id)? };
     Ok(Bought { order: order.id.clone(), settled: Settled { key, ..settled }, again: true })
 }
 
-/// Order `id` is paid: `paid` sat arrived.
+/// Order `id` is paid: `paid` sat arrived. Under the carrier's room, its
+/// package ends by the room's end, however late it is decided.
 pub fn settle(site: &Site, mint: &Mint, id: &str, paid: u64) -> Result<Bought, Fault> {
-    match site.store.order_settle(id, paid, unix_now()) {
+    match site.store.order_settle_by(id, paid, unix_now(), site.room().map(|room| room.until)) {
         Ok(settled) => {
             mint.holds_more(paid);
             eprintln!(
@@ -868,12 +875,9 @@ pub async fn buy(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Insta
     if Instant::now() >= until {
         return Err(Fault::Again);
     }
-    let offer = site
-        .config
-        .packages
-        .iter()
-        .find(|offer| offer.id == asked.package)
-        .ok_or_else(|| Fault::NoOffer(asked.package.clone()))?;
+    let offered = site.offered(unix_now());
+    let offer =
+        offered.iter().find(|offer| offer.id == asked.package).ok_or_else(|| Fault::NoOffer(asked.package.clone()))?;
     let key = key_asked(asked)?;
     let tokens = crate::tokens::asked(site, asked.tokens.as_ref(), offer.sat, unix_now())?;
     // Nothing has been taken anywhere so far, so running out of time is
@@ -922,7 +926,14 @@ pub async fn buy(site: &Arc<Site>, caller: Ipv6Addr, asked: &Asked, until: Insta
         inputs: &look.inputs,
         change: change.as_deref(),
     };
-    if let Begun::Known(order) = site.store.order_begin_with(&id, &new, &tokens, unix_now())? {
+    // Under a room, it is sold only where it fits with all that is owed,
+    // in the transaction that writes it down: two orders at once cannot
+    // both take the last of it.
+    let begun = match site.store.order_begin_with(&id, &new, &tokens, unix_now(), site.room()) {
+        Err(Refused::NoRoom) => return Err(Fault::NoOffer(offer.id.clone())),
+        begun => begun?,
+    };
+    if let Begun::Known(order) = begun {
         return known(site, caller, &order);
     }
     // On its own, so that it goes on whatever becomes of this request: a
@@ -1627,7 +1638,61 @@ pub mod testing {
         World { site: Arc::new(site), mint: proxy.url.clone(), direct: mint, proxy, dir, seats, fate }
     }
 
+    /// A carrier that serves for a while: the test daemon, with a room of
+    /// the test's own, as a phone's carrier has.
+    pub struct Roomy {
+        inner: Arc<dyn Carrier>,
+        pub room: Mutex<Option<crate::carrier::Room>>,
+    }
+
+    impl Carrier for Roomy {
+        fn epoch(&self) -> crate::carrier::Answer<'_, String> {
+            self.inner.epoch()
+        }
+
+        fn usage(&self) -> crate::carrier::Answer<'_, Vec<crate::carrier::Usage>> {
+            self.inner.usage()
+        }
+
+        fn put<'a>(
+            &'a self,
+            account: crate::carrier::Account<'a>,
+        ) -> crate::carrier::Answer<'a, Vec<(Ipv6Addr, String)>> {
+            self.inner.put(account)
+        }
+
+        fn drop<'a>(&'a self, name: &'a str) -> crate::carrier::Answer<'a, ()> {
+            Carrier::drop(&*self.inner, name)
+        }
+
+        fn check(&self, address: Ipv6Addr) -> crate::carrier::Answer<'_, crate::carrier::Seat> {
+            self.inner.check(address)
+        }
+
+        fn room(&self) -> Option<crate::carrier::Room> {
+            *self.room.lock().unwrap()
+        }
+    }
+
     impl World {
+        /// The same exit, with its own wallet, carried by a carrier that has
+        /// `room`, which the test may change.
+        pub fn with_room(&self, room: crate::carrier::Room) -> (Arc<Site>, Arc<Roomy>) {
+            let roomy = Arc::new(Roomy { inner: self.carrier(), room: Mutex::new(Some(room)) });
+            let wallets = self.site.desk.as_ref().unwrap().wallets.clone();
+            let mut desk = Desk::new(wallets, roomy.clone());
+            desk.invoices.at_once(0);
+            let mut site = Site::new(
+                self.site.config.clone(),
+                self.site.exit.clone(),
+                self.site.store.clone(),
+                Seats::default(),
+                Arc::default(),
+            );
+            site.desk = Some(Arc::new(desk));
+            (Arc::new(site), roomy)
+        }
+
         /// The test daemon, at its socket, as the service talks to it.
         pub fn carrier(&self) -> Arc<dyn crate::carrier::Carrier> {
             Arc::new(crate::carrier::ControlSocket::new(self.dir.join("control.sock")))
@@ -1769,6 +1834,74 @@ mod tests {
 
     fn a(text: &str) -> Ipv6Addr {
         text.parse().unwrap()
+    }
+
+    /// Under a carrier's room, what is sold ends by its end and fits in its
+    /// bytes with all that is owed: only that is offered, a token alone
+    /// pays, no channel is offered, an order that does not fit is refused
+    /// as not offered with its token untouched, and a pause gives back no
+    /// time past the room's end.
+    #[tokio::test]
+    async fn under_a_room_only_what_fits_is_sold() {
+        let w = world_with(0, Duration::from_secs(60), 3600, " hour:10MB:20:1h three:10MB:40:3h", "").await;
+        let now = unix_now();
+        let room = crate::carrier::Room { until: now + 2 * 3600 + 600, bytes: 25_000_000 };
+        let (site, roomy) = w.with_room(room);
+        let ids = |site: &Site| site.offered(unix_now()).into_iter().map(|offer| offer.id).collect::<Vec<_>>();
+        assert_eq!(ids(&w.site), ["small", "big", "hour", "three"], "no room, no bound");
+        assert_eq!(ids(&site), ["hour"]);
+        assert_eq!(site.methods(), [crate::store::CASHU]);
+        #[cfg(feature = "channels")]
+        assert_eq!(crate::channels::terms(&site), None);
+        // And so says what the advert is made from.
+        let advert = crate::admin::command(&site, "terms").await;
+        let advert: serde_json::Value =
+            serde_json::from_str(advert.lines().next().unwrap().strip_prefix("terms ").unwrap()).unwrap();
+        assert_eq!(advert["methods"], serde_json::json!(["cashu"]));
+        let advertised: Vec<&str> =
+            advert["packages"].as_array().unwrap().iter().map(|offer| offer["id"].as_str().unwrap()).collect();
+        assert_eq!(advertised, ["hour"], "what is offered now");
+        let unbounded = crate::admin::command(&w.site, "terms").await;
+        assert!(unbounded.contains(r#""bolt11""#), "no room: as before: {unbounded}");
+        let asked = |package: &str, token: &str, key: Option<&str>| Asked {
+            package: package.into(),
+            token: token.into(),
+            key: key.map(str::to_string),
+            ..Asked::default()
+        };
+        let in_a_minute = || Instant::now() + Duration::from_secs(60);
+
+        let first = buy(&site, a(BUYER), &asked("hour", &w.token(20).await, None), in_a_minute()).await.unwrap();
+        let until = first.settled.package.until;
+        assert!((now + 3600..=now + 3600 + 60).contains(&until), "{until}");
+        assert_eq!(ids(&site), ["hour"], "10 MB owed, 10 MB more fit");
+        buy(&site, a(OTHER), &asked("hour", &w.token(20).await, None), in_a_minute()).await.unwrap();
+        assert_eq!(ids(&site), Vec::<String>::new(), "20 MB owed: 10 MB more do not fit");
+        let token = w.token(20).await;
+        let full = buy(&site, a("fd99::9"), &asked("hour", &token, None), in_a_minute()).await;
+        assert_eq!(full.map(|_| ()), Err(Fault::NoOffer("hour".into())));
+        assert_eq!(w.holds().await, 40, "the token untouched");
+
+        // Added to: up to the room's end, and not past it.
+        *roomy.room.lock().unwrap() = Some(crate::carrier::Room { bytes: 100_000_000, ..room });
+        let key = first.settled.key.clone().unwrap();
+        let more = buy(&site, a(BUYER), &asked("hour", &w.token(20).await, Some(&key)), in_a_minute()).await;
+        assert_eq!(more.unwrap().settled.package.until, until + 3600);
+        let topped = site.store.package(&first.settled.package.id).unwrap().unwrap();
+        assert_eq!(ids(&site), ["hour"], "a new one fits");
+        assert!(site.offered_to(unix_now(), Some(&topped)).is_empty(), "its page offers no hour more on it");
+        let past = buy(&site, a(BUYER), &asked("hour", &w.token(20).await, Some(&key)), in_a_minute()).await;
+        assert_eq!(past.map(|_| ()), Err(Fault::NoOffer("hour".into())), "an hour more would end past the room");
+
+        // No invoice: it could be paid after the room's end.
+        let invoice = Asked { method: Some(crate::store::BOLT11.into()), ..asked("hour", "", None) };
+        let said = crate::invoices::order(&site, a(BUYER), &invoice, in_a_minute()).await;
+        assert!(matches!(said, Err(Fault::NoInvoice(_))), "{said:?}");
+
+        // A pause half an hour long gives back no time past the room's end.
+        site.store.pause(unix_now() - 1800).unwrap();
+        assert!(crate::admin::command(&site, "resume").await.starts_with("ok "));
+        assert_eq!(site.store.package(&first.settled.package.id).unwrap().unwrap().until, room.until);
     }
 
     async fn body(response: Response<Full<Bytes>>) -> String {
@@ -2406,8 +2539,14 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(page.contains("<h1>Not bought</h1>") && page.contains("That is not a Cashu token"), "{page}");
         // And the page offers it while it can be paid for.
-        let front =
-            crate::terms::page(&crate::terms::terms(&w.site.config, &w.site.exit, a(OTHER), None, w.site.methods()));
+        let front = crate::terms::page(&crate::terms::terms(
+            &w.site.config,
+            &w.site.config.packages,
+            &w.site.exit,
+            a(OTHER),
+            None,
+            w.site.methods(),
+        ));
         assert!(front.contains("<h2>Buy a package</h2>"));
     }
 
@@ -2777,13 +2916,16 @@ mod tests {
         assert!(order.paid && crate::invoices::view(&w.site, &order).get("change").is_none());
         let terms = crate::terms::terms(
             &w.site.config,
+            &w.site.config.packages,
             &w.site.exit,
             BUYER.parse().unwrap(),
             None,
             vec![crate::store::CASHU.to_string()],
         );
         assert_eq!(serde_json::to_value(&terms).unwrap()["change"], true);
-        let terms = crate::terms::terms(&w.site.config, &w.site.exit, BUYER.parse().unwrap(), None, Vec::new());
+        let packages = &w.site.config.packages;
+        let terms =
+            crate::terms::terms(&w.site.config, packages, &w.site.exit, BUYER.parse().unwrap(), None, Vec::new());
         assert!(serde_json::to_value(&terms).unwrap().get("change").is_none());
     }
 

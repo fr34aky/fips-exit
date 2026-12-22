@@ -749,8 +749,8 @@ mod tests {
             inputs: "",
             change: None,
         };
-        store.order_begin_with("o1", &new(&[1; 32]), std::slice::from_ref(&token), 1_000).unwrap();
-        store.order_begin_with("o2", &new(&[2; 32]), std::slice::from_ref(&token), 5_000).unwrap();
+        store.order_begin_with("o1", &new(&[1; 32]), std::slice::from_ref(&token), 1_000, None).unwrap();
+        store.order_begin_with("o2", &new(&[2; 32]), std::slice::from_ref(&token), 5_000, None).unwrap();
         assert_eq!(store.tokens_of("o1").unwrap().len(), 1);
         // Not paid: nothing is due.
         assert!(store.tokens_due().unwrap().is_empty());

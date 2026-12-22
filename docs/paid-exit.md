@@ -346,6 +346,29 @@ a BIP-353 name is the `bip353` feature, on by default: a build without it
 (and without its DNSSEC prover) refuses a `₿` name in `SWEEP_TO` when it
 reads the config.
 
+A carrier that serves for a while only, and up to so many bytes (a phone
+selling for a session, until a time and within its mobile data), says so:
+`Carrier::room` gives a `Room`, when it stops carrying anybody and how many
+bytes it may still carry; the daemon's has none. Under a room:
+
+- **Only what fits is offered.** A package is in the terms, the advert's
+  terms and the buy form only where it would end by the room's end though
+  granted 5 minutes after it is ordered, and its bytes fit with all that
+  is owed: what every live package may still use, and what every order not
+  yet paid is for. One added to a package is judged by that package's end,
+  and with what is left of it where its time is over (a top-up brings that
+  back): so the form on a package's page offers what fits on it. An order
+  is checked again in the transaction that writes it down, so two at once
+  cannot both take the last of it. One that does not fit is refused as
+  `no-such-package`, its token untouched.
+- **Nothing ends past the room**, however late it is decided: a package
+  whose order is settled late (its mint slow), or whose address is paid
+  into late, ends with the room.
+- **A token alone pays.** No invoice, no address and no channel is
+  offered: each could be paid into after the carrier stops.
+- **A pause gives back no time past the room's end**: what it took past
+  it is lost to the buyer, as with any exit that stops.
+
 ### What a client asks it
 
 - `GET /v1/terms`: the price, the mints, the packages, the ways of paying

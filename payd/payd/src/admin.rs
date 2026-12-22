@@ -123,10 +123,7 @@ pub fn answer(store: &Store, line: &str, now: u64) -> String {
             }
             // When the pause began; how long it lasted, or `-` for none.
             ["pause"] => Ok(format!("ok {}\n", store.pause(now).map_err(store_said)?)),
-            ["resume"] => Ok(match store.resume(now).map_err(store_said)? {
-                Some(seconds) => format!("ok {seconds}\n"),
-                None => "ok -\n".into(),
-            }),
+            ["resume"] => Ok(resumed(store.resume(now))),
             ["packages"] => {
                 let packages = store.packages().map_err(store_said)?;
                 let mut out = String::new();
@@ -231,10 +228,22 @@ fn left_line(id: &str, left: &Left) -> String {
     }
 }
 
+/// How long the pause lasted, or `-` for none; or what went wrong.
+fn resumed(done: Result<Option<u64>, crate::store::Refused>) -> String {
+    match done {
+        Ok(Some(seconds)) => format!("ok {seconds}\n"),
+        Ok(None) => "ok -\n".into(),
+        Err(e) => format!("err {e}\n"),
+    }
+}
+
 /// What is asked of the service as it runs, and not of its store alone:
-/// the wallet, and the terms. None for any other line.
+/// the wallet, the terms, and the end of a pause, which the carrier's
+/// [`Room`](crate::carrier::Room) bounds. None for any other line.
 pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
     match line.split_whitespace().collect::<Vec<_>>()[..] {
+        // No end moved past the carrier's, where it serves for a while.
+        ["resume"] => Some(resumed(site.store.resume_by(unix_now(), site.room().map(|room| room.until)))),
         ["wallet"] => {
             let mut out = String::new();
             let mints = site.desk.as_ref().map(|desk| desk.wallets.mints.as_slice()).unwrap_or_default();
@@ -364,8 +373,12 @@ pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
             let mints = mints.unwrap_or_default();
             let named: Vec<&str> = mints.iter().map(|mint| mint.name.as_str()).collect();
             let mut methods: Vec<&str> = Vec::new();
+            // Under a carrier's room, a token alone pays (`Site::methods`).
+            let bounded = site.room().is_some();
             if !mints.is_empty() {
                 methods.push("cashu");
+            }
+            if !mints.is_empty() && !bounded {
                 if mints.iter().any(|mint| mint.gives_invoices(None)) {
                     methods.push("bolt11");
                 }
@@ -383,9 +396,9 @@ pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
                     methods.push("channel");
                 }
             }
-            let packages: Vec<serde_json::Value> = site
-                .config
-                .packages
+            // What is offered now: under a room, what fits in it.
+            let offered = site.offered(unix_now());
+            let packages: Vec<serde_json::Value> = offered
                 .iter()
                 .map(|p| match p.term {
                     Term::Days(days) => serde_json::json!({ "id": p.id, "bytes": p.bytes, "sat": p.sat, "days": days }),

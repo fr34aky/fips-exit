@@ -58,6 +58,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use fips_exit_coins::Done;
 use http_body_util::Full;
 use hyper::{Response, StatusCode};
 use serde::Deserialize;
@@ -996,8 +997,9 @@ pub async fn round(site: &Site) -> usize {
 /// What it asked the mint to sign for every open order is kept first, as
 /// [`decide`] keeps it: the wallet does not know that any more once it has
 /// put itself right, and an order is decided by it. Whether the wallet
-/// finished. The caller holds the mint's turn.
-pub async fn finish(site: &Site, mint: &Mint) -> bool {
+/// finished. What the exchanges came to that were finished on the way, and
+/// are written down, is added to `done`. The caller holds the mint's turn.
+pub async fn finish(site: &Site, mint: &Mint, done: &mut Done) -> bool {
     let Ok(open) = site.store.orders_open() else { return false };
     for order in open.iter().filter(|order| order.mint == mint.name && order.outputs.is_none()) {
         let Ok(receipt) = <[u8; 32]>::try_from(order.receipt.as_slice()) else { continue };
@@ -1011,6 +1013,9 @@ pub async fn finish(site: &Site, mint: &Mint) -> bool {
             Err(_) => return false,
         }
     }
+    let exchanged = crate::payouts::finish_exchanges(site, mint).await;
+    done.fee = done.fee.saturating_add(exchanged.fee);
+    done.struck = done.struck.saturating_add(exchanged.struck);
     mint.put_right().await.is_ok()
 }
 
@@ -1258,9 +1263,13 @@ pub async fn own_found_again(site: &Site, mint: &Mint) {
 /// what was paid without a hitch: if the wallet does not hold it, it is
 /// found again from the seed. The caller holds the mint's turn.
 pub async fn found_again(site: &Site, mint: &Mint) {
-    // What it should hold: what was sold, less what left it since.
-    let (holds, sold, out) =
-        (mint.balance().await.map(|b| b.0), site.store.sold(&mint.name), site.store.paid_out(&mint.name));
+    // What it should hold: what was sold, less what left it since. What it
+    // holds back in an exchange is not missing.
+    let holds = match (mint.balance().await, mint.held_back().await) {
+        (Ok((holds, _)), Ok(back)) => Ok(holds.saturating_add(back)),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    };
+    let (sold, out) = (site.store.sold(&mint.name), site.store.paid_out(&mint.name));
     if let (Ok(holds), Ok(sold), Ok(out)) = (holds, sold, out)
         && holds.saturating_add(out) < sold
     {
@@ -1631,7 +1640,9 @@ pub mod testing {
                 fips_exit_test_mint::invoice(sat, *its_fate.lock().unwrap())
             }));
         }
-        desk.sweeping.pay_time = Duration::from_secs(3);
+        // More than a request waits (3 s) once the wallet library has made
+        // its twenty at once.
+        desk.sweeping.pay_time = Duration::from_secs(8);
         desk.invoices.at_once(0);
         let mut site = Site::new(config, exit, Arc::new(Store::in_memory()), Seats::default(), Arc::default());
         site.desk = Some(Arc::new(desk));

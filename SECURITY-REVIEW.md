@@ -78,6 +78,15 @@ root:
   know which mint, unit, amount or expiry is wanted, nor whether a keyset
   it is handed is the mint's. Those are its caller's to decide and to
   vouch for.
+- `fips-exit-coins` (`payd/coins`, a library, in the payment service and
+  made for fips2go's own wallet too): which of a wallet's proofs a token or
+  a payment is made of, the exchange at the mint where none fit, and what
+  became of one that was cut off. It works on the wallet's file through the
+  Cashu library, is given the wallet's seed, and strikes proofs off on the
+  mint's word that they are spent. Its adversary is that mint, which holds
+  the money anyway: what it signs is taken only where it is of the amount
+  and the keyset asked for, and where a proof that its key made it, if it
+  sends one, holds.
 
 - `fips-exit-client` (`client/`, Rust, libc only): not part of an exit
   either. It is the other end of the tunnel, for a node that sends its

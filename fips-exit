@@ -3761,7 +3761,7 @@ def wallet_token(sat, mint=None):
     output; what is said about it, on standard error."""
     line = f"token {sat_of(sat)}" + (f" {word_of(mint, 'a mint')}" if mint else "")
     try:
-        _, withdrawal, cost, text = payd(line, wait=90)[0].split()
+        _, withdrawal, cost, text = payd(line, wait=200)[0].split()
         cost = int(cost)
     except (ValueError, IndexError):
         die("the payment service gave no token")
@@ -3786,7 +3786,7 @@ def wallet_tokens():
 
 
 def wallet_take_back(name):
-    words = payd(f"take-back {word_of(name, 'a name')}", wait=90)[0].split()
+    words = payd(f"take-back {word_of(name, 'a name')}", wait=150)[0].split()
     if len(words) != 2 or not words[1].isdigit():
         die("the payment service did not say what came back")
     print(f"{words[1]} sat are the wallet's again: that token is worth nothing now")
@@ -3826,11 +3826,11 @@ def wallet_pay(invoice, *more):
         if input("Pay it? [y/N] ").strip().lower() not in ("y", "yes"):
             print("not paid")
             return
-    left_said(payd(f"pay {word_of(quote, 'a quote')} {word_of(mint, 'a mint')}", wait=150, pays=True))
+    left_said(payd(f"pay {word_of(quote, 'a quote')} {word_of(mint, 'a mint')}", wait=240, pays=True))
 
 
 def wallet_sweep(mint=None):
-    left_said(payd("sweep" + (f" {word_of(mint, 'a mint')}" if mint else ""), wait=300, pays=True))
+    left_said(payd("sweep" + (f" {word_of(mint, 'a mint')}" if mint else ""), wait=400, pays=True))
 
 
 def wallet_out():

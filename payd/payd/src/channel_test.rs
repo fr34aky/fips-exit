@@ -339,14 +339,18 @@ async fn make(site: &Site, mint: &Mint, version: &str, lives: (u64, u64)) -> Res
         // The name the wallet keeps the token by is written down before
         // the token is made: with it the token is found again, whatever
         // happens between its making and the next line here.
+        crate::payouts::finish_exchanges(site, mint).await;
+        mint.glance_over().await;
+        let mut done = fips_exit_coins::Done::default();
         let text = mint
-            .token_out(locked, |name| {
+            .token_out(locked, &mut done, |name| {
                 material.kept_as = name.to_string();
                 test.material = Some(material.written());
                 site.store.channel_test_put(&test).map_err(stored)
             })
-            .await?;
-        material.token = text;
+            .await;
+        crate::payouts::exchanged(site, mint, done);
+        material.token = text?;
         // One swap locks both, and gives back what the token had beyond.
         let token = mint.proofs_of(&material.token).await?;
         let brought: u64 = token.iter().map(|proof| proof.amount.to_u64()).sum();

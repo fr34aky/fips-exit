@@ -59,6 +59,8 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 # of minting or of blind signatures is written here. Pinned exactly, as the
 # family of crates is. With `bip353` where that feature is (above).
 cdk = { version = "=0.18.3", default-features = false, features = ["wallet"] }
+# The coins for what leaves the wallet, exchanged before it does.
+fips-exit-coins = { path = "../coins" }
 # A BOLT12 offer read before it is paid (or named in SWEEP_TO): the
 # Lightning library the wallet library reads offers with, at its version.
 lightning = { version = "0.2.8", default-features = false, features = ["std"] }

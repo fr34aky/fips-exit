@@ -26,18 +26,22 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use fips_exit_coins::Done;
 use tokio::time::Instant;
 
 use crate::http::Site;
 use crate::orders::Desk;
 use crate::store::{NewWithdrawal, Withdrawal};
 use crate::sync::unix_now;
-use crate::wallet::{Inputs, Left, MINT_TIME, Mint, PAY_TIME, Payable, Recorded, TokenState};
+use crate::wallet::{Inputs, LOOK_TIME, Left, MINT_TIME, Mint, PAY_TIME, Payable, Recorded, TokenState};
 
 /// The kinds of withdrawal, as they are kept.
 pub const TOKEN: &str = "token";
 pub const INVOICE: &str = "invoice";
 pub const SWEEP: &str = "sweep";
+/// Not one that was asked for: what a mint took for an exchange that was
+/// cut off, and that nothing came of.
+pub const EXCHANGE: &str = "exchange";
 
 /// How often what is under way is asked about, and the wallet looked at to
 /// see whether it is to be sent on.
@@ -103,9 +107,41 @@ fn stored<T>(result: Result<T, crate::store::Refused>) -> Result<T, String> {
     result.map_err(|e| format!("the store: {e}"))
 }
 
-/// What left the wallet at `mint` since it held `before`, as it has it now.
-async fn gone(mint: &Mint, before: u64) -> u64 {
-    before.saturating_sub(mint.balance().await.map_or(before, |held| held.0))
+/// What left the wallet at `mint` since it had `before`
+/// ([`Mint::all_held`]), as it has it now: what it holds back until it
+/// knows what became of it has not left, and what was struck off on the way
+/// (`done`) was not there. Exchanges finished meanwhile that were written
+/// down by themselves are `apart`.
+async fn gone(mint: &Mint, before: u64, done: &Done, apart: &Done) -> u64 {
+    let _ = mint.balance().await;
+    let gone = before.saturating_sub(mint.all_held().await.unwrap_or(before)).saturating_sub(done.struck);
+    gone.saturating_sub(apart.struck).saturating_sub(apart.fee)
+}
+
+/// Before anything else is done at `mint`: an exchange the wallet was cut
+/// off in is finished, so that what it holds back for it is there again.
+/// Where the mint does not say what became of it, that stays held back, and
+/// is not spent. What the mint took for it is written down. What it came to.
+/// The caller holds the mint's turn.
+pub async fn finish_exchanges(site: &Site, mint: &Mint) -> Done {
+    let mut done = Done::default();
+    if let Err(e) = mint.finish_exchanges(&mut done).await {
+        eprintln!("fips-exit-payd: {}: an exchange that was cut off is not finished: {e}", mint.name);
+    }
+    exchanged(site, mint, done);
+    done
+}
+
+/// Exchanges came to `done`, for nothing that left the wallet: what the
+/// mint took for them is written down by itself.
+pub fn exchanged(site: &Site, mint: &Mint, done: Done) {
+    if done.fee == 0 {
+        return;
+    }
+    eprintln!("fips-exit-payd: {}: {} sat went to the mint for an exchange that was cut off", mint.name, done.fee);
+    if let Err(e) = site.store.withdrawal_lost(&mint.name, EXCHANGE, done.fee, unix_now()) {
+        eprintln!("fips-exit-payd: that is not written down: {e}");
+    }
 }
 
 /// The mint's wallet is told which tokens are out there, as the store has
@@ -117,11 +153,15 @@ pub fn remember_out(site: &Site, mint: &Mint) {
 }
 
 /// Before anything is sold or sent on: which tokens are out at each mint,
-/// and what each mint's wallet holds (for whether it is full).
+/// and what each mint's wallet holds (for whether it is full), with what a
+/// stop left held while a token was being prepared.
 pub async fn start(site: &Site) {
     let Some(desk) = &site.desk else { return };
     for mint in &desk.wallets.mints {
         remember_out(site, mint);
+        if let Err(e) = mint.let_go().await {
+            eprintln!("fips-exit-payd: {}: what was held for a token is not let go: {e}", mint.name);
+        }
         let _ = mint.balance().await;
     }
 }
@@ -155,26 +195,35 @@ pub async fn token(site: &Site, named: Option<&str>, sat: u64) -> Result<(String
         return Err("a token of nothing".into());
     }
     let _turn = mint.turn.lock().await;
-    let (before, _) = mint.balance().await?;
-    if sat > before {
-        return Err(format!("the wallet holds {before} sat at {}", mint.name));
+    finish_exchanges(site, mint).await;
+    mint.look_over(LOOK_TIME).await;
+    let (holds, _) = mint.balance().await?;
+    if sat > holds {
+        return Err(format!("the wallet holds {holds} sat at {}", mint.name));
     }
+    let before = mint.all_held().await?;
     // Written down before it is made, with the name the wallet keeps it
     // by: if the service stops here, that says whether there is a token.
-    let most = before.min(sat.saturating_add(sat / 50 + 16));
-    let mut begun = None;
+    let most = holds.min(sat.saturating_add(sat / 50 + 16));
+    let (mut begun, mut done) = (None, Done::default());
     let made = mint
-        .token_out(sat, |name| {
+        .token_out(sat, &mut done, |name| {
             let new =
                 NewWithdrawal { mint: &mint.name, kind: TOKEN, sat, cost_most: most, to_whom: "", reference: name };
             begun = Some((stored(site.store.withdrawal_begin(&new, unix_now()))?, name.to_string()));
             Ok(())
         })
         .await;
-    let Some((id, name)) = begun else { return Err(made.err().unwrap_or_else(|| "no token was made".into())) };
+    let Some((id, name)) = begun else {
+        // Cut off in an exchange for it, at the most: nothing was made.
+        exchanged(site, mint, done);
+        finish_exchanges(site, mint).await;
+        return Err(made.err().unwrap_or_else(|| "no token was made".into()));
+    };
     let why = match made {
         Ok(text) => {
-            let cost = out(site, mint, &id, &text, Some(gone(mint, before).await)).await?;
+            let gone = gone(mint, before, &done, &Done::default()).await;
+            let cost = out(site, mint, &id, &text, Some(gone)).await?;
             eprintln!("fips-exit-payd: withdrawal {id}: a token of {sat} sat of {} was handed out", mint.name);
             return Ok((id, cost, text));
         }
@@ -182,20 +231,26 @@ pub async fn token(site: &Site, named: Option<&str>, sat: u64) -> Result<(String
     };
     // Not made, as far as was heard: the wallet may be in the middle of
     // it. It is let to finish, and what it has then says what happened.
-    let finished = crate::orders::finish(site, mint).await;
+    let mut apart = Done::default();
+    let finished = crate::orders::finish(site, mint, &mut apart).await;
     match (mint.token_state(&name).await, mint.token_text(&name).await) {
         (Ok(TokenState::Out), Ok(Some(text))) => {
-            out(site, mint, &id, &text, Some(gone(mint, before).await)).await?;
+            out(site, mint, &id, &text, Some(gone(mint, before, &done, &apart).await)).await?;
             Err(format!("{why}. The token was made all the same: its text is among `wallet tokens` (withdrawal {id})"))
         }
         (Ok(TokenState::Nothing), _) if finished => {
             // What the mint took for the try, if it took anything.
-            stored(site.store.withdrawal_end(&id, false, gone(mint, before).await, unix_now()))?;
+            stored(site.store.withdrawal_end(&id, false, gone(mint, before, &done, &apart).await, unix_now()))?;
             Err(why)
         }
-        _ => Err(format!(
-            "{why}. Whether a token was made is not known yet: withdrawal {id} says so once it is (`wallet out`)"
-        )),
+        _ => {
+            // What the token costs is written down when it is known, and
+            // what was exchanged for it is not in that.
+            exchanged(site, mint, done);
+            Err(format!(
+                "{why}. Whether a token was made is not known yet: withdrawal {id} says so once it is (`wallet out`)"
+            ))
+        }
     }
 }
 
@@ -206,7 +261,7 @@ pub async fn token(site: &Site, named: Option<&str>, sat: u64) -> Result<(String
 async fn spent(site: &Site, mint: &Mint, token: &Withdrawal) -> Result<Option<u64>, String> {
     let tag = back_tag(&token.id);
     let mut recorded = mint.recorded(&tag).await?;
-    if recorded == Recorded::Pending && crate::orders::finish(site, mint).await {
+    if recorded == Recorded::Pending && crate::orders::finish(site, mint, &mut Done::default()).await {
         recorded = mint.recorded(&tag).await?;
     }
     let back = match recorded {
@@ -320,7 +375,7 @@ pub async fn take_back(site: &Site, id: &str) -> Result<u64, String> {
     // Not heard that it came back: the mint may have exchanged it all the
     // same. The wallet is let to finish, and the mint says whether the
     // token is spent: by this wallet, then, or by whoever had it.
-    crate::orders::finish(site, mint).await;
+    crate::orders::finish(site, mint, &mut Done::default()).await;
     match mint.inputs(ys).await {
         Ok(Inputs::Spent) => match spent(site, mint, &token).await? {
             Some(back) => Ok(back),
@@ -373,11 +428,20 @@ pub async fn quote(
 /// Pay what `payable` is for from the wallet at `mint`, as `kind`, to
 /// `to_whom`. The withdrawal's name, and what became of it.
 async fn pay(site: &Site, mint: &Mint, payable: &Payable, kind: &str, to_whom: &str) -> Result<(String, Left), String> {
-    let (before, _) = mint.balance().await?;
+    finish_exchanges(site, mint).await;
+    match kind {
+        // By itself, perhaps.
+        SWEEP => mint.glance_over().await,
+        _ => {
+            mint.look_over(LOOK_TIME).await;
+        }
+    }
+    let (holds, _) = mint.balance().await?;
+    let before = mint.all_held().await?;
     let most = payable.sat.saturating_add(payable.fee_most);
-    if most > before {
+    if most > holds {
         return Err(format!(
-            "the wallet holds {before} sat at {}, and this takes {} sat and up to {} more for the mint",
+            "the wallet holds {holds} sat at {}, and this takes {} sat and up to {} more for the mint",
             mint.name, payable.sat, payable.fee_most
         ));
     }
@@ -385,9 +449,10 @@ async fn pay(site: &Site, mint: &Mint, payable: &Payable, kind: &str, to_whom: &
         NewWithdrawal { mint: &mint.name, kind, sat: payable.sat, cost_most: most, to_whom, reference: &payable.quote };
     let id = stored(site.store.withdrawal_begin(&new, unix_now()))?;
     let wait = site.desk.as_ref().map_or(PAY_TIME, |desk| desk.sweeping.pay_time);
-    let left = mint.pay(&payable.quote, wait).await;
+    let mut done = Done::default();
+    let left = mint.pay(&payable.quote, wait, &mut done).await;
     // What left the wallet for it, as the wallet has it now.
-    let gone = gone(mint, before).await;
+    let gone = gone(mint, before, &done, &Done::default()).await;
     match &left {
         Left::Paid { sat, fee, .. } => {
             stored(site.store.withdrawal_end(&id, true, gone, unix_now()))?;
@@ -398,9 +463,11 @@ async fn pay(site: &Site, mint: &Mint, payable: &Payable, kind: &str, to_whom: &
             eprintln!("fips-exit-payd: withdrawal {id}: {} did not pay {} sat: {why}", mint.name, payable.sat);
         }
         // Under way: what is held back for it counts as gone, and what
-        // comes back of that when it ends is taken off again.
+        // comes back of that when it ends is taken off again. What was
+        // exchanged for it does not.
         Left::Pending => {
-            stored(site.store.withdrawal_cost(&id, gone.max(most)))?;
+            exchanged(site, mint, done);
+            stored(site.store.withdrawal_cost(&id, gone.saturating_sub(done.fee).max(most)))?;
             eprintln!(
                 "fips-exit-payd: withdrawal {id}: what became of {} sat that {} was to pay is not known yet",
                 payable.sat, mint.name
@@ -429,14 +496,20 @@ pub async fn pay_quoted(site: &Site, named: Option<&str>, quote: &str) -> Result
 /// much is still under way.
 pub async fn settle(site: &Site, mint: &Mint) -> usize {
     let (begun, out) = match (site.store.withdrawals_begun(&mint.name), site.store.tokens_out(Some(&mint.name))) {
-        (Ok(begun), Ok(out)) if !(begun.is_empty() && out.is_empty()) => (begun, out),
-        (Ok(_), Ok(_)) => return 0,
+        (Ok(begun), Ok(out)) => (begun, out),
         (Err(e), _) | (_, Err(e)) => {
             eprintln!("fips-exit-payd: the withdrawals could not be read: {e}");
             return 0;
         }
     };
+    let to_finish = mint.to_finish().await;
+    if begun.is_empty() && out.is_empty() && !mint.to_look_over() && !to_finish {
+        return 0;
+    }
     let _turn = mint.turn.lock().await;
+    if to_finish {
+        finish_exchanges(site, mint).await;
+    }
     let mut under_way = 0;
     // A token that was being taken back when that was last heard of: what
     // the wallet's record of it says now.
@@ -453,7 +526,7 @@ pub async fn settle(site: &Site, mint: &Mint) -> usize {
             // A token: made if the wallet keeps it. One the wallet was in
             // the middle of making is let to be finished first.
             let mut state = mint.token_state(reference).await;
-            if state == Ok(TokenState::Unfinished) && crate::orders::finish(site, mint).await {
+            if state == Ok(TokenState::Unfinished) && crate::orders::finish(site, mint, &mut Done::default()).await {
                 state = mint.token_state(reference).await;
             }
             match state {
@@ -507,6 +580,7 @@ pub async fn settle(site: &Site, mint: &Mint) -> usize {
             if done { "it left the wallet" } else { "it came to nothing" }
         );
     }
+    mint.glance_over().await;
     let _ = mint.balance().await;
     under_way
 }
@@ -695,9 +769,12 @@ mod tests {
         for _ in 0..2 {
             {
                 let _turn = mint.turn.lock().await;
-                assert!(crate::orders::finish(&w.site, mint).await, "the wallet puts itself right");
+                assert!(
+                    crate::orders::finish(&w.site, mint, &mut Done::default()).await,
+                    "the wallet puts itself right"
+                );
                 mint.count_again().await.unwrap();
-                assert!(crate::orders::finish(&w.site, mint).await);
+                assert!(crate::orders::finish(&w.site, mint, &mut Done::default()).await);
             }
             assert_eq!(w.holds().await, 1264, "what is out is not the wallet's again");
             let out = tokens(&w.site).await.unwrap();
@@ -722,7 +799,8 @@ mod tests {
         let mut id = String::new();
         let text = {
             let _turn = mint.turn.lock().await;
-            let made = mint.token_out(300, |name| {
+            let mut done = Done::default();
+            let made = mint.token_out(300, &mut done, |name| {
                 let new = NewWithdrawal {
                     mint: &w.mint,
                     kind: TOKEN,
@@ -825,20 +903,15 @@ mod tests {
     async fn a_token_whose_making_or_taking_back_is_interrupted() {
         let w = world(0, GIVE_UP).await;
         sold(&w).await;
-        // 300 of 1564: the wallet has no such proofs, and asks the mint to
-        // exchange some.
+        // The wallet has no such proofs, and asks the mint to exchange some.
+        no_odd_sum_at_hand(&w).await;
         w.proxy.lose_swap_answers();
-        let made = token(&w.site, None, 300).await;
+        let (_, _, made) = token(&w.site, None, 301).await.unwrap();
         w.proxy.pass();
-        assert_eq!(settle(&w.site, w.the_mint()).await, 0, "its end is known once the mint answers");
-        let out = tokens(&w.site).await.unwrap();
-        let written = withdrawals(&w).pop().unwrap();
-        match (&made, out.len()) {
-            (Ok(_), 1) => assert_eq!(written.state, "done"),
-            (Err(_), 1) => assert_eq!(written.state, "done", "made after all: {made:?}"),
-            (Err(_), 0) => assert_eq!((written.state.as_str(), w.holds().await), ("failed", 1564), "{made:?}"),
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(settle(&w.site, w.the_mint()).await, 0);
+        assert_eq!(tokens(&w.site).await.unwrap().len(), 1, "it asked the mint what it had made, and went on");
+        assert_eq!(w.holds().await, 1564 - 301);
+        assert!(w.still_good(&made).await);
         the_books_agree(&w).await;
         // Taken back, the answer lost: it is the wallet's again all the
         // same, and is written down so.
@@ -854,6 +927,215 @@ mod tests {
         let taken = withdrawals(&w).into_iter().find(|out| out.sat == 500).unwrap();
         assert_eq!((taken.state.as_str(), taken.cost_sat), ("back", 0));
         the_books_agree(&w).await;
+    }
+
+    /// What the wallet holds, in as few proofs as there can be: of 1564 sat
+    /// none is of 1 sat, and an odd sum is one it has to ask the mint to
+    /// exchange some for.
+    async fn no_odd_sum_at_hand(w: &World) {
+        w.the_mint().in_few_proofs().await;
+        assert!(!w.the_mint().proofs_held().await.contains(&1));
+    }
+
+    /// What an invoice takes that the wallet has no such sum at hand for.
+    async fn an_odd_payment(w: &World) -> Payable {
+        for sat in [300, 301] {
+            let invoice = fips_exit_test_mint::invoice(sat, Fate::Paid);
+            let (_, payable) = quote(&w.site, None, &invoice, None).await.unwrap();
+            if (payable.sat + payable.fee_most) % 2 == 1 {
+                return payable;
+            }
+        }
+        panic!("neither is odd with its fee");
+    }
+
+    /// All the wallet holds, in one token: good only if everything the
+    /// wallet counts is, as one spent proof has a token refused whole.
+    async fn all_it_holds_is_good(w: &World) {
+        let holds = w.holds().await;
+        let (_, _, all) = token(&w.site, None, holds).await.unwrap();
+        assert!(w.still_good(&all).await, "of {holds} sat, some is spent");
+        assert_eq!(w.holds().await, 0);
+    }
+
+    /// The same where the mint takes a fee for it.
+    async fn all_it_holds_can_be_redeemed(w: &World) {
+        let text = w.the_mint().all_as_a_token().await;
+        assert!(w.still_good(&text).await, "some of it is spent");
+    }
+
+    /// The mint exchanges proofs for a token, its answer is lost, and it is
+    /// away then: what it took is held back until it can be asked, and is
+    /// not counted beside what came for it. What is left can be spent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_exchanged_for_a_token_unheard_is_not_held_twice() {
+        let w = world(0, GIVE_UP).await;
+        sold(&w).await;
+        no_odd_sum_at_hand(&w).await;
+        w.proxy.lose_a_swap_answer_and_go_away();
+        token(&w.site, None, 301).await.unwrap_err();
+        let (holds, pending) = w.the_mint().balance().await.unwrap();
+        assert!(holds < 1564 && holds + pending == 1564, "it does not know what became of all of it, and says so");
+        // Neither is it missing: the wallet is not counted again for it.
+        w.site.desk.as_ref().unwrap().wallets.set_cap(1564);
+        crate::orders::found_again(&w.site, w.the_mint()).await;
+        assert!(w.the_mint().full(), "with what is held back it holds as much as it may");
+        w.site.desk.as_ref().unwrap().wallets.set_cap(0);
+        assert!(withdrawals(&w).is_empty(), "nothing was made, or begun");
+        w.proxy.pass();
+        assert_eq!(settle(&w.site, w.the_mint()).await, 0);
+        assert_eq!(w.holds().await, 1564);
+        the_books_agree(&w).await;
+        all_it_holds_is_good(&w).await;
+    }
+
+    /// What the mint took for an exchange that was cut off is written down
+    /// once it is known, whether it was for a token or a payment, and only
+    /// that: what a payment under way brings back is not lost with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_cut_off_exchange_cost_is_written_down() {
+        let w = world(400, GIVE_UP).await;
+        w.buy(BUYER, "big", &w.token(1580).await, None).await.unwrap();
+        w.the_mint().in_few_proofs().await;
+        let held = w.holds().await;
+        let ran_up = w.site.store.paid_out(&w.mint).unwrap();
+        // A payment whose end is not known, and one more thing after it.
+        let invoice = fips_exit_test_mint::invoice(100, Fate::Paid);
+        let (_, payable) = quote(&w.site, None, &invoice, None).await.unwrap();
+        w.proxy.lose_a_melt_answer_and_go_away();
+        let (paying, left) = pay_quoted(&w.site, None, &payable.quote).await.unwrap();
+        assert_eq!(left, Left::Pending);
+        let cost =
+            |id: &str| withdrawals(&w).iter().find(|w| w.id == id).map(|w| (w.state.clone(), w.cost_sat)).unwrap();
+        let (state, at_most) = cost(&paying);
+        assert_eq!(state, "begun");
+        w.proxy.lose_a_swap_answer_and_go_away();
+        w.the_mint().leave_an_exchange().await;
+        assert!(w.the_mint().held_back().await.unwrap() > 0);
+        w.proxy.pass();
+        assert_eq!(settle(&w.site, w.the_mint()).await, 0);
+        let (state, paid) = cost(&paying);
+        assert!(state == "done" && paid < at_most, "what came back is taken off: {paid} of {at_most}");
+        let lost: Vec<_> = withdrawals(&w).into_iter().filter(|w| w.kind == EXCHANGE).collect();
+        let [for_the_payment, lost] = &lost[..] else { panic!("two exchanges: {lost:?}") };
+        for lost in [for_the_payment, lost] {
+            assert!(lost.state == "failed" && (1..=8).contains(&lost.cost_sat), "{lost:?}");
+        }
+        assert_eq!(held - w.holds().await, w.site.store.paid_out(&w.mint).unwrap() - ran_up);
+        all_it_holds_can_be_redeemed(&w).await;
+    }
+
+    /// The same for what was exchanged to pay an invoice with: it is not
+    /// paid, and nothing is under way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_exchanged_for_a_payment_unheard_is_not_held_twice() {
+        let w = world(0, GIVE_UP).await;
+        sold(&w).await;
+        no_odd_sum_at_hand(&w).await;
+        let payable = an_odd_payment(&w).await;
+        w.proxy.lose_a_swap_answer_and_go_away();
+        let (_, left) = pay_quoted(&w.site, None, &payable.quote).await.unwrap();
+        assert!(matches!(left, Left::Not(_)), "{left:?}");
+        let tried = withdrawals(&w).pop().unwrap();
+        assert_eq!((tried.state.as_str(), tried.cost_sat), ("failed", 0));
+        // Asked for again, with the mint there: what was cut off is
+        // finished first, and the same quote is paid.
+        w.proxy.pass();
+        let payable = an_odd_payment(&w).await;
+        let (_, left) = pay_quoted(&w.site, None, &payable.quote).await.unwrap();
+        assert!(matches!(left, Left::Paid { .. }), "{left:?}");
+        the_books_agree(&w).await;
+        all_it_holds_is_good(&w).await;
+    }
+
+    /// An exchange the mint does not say the end of holds up nothing else:
+    /// what a buyer paid, and was not heard of, is taken in meanwhile. Nor
+    /// does counting the wallet again give out what it holds back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_exchange_keeps_no_buyer_waiting() {
+        let w = world(0, GIVE_UP).await;
+        sold(&w).await;
+        no_odd_sum_at_hand(&w).await;
+        let paid = w.token(64).await;
+        w.proxy.lose_a_swap_answer_and_go_away();
+        assert!(w.buy(BUYER, "small", &paid, None).await.is_err());
+        w.proxy.refuse_swaps();
+        w.the_mint().leave_an_exchange().await;
+        let back = w.the_mint().held_back().await.unwrap();
+        assert!(back > 0);
+        w.the_mint().look_over(LOOK_TIME).await;
+        assert_eq!(crate::orders::round(&w.site).await, 0, "the buyer's order is decided");
+        assert!(w.the_mint().looked_over(), "what a buyer asks has the mint asked about no coins of the wallet's");
+        assert_eq!(w.the_mint().held_back().await, Ok(back));
+        w.the_mint().count_again().await.unwrap();
+        assert_eq!((w.holds().await, w.the_mint().held_back().await), (1564 + 64 - back, Ok(back)));
+        w.proxy.pass();
+        assert_eq!(settle(&w.site, w.the_mint()).await, 0);
+        assert_eq!(w.holds().await, 1564 + 64);
+        the_books_agree(&w).await;
+        all_it_holds_is_good(&w).await;
+    }
+
+    /// An exchange the mint was never asked for, as the way there broke:
+    /// what was to be exchanged is there to spend once the mint is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_exchange_that_never_came_to_the_mint_holds_nothing_up() {
+        let w = world(0, GIVE_UP).await;
+        sold(&w).await;
+        no_odd_sum_at_hand(&w).await;
+        w.proxy.refuse_swaps();
+        token(&w.site, None, 301).await.unwrap_err();
+        let payable = an_odd_payment(&w).await;
+        let (_, left) = pay_quoted(&w.site, None, &payable.quote).await.unwrap();
+        assert!(matches!(left, Left::Not(_)), "{left:?}");
+        w.proxy.pass();
+        let (_, _, text) = token(&w.site, None, 301).await.unwrap();
+        assert!(w.still_good(&text).await);
+        assert_eq!(w.holds().await, 1564 - 301);
+        assert_eq!(w.the_mint().held_back().await, Ok(0));
+        all_it_holds_is_good(&w).await;
+    }
+
+    /// Whatever the sum, and whether or not the mint takes a fee: a token
+    /// is worth what was asked, an invoice is paid, and what either cost is
+    /// what left the wallet.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn any_sum_is_made_of_what_is_held() {
+        for (fee_ppk, sat) in [(0, 1), (0, 777), (400, 1), (400, 255), (400, 777), (2000, 64), (2000, 511)] {
+            let w = world(fee_ppk, GIVE_UP).await;
+            w.buy(BUYER, "big", &w.token(1500 + fee_ppk / 20).await, None).await.unwrap();
+            w.the_mint().in_few_proofs().await;
+            let held = w.holds().await;
+            let (_, cost, text) = token(&w.site, None, sat).await.unwrap();
+            assert_eq!(w.holds().await, held - cost, "{sat} at {fee_ppk}");
+            assert!(w.still_good(&text).await, "{sat} at {fee_ppk}");
+            let held = held - cost;
+            let invoice = fips_exit_test_mint::invoice(sat / 2 + 1, Fate::Paid);
+            let (_, payable) = quote(&w.site, None, &invoice, None).await.unwrap();
+            let (id, left) = pay_quoted(&w.site, None, &payable.quote).await.unwrap();
+            assert!(matches!(left, Left::Paid { .. }), "{sat} at {fee_ppk}: {left:?}");
+            let paid = withdrawals(&w).into_iter().find(|paid| paid.id == id).unwrap();
+            assert_eq!(w.holds().await, held - paid.cost_sat, "{sat} at {fee_ppk}");
+        }
+    }
+
+    /// A wallet that counts proofs as its own which are spent, as an older
+    /// service left it: they are struck off once the service has started.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_an_older_service_held_twice_is_struck_off_at_the_start() {
+        let w = world(0, GIVE_UP).await;
+        sold(&w).await;
+        let (_, _, text) = token(&w.site, None, 500).await.unwrap();
+        let ys = withdrawals(&w).pop().unwrap().ys.unwrap();
+        w.the_mint().count_as_own(&ys).await;
+        assert!(w.still_good(&text).await);
+        assert_eq!(w.holds().await, 1564, "nothing is held that is spent: nothing is tested");
+        let wallets = crate::wallet::Wallets::open(&w.dir, std::slice::from_ref(&w.mint)).await.unwrap();
+        wallets.mints[0].reach().await.unwrap();
+        settle(&w.site, &wallets.mints[0]).await;
+        assert_eq!((w.holds().await, wallets.mints[0].looked_over()), (1064, true));
+        the_books_agree(&w).await;
+        all_it_holds_is_good(&w).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

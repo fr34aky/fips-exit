@@ -446,6 +446,8 @@ const LOSE_ANSWER: u8 = 1;
 const REFUSE: u8 = 2;
 const LOSE_ANSWER_AND_GO: u8 = 3;
 const AWAY: u8 = 4;
+const BARE_ERROR: u8 = 5;
+const WRONG_ANSWER: u8 = 6;
 
 /// A way to a mint on which what is asked or answered can be lost: for
 /// tests of what a wallet's owner does when it cannot know whether the mint
@@ -501,6 +503,20 @@ impl Proxy {
     pub fn lose_swap_answers(&self) {
         *self.about.lock().unwrap() = SWAP;
         self.swaps.store(LOSE_ANSWER, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Pass a swap on to the mint, and answer in its place that it took too
+    /// long: as what stands before a mint may.
+    pub fn answer_swaps_with_an_error(&self) {
+        *self.about.lock().unwrap() = SWAP;
+        self.swaps.store(BARE_ERROR, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Do not pass a swap on, and answer in the mint's place with what is
+    /// worth nothing: signatures for other amounts than it was asked for.
+    pub fn answer_swaps_wrongly(&self) {
+        *self.about.lock().unwrap() = SWAP;
+        self.swaps.store(WRONG_ANSWER, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Do not pass a swap on at all.
@@ -565,6 +581,11 @@ async fn relay(
     if mode == REFUSE || mode == AWAY {
         return;
     }
+    if mode == WRONG_ANSWER {
+        let _ = client.write_all(&wrong_answer(&request[head_end..])).await;
+        let _ = client.shutdown().await;
+        return;
+    }
     // One request for a connection, on both sides.
     let mut lines: Vec<&str> =
         head.trim_end().lines().filter(|line| !line.to_ascii_lowercase().starts_with("connection:")).collect();
@@ -583,8 +604,25 @@ async fn relay(
     if mode == LOSE_ANSWER || mode == LOSE_ANSWER_AND_GO {
         return;
     }
+    if mode == BARE_ERROR {
+        answer = b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    }
     let _ = client.write_all(&answer).await;
     let _ = client.shutdown().await;
+}
+
+/// As many signatures as the swap in `body` asks for, each for twice what it
+/// was asked for.
+fn wrong_answer(body: &[u8]) -> Vec<u8> {
+    let asked: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let sign = |output: &serde_json::Value| {
+        let twice = output["amount"].as_u64().unwrap_or(1) * 2;
+        serde_json::json!({ "amount": twice, "id": output["id"], "C_": output["B_"] })
+    };
+    let signatures: Vec<_> = asked["outputs"].as_array().into_iter().flatten().map(sign).collect();
+    let body = serde_json::json!({ "signatures": signatures }).to_string();
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+    format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).into_bytes()
 }
 
 /// A [`Proxy`] in front of the mint at `mint` (as [`start`] gave it).

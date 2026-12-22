@@ -163,6 +163,13 @@ for a stranger's list that names such an exit. `fips-exit-pay operator` is teste
 stand-in relays that keep what they are sent: a new list dated after the
 newest, and a signed one sent only where it holds, is in its form and is
 the newest.
+`payd/coins` picks and exchanges what leaves a wallet, and is tested on a
+way to that mint that breaks: the answer to an exchange lost, with the mint
+there or away after it, an error from something in front of the mint in
+place of the answer, a request that never arrived, and proofs somebody
+else had spent. After each, nothing the wallet counts may be spent, and
+nothing may be held back; and a token that is out stays out when the wallet
+is found again from its seed.
 `payd/channel` is what the two ends of a payment channel compute alike, by
 one revision of the draft ([`docs/paid-exit.md`](paid-exit.md), *Channels*): it is tested
 by the draft's own vectors, to the hash of what a closing swap's signatures

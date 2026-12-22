@@ -2,10 +2,11 @@
 # brings dependencies, and fips-exitd at the top of the repository keeps its
 # one. It holds the crate both sides of the exit share (proto), the payment
 # service (payd), a client's command line (client), what the two ends of a
-# payment channel compute alike (channel), and a mint for the tests.
+# payment channel compute alike (channel), the coins for what leaves a wallet
+# (coins), and a mint for the tests.
 [workspace]
 resolver = "3"
-members = ["proto", "payd", "client", "channel", "test-mint"]
+members = ["proto", "payd", "client", "channel", "coins", "test-mint"]
 
 [workspace.package]
 edition = "2024"

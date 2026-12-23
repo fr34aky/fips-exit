@@ -117,17 +117,16 @@ impl Site {
         }
         let mut ways = vec![CASHU.to_string()];
         // A token pays at once. An invoice or an address can be paid long
-        // after it is given, and a channel lives two hours at the least:
-        // either could end past the carrier's end.
-        if self.room().is_some() {
-            return ways;
+        // after it is given: past the carrier's end, where it has one.
+        if self.room().is_none() {
+            if desk.wallets.invoicing() {
+                ways.push(BOLT11.to_string());
+            }
+            if desk.wallets.chaining() {
+                ways.push(ONCHAIN.to_string());
+            }
         }
-        if desk.wallets.invoicing() {
-            ways.push(BOLT11.to_string());
-        }
-        if desk.wallets.chaining() {
-            ways.push(ONCHAIN.to_string());
-        }
+        // Under a room too, while one can end in it.
         #[cfg(feature = "channels")]
         if crate::channels::terms(self).is_some() {
             ways.push("channel".to_string());

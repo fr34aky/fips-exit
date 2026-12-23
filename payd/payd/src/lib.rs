@@ -156,6 +156,15 @@ impl Service {
         http::accept(&self.server, listener, admit).await;
     }
 
+    /// Take every payment channel to the mint before the service is dropped,
+    /// for at most `within`, and 5 seconds more for what is on its way into
+    /// the wallet then ([`channels::close_all`]): what is not closed
+    /// before it expires is its payer's again. How many are left.
+    #[cfg(feature = "channels")]
+    pub async fn close_channels(&self, within: std::time::Duration) -> Result<usize, String> {
+        channels::close_all(&self.site, within).await
+    }
+
     /// The answer to one of the operator's commands, as the operator's
     /// socket gives it: its lines, the last beginning `ok` or `err`.
     pub async fn command(&self, line: &str) -> String {

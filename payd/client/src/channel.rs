@@ -251,18 +251,33 @@ impl Run {
             return Err(failed("the exit names no length of life a channel could have".into()));
         }
         let life = match self.asked.value("--hours").and_then(|hours| hours.parse::<u64>().ok()) {
-            Some(hours) => match hours.checked_mul(3600).filter(|life| (from..=to).contains(life)) {
-                Some(life) => life,
-                None => {
+            // At the most: less where the exit takes no more.
+            Some(hours) => match hours.saturating_mul(3600).min(to) {
+                life if life >= from => life,
+                _ => {
                     return Err(failed(format!(
-                        "the exit takes channels that last {} to {} hours",
-                        from.div_ceil(3600),
-                        to / 3600
+                        "the exit takes no channel that lasts less than {} minutes: --hours {} or more",
+                        from.div_ceil(60),
+                        from.div_ceil(3600)
                     )));
                 }
             },
             None => (HOURS * 3600).clamp(from, to),
         };
+        // A package that outlasts the exit's time is not paid into there:
+        // known before anything is locked.
+        if let (Some(key), Some(ends)) = (&add, offer["until"].as_u64()) {
+            let answer = ask(&self.exit, "POST", "/v1/package", Some(&json!({ "key": key })), QUESTION)?;
+            if answer.status != 200 {
+                return Err(failed(refusal(&answer)));
+            }
+            if answer.body["until"].as_u64().is_none_or(|until| until == 0 || until > ends) {
+                return Err(failed(format!(
+                    "the exit serves until {}, and the package to add to ends later: no channel pays into it",
+                    date(ends)
+                )));
+            }
+        }
         let wished = self.asked.value("--sat").and_then(|sat| sat.parse::<u64>().ok()).unwrap_or(u64::MAX);
         let most = offer["capacity_most"].as_u64().unwrap_or(0).min(wished);
         if most == 0 {
@@ -582,11 +597,28 @@ impl Run {
             Ok(Ok(view)) if view["balance"].as_u64() != Some(record.balance) => {
                 Err(Stop::Waiting(format!("the exit has the channel at another balance than was sent. {kept}")))
             }
-            Ok(Ok(view)) => Ok(view),
+            Ok(Ok(view)) => {
+                // Not kept: only another run's refusal could mistake it.
+                let _ = self.kept.channel_paid(&self.exit.npub, &record.id(), record.balance);
+                Ok(view)
+            }
             Ok(Err(answer)) if answer.body["code"] == "closed" => Err(Stop::Failed(self.closed_said())),
             // Paused, or its daemon down: not now, and not never.
             Ok(Err(answer)) if answer.body["code"] == "exit-down" => {
                 Err(Stop::Waiting(format!("{}. {kept}", refusal(&answer))))
+            }
+            // More than the exit still carries, one that serves for a while:
+            // not paid, and not sent again. The next payment goes on from
+            // what the exit has.
+            Ok(Err(answer)) if answer.body["code"] == "no-room" => {
+                let theirs = answer.body["balance"].as_u64().unwrap_or(record.balance);
+                self.kept.channel_refused(&self.exit.npub, &record.id(), theirs).map_err(Stop::Failed)?;
+                Err(Stop::Failed(format!(
+                    "{}\nWhat was signed cannot be taken back: an exit that is not honest could still close the \
+                     channel at {} sat",
+                    refusal(&answer),
+                    record.balance
+                )))
             }
             Ok(Err(answer)) => Err(Stop::Failed(refusal(&answer))),
             Err(Stop::Waiting(why)) => Err(Stop::Waiting(format!("{why}. {kept}"))),
@@ -633,9 +665,12 @@ impl Run {
             let state = text(view, "state", 12);
             say!(around, "channel {}… at {}: {state}", short(&record.id()), plain(&record.params.mint, 200));
             let theirs = view["balance"].as_u64().unwrap_or(0);
-            let ours = match record.balance == theirs {
+            // The most that ever was, one that the exit refused too: it could
+            // close the channel at that.
+            let signed = record.signed.iter().copied().fold(record.balance, u64::max);
+            let ours = match signed == theirs {
                 true => String::new(),
-                false => format!(" ({} signed over here)", record.balance),
+                false => format!(" ({signed} signed over here)"),
             };
             say!(
                 around,
@@ -754,7 +789,7 @@ impl Run {
         let ahead = megabytes.saturating_mul(1_000_000);
         let price = self.terms_of()?["price_msat_per_gb"].as_u64().filter(|price| *price > 0);
         let price = price.ok_or_else(|| Stop::Failed("the exit names no price".into()))?;
-        let (mut silent, mut said_paused) = (0, false);
+        let (mut silent, mut said_paused, mut said_full) = (0, false, false);
         loop {
             // Read again each time: another run may have paid meanwhile.
             let mut record = self.channel_open_here()?;
@@ -783,6 +818,23 @@ impl Run {
                             note!(around, "fips-exit-pay: the channel is used up: it pays for no more than is left");
                             return Ok(DONE);
                         }
+                        // An exit that serves for a while says how far it
+                        // can be paid: no more than that. Not for good:
+                        // another's order that lapses makes room again. It
+                        // is waited for till the exit closes the channel.
+                        let most = view["balance_most"].as_u64().unwrap_or(u64::MAX);
+                        let room = room.min(most.saturating_sub(record.balance));
+                        if room == 0 {
+                            if !said_full {
+                                note!(
+                                    around,
+                                    "fips-exit-pay: the exit has no room for more just now: paid once it has"
+                                );
+                            }
+                            said_full = true;
+                            std::thread::sleep(self.pace(around, PACE));
+                            continue;
+                        }
                         // What brings it to twice that: bytes at the exit's
                         // price, a sat at the least.
                         let wanted = u128::from(ahead.saturating_mul(2).saturating_sub(left)) * u128::from(price);
@@ -796,8 +848,15 @@ impl Run {
                                 std::thread::sleep(self.pace(around, PACE));
                                 continue;
                             }
+                            // The room went down since it was looked at: it
+                            // is looked at again, and less is paid.
+                            Err(Stop::Failed(_)) if self.channel_open_here()?.balance < record.balance => {
+                                std::thread::sleep(self.pace(around, PACE));
+                                continue;
+                            }
                             paid => paid?,
                         };
+                        said_full = false;
                         match self.json() {
                             true => self.line(around, &paid),
                             false => say!(

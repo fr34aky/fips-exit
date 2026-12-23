@@ -364,8 +364,26 @@ bytes it may still carry; the daemon's has none. Under a room:
 - **Nothing ends past the room**, however late it is decided: a package
   whose order is settled late (its mint slow), or whose address is paid
   into late, ends with the room.
-- **A token alone pays.** No invoice, no address and no channel is
-  offered: each could be paid into after the carrier stops.
+- **No invoice and no address.** Each could be paid into after the
+  carrier stops: a token pays, or a channel.
+- **A channel ends by the room's end.** One is offered while it can have
+  its two hours before then, with 20 minutes for its payer to choose
+  within: the terms' `life_most` is what is left of the room, less 5
+  minutes, and `capacity_most` no more than the bytes not owed yet cost.
+  One that would expire after the room's end is refused, and so is one
+  that is to pay into a package that ends later (`until`, in the channel's
+  terms, says when the room ends). The channel's view says
+  up to where it can be paid now (`balance_most`); a payment past that is
+  refused with `no-room`, the balance as it was, and the client's next
+  payment goes on from there. A channel is taken to the mint half an hour
+  before it expires at the latest, as any, so before the room's end.
+- **Where the carrier stops sooner**, the app has them all closed first,
+  while the mints can be reached: from `Service::close_channels` on, no
+  channel is opened and no payment on one taken, and it says how many that
+  were paid into are not in the wallet when its time is over (what is on
+  its way into the wallet then has 5 seconds more). Those are
+  tried again by the next run, until a day past their expiry; from the
+  expiry on their payer can take everything back.
 - **A pause gives back no time past the room's end**: what it took past
   it is lost to the buyer, as with any exit that stops.
 

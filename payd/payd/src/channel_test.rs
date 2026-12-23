@@ -291,7 +291,8 @@ async fn sweep(mint: &Mint, material: &Material) -> Result<bool, String> {
 
 /// Make the test at `mint`. What the mint did wrong, if anything: an error
 /// is a test that could not be made, and says nothing of the mint.
-async fn make(site: &Site, mint: &Mint, version: &str, lives: (u64, u64)) -> Result<Vec<String>, String> {
+async fn make(site: &Site, desk: &Desk, mint: &Mint, version: &str) -> Result<Vec<String>, String> {
+    let lives = desk.channels.test_lives;
     let stored = |e: store::Refused| e.to_string();
     let keyset = mint.channel_keyset(None).await?;
     let nonce = crate::store::hex(&crate::store::random(16).map_err(|e| e.to_string())?);
@@ -336,6 +337,7 @@ async fn make(site: &Site, mint: &Mint, version: &str, lives: (u64, u64)) -> Res
     };
     let funding = {
         let _turn = mint.turn.lock().await;
+        let _taking = desk.channels.takes().ok_or("the service stops")?;
         // The name the wallet keeps the token by is written down before
         // the token is made: with it the token is found again, whatever
         // happens between its making and the next line here.
@@ -456,13 +458,29 @@ async fn make(site: &Site, mint: &Mint, version: &str, lives: (u64, u64)) -> Res
 
 /// Test `mint`, write down what was found, and take home what the test
 /// locked as far as that can be done now.
+///
+/// Cut off where the service is to stop: what it locked is written down,
+/// and taken home by the next run.
 async fn run(site: Arc<Site>, desk: Arc<Desk>, mint: Arc<Mint>) {
+    tokio::select! {
+        biased;
+        () = desk.channels.stops() => said(&mint, "cut off, as the service stops: made again by the next run"),
+        () = tested(&site, &desk, &mint) => {}
+    }
+    desk.channels.tested_now(&mint.name);
+}
+
+async fn tested(site: &Arc<Site>, desk: &Arc<Desk>, mint: &Arc<Mint>) {
     let version = mint.version();
     said(
-        &mint,
+        mint,
         "begun: two channels of a few sat with itself, one closed and one left to expire (two to three minutes)",
     );
-    let found = make(&site, &mint, &version, desk.channels.test_lives).await;
+    let found = make(site, desk, mint, &version).await;
+    if found.is_err() && desk.channels.ends() {
+        // Not made, as the service stops: nothing is said of the mint.
+        return;
+    }
     let before = site.store.channel_test(&mint.name).ok().flatten();
     let material = before.as_ref().and_then(|test| test.material.clone());
     let (state, words) = match &found {
@@ -481,17 +499,19 @@ async fn run(site: Arc<Site>, desk: Arc<Desk>, mint: Arc<Mint>) {
         material,
     };
     if let Err(e) = site.store.channel_test_put(&test) {
-        said(&mint, &format!("what was found could not be written down: {e}"));
+        said(mint, &format!("what was found could not be written down: {e}"));
     }
     match state {
         PASSED => {
             desk.channels.passed(&mint.name, &version);
-            said(&mint, &format!("passed, for {version:?}: channels are taken at this mint"));
+            said(mint, &format!("passed, for {version:?}: channels are taken at this mint"));
         }
-        _ => said(&mint, &format!("NOT PASSED: {words}. No channel is taken at this mint")),
+        _ => said(mint, &format!("NOT PASSED: {words}. No channel is taken at this mint")),
     }
+    // Taken home beside what comes next: what that is cut off at is waited
+    // for by itself.
     desk.channels.tested_now(&mint.name);
-    home(&site, &desk, &mint).await;
+    home(site, desk, mint).await;
 }
 
 /// Take home what a test at `mint` left locked, if anything, and forget
@@ -500,7 +520,10 @@ pub(crate) async fn home(site: &Site, desk: &Desk, mint: &Mint) {
     let Ok(Some(test)) = site.store.channel_test(&mint.name) else { return };
     let Some(material) = test.material.as_deref() else { return };
     let all_home = match Material::read(material) {
-        Some(material) => sweep(mint, &material).await,
+        Some(material) => {
+            let Some(_taking) = desk.channels.takes() else { return };
+            sweep(mint, &material).await
+        }
         None => Ok(true),
     };
     match all_home {

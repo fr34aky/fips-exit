@@ -11,6 +11,8 @@ use std::net::Ipv6Addr;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::carrier::Room;
+
 use super::{BlindedToken, MAX_BYTES, Package, Refused, Store, as_i64, as_u64, hex, key_hash, random};
 
 /// A payment channel as it is kept.
@@ -130,6 +132,24 @@ pub struct ChannelTest {
     pub said: String,
     /// While it runs: what is needed to take back what it locked.
     pub material: Option<String>,
+}
+
+/// What `sat` buy at `price` (msat a GB), in bytes.
+fn bought(sat: u64, price: u64) -> u64 {
+    let bytes = u128::from(sat) * 1_000_000_000_000 / u128::from(price.max(1));
+    u64::try_from(bytes).unwrap_or(u64::MAX).min(MAX_BYTES)
+}
+
+/// The most sat that buy no more than `bytes` at `price`.
+pub fn sat_for(bytes: u64, price: u64) -> u64 {
+    let sat = ((u128::from(bytes) + 1) * u128::from(price.max(1))).div_ceil(1_000_000_000_000) - 1;
+    u64::try_from(sat).unwrap_or(u64::MAX)
+}
+
+/// When `package` ends once a channel that expires at `expiry` paid into
+/// it: one without an end keeps none.
+fn until_paid(package: &Package, expiry: u64) -> u64 {
+    if package.until == 0 { 0 } else { package.until.max(expiry) }
 }
 
 impl Store {
@@ -304,6 +324,18 @@ impl Store {
         )? > 0)
     }
 
+    /// Forget channel `id`, whose first payment was refused as it was
+    /// opened: it has nothing signed to close it with, and its payer is
+    /// told that nothing was opened.
+    pub fn channel_not_opened(&self, id: &str) -> Result<(), Refused> {
+        self.db().execute(
+            "DELETE FROM channels
+             WHERE id = ?1 AND state = 'open' AND balance = 0 AND signature IS NULL AND package IS NULL",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     /// Forget channel `id`, which was being funded and was not: nothing
     /// is locked.
     pub fn channel_unfunded(&self, id: &str) -> Result<(), Refused> {
@@ -342,6 +374,7 @@ impl Store {
     /// is taken back. With the tokens `tokens` it asked for, kept with it:
     /// refused, and nothing taken, where they no longer begin where its
     /// tokens so far end.
+    #[allow(clippy::too_many_arguments)]
     pub fn channel_pay(
         &self,
         id: &str,
@@ -349,6 +382,7 @@ impl Store {
         signature: &str,
         price_msat_per_gb: u64,
         tokens: Option<&ChannelBatch<'_>>,
+        room: Option<Room>,
         now: u64,
     ) -> Result<Option<ChannelPaid>, Refused> {
         let mut db = self.db();
@@ -362,20 +396,19 @@ impl Store {
         }
         // Of the whole balance, less what the balance before bought at this
         // price: so that steps add up to what the whole buys, to the byte.
-        let bought = |sat: u64| -> u64 {
-            let bytes = u128::from(sat) * 1_000_000_000_000 / u128::from(price_msat_per_gb.max(1));
-            u64::try_from(bytes).unwrap_or(u64::MAX).min(MAX_BYTES)
-        };
-        let bytes = bought(balance) - bought(channel.balance);
-        let before = match channel.package.as_ref().or(channel.target.as_ref()) {
-            Some(package) => Store::package_in(&tx, package)?.filter(|package| !package.revoked),
-            None => None,
-        };
+        let bytes = bought(balance, price_msat_per_gb) - bought(channel.balance, price_msat_per_gb);
+        let before = Store::channel_package_in(&tx, &channel)?;
+        // Under a room, no more is sold than is carried.
+        if let Some(room) = room
+            && balance > Store::channel_most_in(&tx, &channel, before.as_ref(), room, price_msat_per_gb, now)?
+        {
+            return Err(Refused::NoRoom);
+        }
         let (package, key) = match before {
             Some(package) => {
                 let granted = package.granted.saturating_add(bytes).min(MAX_BYTES);
                 // One without an end keeps none.
-                let until = if package.until == 0 { 0 } else { package.until.max(channel.expiry) };
+                let until = until_paid(&package, channel.expiry);
                 tx.execute(
                     "UPDATE packages SET granted = ?2, until = ?3 WHERE id = ?1",
                     params![package.id, as_i64(granted), as_i64(until)],
@@ -411,6 +444,57 @@ impl Store {
         let package = Store::package_in(&tx, &package)?.ok_or(Refused::NoPackage)?;
         tx.commit()?;
         Ok(Some(ChannelPaid { sat: balance - channel.balance, channel: after, package, key, bytes }))
+    }
+
+    /// The package channel `channel` pays into, if there is one yet.
+    fn channel_package_in(db: &Connection, channel: &Channel) -> rusqlite::Result<Option<Package>> {
+        Ok(match channel.package.as_ref().or(channel.target.as_ref()) {
+            Some(package) => Store::package_in(db, package)?.filter(|package| !package.revoked),
+            None => None,
+        })
+    }
+
+    /// The highest balance `channel` may be paid up to under `room` at
+    /// `now`: what it buys fits with all that is owed, and with what is
+    /// left of a package `before` that it brings back; and that package
+    /// ends by the room's end. Its balance now, where nothing more fits.
+    fn channel_most_in(
+        db: &Connection,
+        channel: &Channel,
+        before: Option<&Package>,
+        room: Room,
+        price: u64,
+        now: u64,
+    ) -> rusqlite::Result<u64> {
+        let until = before.map_or(channel.expiry, |package| until_paid(package, channel.expiry));
+        let back = before.filter(|package| package.over(now)).map_or(0, Package::left);
+        let owed = Store::owed_in(db, now)?.saturating_add(back);
+        if !room.fits(owed, 0, until) {
+            return Ok(channel.balance);
+        }
+        let bytes = bought(channel.balance, price).saturating_add(room.bytes - owed);
+        Ok(sat_for(bytes, price).clamp(channel.balance, channel.capacity.max(channel.balance)))
+    }
+
+    /// The same, of channel `id`.
+    pub fn channel_most(&self, channel: &Channel, room: Room, price: u64, now: u64) -> Result<u64, Refused> {
+        let db = self.db();
+        let before = Store::channel_package_in(&db, channel)?;
+        Ok(Store::channel_most_in(&db, channel, before.as_ref(), room, price, now)?)
+    }
+
+    /// The channel of `buyer` with these parameters, as they are kept: one
+    /// whose opening is sent again is found by them before anything else.
+    pub fn channel_with(&self, buyer: Ipv6Addr, params: &str) -> Result<Option<Channel>, Refused> {
+        let found =
+            Store::channels_where(&self.db(), "WHERE buyer = ?1 AND params = ?2", &[&buyer.to_string(), &params])?;
+        Ok(found.into_iter().next())
+    }
+
+    /// Every open channel that paid something is to be closed now, the exit
+    /// being about to stop. How many were not to be before.
+    pub fn channels_ask(&self) -> Result<usize, Refused> {
+        Ok(self.db().execute("UPDATE channels SET asked = 1 WHERE state = 'open' AND asked = 0 AND balance > 0", [])?)
     }
 
     /// The payer of channel `id` asks for it to be closed. Whether that

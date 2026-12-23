@@ -711,6 +711,7 @@ impl Kept {
                     let from = signed.len().saturating_sub(SIGNED);
                     record["signed"] = json!(signed.split_off(from));
                     record["balance"] = json!(before["balance"].as_u64().max(record["balance"].as_u64()));
+                    record["paid"] = before["paid"].clone();
                 }
                 Some(_) => {
                     other = true;
@@ -755,6 +756,33 @@ impl Kept {
             true => Ok(()),
             false => Err("the channel is not the one kept for this exit".into()),
         }
+    }
+
+    /// The exit has the channel `id` at `balance`, as it answered: no
+    /// refusal of another run's payment brings it back below that.
+    pub fn channel_paid(&self, npub: &str, id: &str, balance: u64) -> Result<(), String> {
+        self.change(npub, |kept| {
+            if let Some(record) = kept.get_mut("channel").filter(|record| record["channel"] == id) {
+                for of in ["paid", "balance"] {
+                    record[of] = json!(record[of].as_u64().unwrap_or(0).max(balance));
+                }
+            }
+        })?;
+        Ok(())
+    }
+
+    /// The exit refused what was signed over last and has the channel `id`
+    /// at `balance`: that is what the next payment goes on from, or what
+    /// another run has paid since. What was signed is still among the
+    /// balances it may be closed at.
+    pub fn channel_refused(&self, npub: &str, id: &str, balance: u64) -> Result<(), String> {
+        self.change(npub, |kept| {
+            if let Some(record) = kept.get_mut("channel").filter(|record| record["channel"] == id) {
+                let theirs = balance.max(record["paid"].as_u64().unwrap_or(0));
+                record["balance"] = json!(record["balance"].as_u64().unwrap_or(0).min(theirs));
+            }
+        })?;
+        Ok(())
     }
 
     /// The channel `id` at `npub` is over: it is under way no more, and
@@ -1305,6 +1333,16 @@ mod tests {
         kept.keep_channel("npub1x", &record("aa", 5, &[0, 5, 7])).unwrap();
         let now = kept.channel("npub1x").unwrap();
         assert_eq!((&now["balance"], &now["signed"]), (&json!(9), &json!([0, 5, 9, 7])));
+        // A payment refused: on from what the exit has, or from what it
+        // took of another run since.
+        kept.channel_refused("npub1x", "aa", 5).unwrap();
+        assert_eq!(kept.channel("npub1x").unwrap()["balance"], 5);
+        kept.channel_paid("npub1x", "aa", 7).unwrap();
+        kept.channel_signed("npub1x", "aa", 9).unwrap();
+        kept.keep_channel("npub1x", &record("aa", 0, &[0])).unwrap();
+        kept.channel_refused("npub1x", "aa", 5).unwrap();
+        assert_eq!(kept.channel("npub1x").unwrap()["balance"], 7);
+        kept.channel_signed("npub1x", "aa", 9).unwrap();
         // Another channel is not written over it.
         assert!(kept.keep_channel("npub1x", &record("bb", 0, &[0])).unwrap_err().contains("another channel"));
         assert_eq!(kept.channel("npub1x").unwrap()["channel"], "aa");

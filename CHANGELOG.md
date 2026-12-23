@@ -127,6 +127,13 @@ left. After a start with the seed alone, such proofs are looked for too: a
 few hundred outputs each minute, once the mint is reached and tokens of it
 are taken.
 
+Payment channels at an exit that serves for a while (a phone's session,
+`Carrier::room`), in a build that takes them: offered while one can live
+its two hours before the end, ending by it, and paid into up to the bytes
+the exit may still carry. `Service::close_channels` takes them all to the
+mint before such an exit stops
+([Paid exits](docs/paid-exit.md), *As a library*).
+
 ## [0.18.0] - 2026-12-21
 
 How busy an exit is, among its own figures: phase 4d of the [reputation of

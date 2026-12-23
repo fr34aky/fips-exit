@@ -385,16 +385,18 @@ pub(crate) async fn of_the_site(site: &Site, line: &str) -> Option<String> {
                 if mints.iter().any(|mint| mint.takes_onchain(None).is_some()) {
                     methods.push("onchain");
                 }
-                // A channel, where a mint named for them was found to do
-                // what a channel rests on: not before.
-                #[cfg(feature = "channels")]
-                if let Some(desk) = &site.desk
-                    && mints
-                        .iter()
-                        .any(|mint| site.config.channel_mints.contains(&mint.name) && desk.channels.is_tested(mint))
-                {
-                    methods.push("channel");
-                }
+            }
+            // A channel, where a mint named for them was found to do what a
+            // channel rests on, not before; and under a room, while one
+            // can end in it.
+            #[cfg(feature = "channels")]
+            if let Some(desk) = &site.desk
+                && mints
+                    .iter()
+                    .any(|mint| site.config.channel_mints.contains(&mint.name) && desk.channels.is_tested(mint))
+                && crate::channels::most_now(site, unix_now()).is_some()
+            {
+                methods.push("channel");
             }
             // What is offered now: under a room, what fits in it.
             let offered = site.offered(unix_now());

@@ -227,7 +227,7 @@ async fn a_channel_is_given_tokens_as_it_pays_and_at_its_close() {
     // not taken at all.
     let price = w.site.config.price_msat_per_gb;
     let moved = store::ChannelBatch { from: 150, to: 250, tokens: &[] };
-    let taken = w.site.store.channel_pay(&payer.id(), 260, &payer.signs(260), price, Some(&moved), unix_now());
+    let taken = w.site.store.channel_pay(&payer.id(), 260, &payer.signs(260), price, Some(&moved), None, unix_now());
     assert_eq!(taken.err(), Some(Refused::TokensMoved));
     assert_eq!(kept(&w, &payer).balance, 250);
     payer.pays(&w, 300).await.unwrap();
@@ -1025,4 +1025,139 @@ async fn a_channel_paid_meanwhile_is_not_ended_as_empty() {
     other.opens(&w, 0).await.unwrap();
     // Signed at nothing, and nobody asked: it ends.
     assert!(w.site.store.channel_end_empty(&other.id(), unix_now()).unwrap());
+}
+
+/// Under a carrier's room (a phone's session): channels are offered while
+/// one can live its two hours in it, end by its end, and are paid into up
+/// to its bytes. Before the service stops, what they paid is collected.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_a_room_a_channel_ends_in_it_and_is_closed_as_the_service_stops() {
+    let w = world(0).await;
+    let start = unix_now();
+    let room = crate::carrier::Room { until: start + 4 * 3600, bytes: 3_000_000 };
+    let (site, roomy) = w.with_room(room);
+    let mint = w.the_mint();
+    let desk = site.desk.clone().unwrap();
+    desk.channels.passed(&mint.name, &mint.version());
+    let set = |room| *roomy.room.lock().unwrap() = Some(room);
+
+    let life = terms(&site).unwrap().life_most;
+    assert!((4 * 3600 - SALE_MARGIN - 60..=4 * 3600 - SALE_MARGIN).contains(&life), "{life}");
+    assert!(site.methods().contains(&"channel".to_string()));
+    assert!(crate::admin::command(&site, "terms").await.contains(r#""channel""#));
+    set(crate::carrier::Room { until: start + LEAST_LIFE + CHOICE, ..room });
+    assert_eq!(terms(&site), None, "none a payer could choose");
+    set(crate::carrier::Room { bytes: 0, ..room });
+    assert_eq!(terms(&site), None, "nothing left to carry");
+    set(room);
+
+    let post = async |payer: &Payer, balance: u64, opening: bool| {
+        tokio::time::sleep(APART).await;
+        let asked = match opening {
+            true => payer.opening(balance),
+            false => json!({ "channel": payer.id(), "balance": balance, "signature": payer.signs(balance) }),
+        };
+        super::post(&site, caller(), &asked).await
+    };
+    let long = Payer::locks(&w, 100).await;
+    assert!(matches!(post(&long, 0, true).await, Err(Fault::NotTaken(_))), "it expires after the room's end");
+    let payer = Payer::locks_with(&w, 100, |params| params.expiry = start + 3 * 3600).await;
+    post(&payer, 0, true).await.unwrap();
+    // 2 sat are a megabyte: three fit, and not four.
+    let paid = post(&payer, 6, false).await.unwrap();
+    assert_eq!(paid["left"], 3_000_000);
+    let more = post(&payer, 8, false).await;
+    assert_eq!(more, Err(Fault::NoRoom { balance: 6, most: 6 }), "what is refused is not taken");
+    assert_eq!((kept(&w, &payer).balance, &paid["balance_most"]), (6, &json!(6)));
+    assert_eq!(terms(&site), None, "all of it is owed");
+    let package = kept(&w, &payer).package.unwrap();
+    assert!(site.store.package(&package).unwrap().unwrap().until <= room.until);
+
+    // Closed, whether its keeper runs or not; and nothing is paid into it
+    // or opened after that, though an opening sent again is answered.
+    let idle = Payer::locks_with(&w, 100, |params| params.expiry = start + 3 * 3600).await;
+    set(crate::carrier::Room { bytes: 10_000_000, ..room });
+    assert_eq!(terms(&site).unwrap().capacity_most, 14, "seven megabytes more");
+    let first = post(&idle, 16, true).await;
+    assert_eq!(first, Err(Fault::NoRoom { balance: 0, most: 14 }));
+    assert!(site.store.channel(&idle.id()).unwrap().is_none(), "a first balance refused opens nothing");
+    assert_eq!(site.store.channels_counted(caller()).unwrap().0, 1, "nor takes a place");
+    post(&idle, 0, true).await.unwrap();
+    assert_eq!(close_all(&site, Duration::from_secs(20)).await, Ok(0));
+    assert_eq!((kept(&w, &payer).state.as_str(), kept(&w, &payer).arrived), (store::COLLECTED, 6));
+    assert_eq!(terms(&site), None, "none is taken any more");
+    assert_eq!(post(&idle, 2, false).await, Err(Fault::Order(orders::Fault::Paused)));
+    assert_eq!(post(&idle, 0, true).await.unwrap()["channel"], idle.id());
+}
+
+/// The mint is away as the service is to stop: it is looked for, and its
+/// channels closed once it is there; and nothing is left at work after the
+/// time given is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn as_the_service_stops_a_mint_that_was_away_is_looked_for() {
+    let w = world(0).await;
+    let mint = w.the_mint();
+    w.site.desk.as_ref().unwrap().channels.passed(&mint.name, &mint.version());
+    let payer = Payer::locks(&w, 100).await;
+    super::post(&w.site, caller(), &payer.opening(6)).await.unwrap();
+    // Another paid nothing, and its payer wants it back.
+    let idle = Payer::locks(&w, 100).await;
+    super::post(&w.site, caller(), &idle.opening(0)).await.unwrap();
+    super::post(&w.site, caller(), &json!({ "channel": idle.id(), "close": true })).await.unwrap();
+    w.proxy.go_away();
+    assert!(w.the_mint().reach().await.is_err() && !w.the_mint().ready());
+    assert_eq!(close_all(&w.site, Duration::from_secs(2)).await, Ok(1), "kept for the next run");
+    assert_eq!(kept(&w, &payer).balance, 6);
+    let back = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        w.proxy.pass();
+    };
+    let (left, ()) = tokio::join!(close_all(&w.site, Duration::from_secs(20)), back);
+    assert_eq!((left, kept(&w, &payer).state.as_str()), (Ok(0), store::COLLECTED));
+    assert!(site_ended(&w, &idle), "closed for its payer, in the same time");
+}
+
+fn site_ended(w: &World, payer: &Payer) -> bool {
+    ![store::OPEN, store::FUNDING].contains(&kept(w, payer).state.as_str())
+}
+
+/// The first request for a channel is cut off and goes on; the one sent
+/// again waits for it, and is told what became of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opening_sent_again_meanwhile_is_not_turned_away() {
+    let w = world(0).await;
+    let mint = w.the_mint();
+    w.site.desk.as_ref().unwrap().channels.passed(&mint.name, &mint.version());
+    let payer = Payer::locks(&w, 100).await;
+    let opening = payer.opening(0);
+    let (first, second) =
+        tokio::join!(super::post(&w.site, caller(), &opening), super::post(&w.site, caller(), &opening));
+    assert_eq!((&first.unwrap()["channel"], &second.unwrap()["channel"]), (&json!(payer.id()), &json!(payer.id())));
+}
+
+/// A mint's test is under way as the service is to stop: it is cut off,
+/// says nothing of the mint, and none is begun after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn as_the_service_stops_a_mints_test_is_cut_off() {
+    let w = world(0).await;
+    let (desk, mint) = (w.site.desk.as_ref().unwrap().clone(), w.the_mint().clone());
+    w.buy("fd77::9", "big", &w.token(1500).await, None).await.unwrap();
+    test::due(&w.site).await;
+    assert!(desk.channels.is_testing(&mint.name));
+    // Until it has locked something, and waits for the expiry.
+    let made = || w.site.store.channel_test(&w.mint).unwrap().is_some();
+    for _ in 0..100 {
+        if made() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(made());
+    assert_eq!(close_all(&w.site, Duration::from_secs(5)).await, Ok(0));
+    assert!(!desk.channels.is_testing(&mint.name) && !desk.channels.is_tested(&mint));
+    let left = w.site.store.channel_test(&w.mint).unwrap().unwrap();
+    assert!(left.state == "running" && left.material.is_some(), "for the next run to take home: {left:?}");
+    // The keeper ends, with no test begun.
+    tokio::time::timeout(Duration::from_secs(5), keep(w.site.clone())).await.unwrap();
+    assert!(!desk.channels.is_testing(&mint.name));
 }

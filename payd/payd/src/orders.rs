@@ -1689,13 +1689,18 @@ pub mod testing {
         /// The same exit, with its own wallet, carried by a carrier that has
         /// `room`, which the test may change.
         pub fn with_room(&self, room: crate::carrier::Room) -> (Arc<Site>, Arc<Roomy>) {
+            self.with_room_as(&self.site.exit.npub, room)
+        }
+
+        /// The same, for the exit `npub`.
+        pub fn with_room_as(&self, npub: &str, room: crate::carrier::Room) -> (Arc<Site>, Arc<Roomy>) {
             let roomy = Arc::new(Roomy { inner: self.carrier(), room: Mutex::new(Some(room)) });
             let wallets = self.site.desk.as_ref().unwrap().wallets.clone();
             let mut desk = Desk::new(wallets, roomy.clone());
             desk.invoices.at_once(0);
             let mut site = Site::new(
                 self.site.config.clone(),
-                self.site.exit.clone(),
+                Exit { npub: npub.to_string(), ..self.site.exit.clone() },
                 self.site.store.clone(),
                 Seats::default(),
                 Arc::default(),

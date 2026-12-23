@@ -15,8 +15,16 @@ async fn shop(fee_ppk: u64) -> Shop {
 
 /// The same, for the exit `npub`.
 async fn shop_as(fee_ppk: u64, npub: &str) -> Shop {
+    shop_with(fee_ppk, npub, None).await
+}
+
+/// The same, with a room, where it serves for a while.
+async fn shop_with(fee_ppk: u64, npub: &str, room: Option<crate::carrier::Room>) -> Shop {
     let w = world_with(fee_ppk, Duration::from_secs(600), 3600, "", "CHANNEL_MINTS=@mint\n").await;
-    let site = w.as_exit(npub, |_| {});
+    let site = match room {
+        Some(room) => w.with_room_as(npub, room).0,
+        None => w.as_exit(npub, |_| {}),
+    };
     let mint = w.the_mint();
     let passed = ChannelTest {
         mint: mint.name.clone(),
@@ -527,4 +535,53 @@ async fn a_channel_the_exit_locks_while_the_mint_loses_its_answer() {
     let (ended, out, err) = shop.run("channel close", "").await;
     assert_eq!(ended, DONE, "{out}{err}");
     assert_eq!(shop.home().0, 300);
+}
+
+/// An exit that serves for a while (a phone): the channel locks no more
+/// than it still carries costs, and a payment it has no room for any more
+/// is refused, with nothing lost: the next goes on from what was paid.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_at_an_exit_that_serves_for_a_while() {
+    // 20 MB, which cost 40 sat.
+    let room = crate::carrier::Room { until: unix_now() + 5 * 3600, bytes: 20_000_000 };
+    let shop = shop_with(0, NPUB, Some(room)).await;
+    let token = shop.token_file(200, "token").await;
+    // A package without an end outlasts the exit's time: known before
+    // anything is locked.
+    let (_, key) = shop.site.store.grant(1, 0, &["fd99::8".parse().unwrap()], "endless", unix_now()).unwrap();
+    let keyed = shop.w.dir.join("endless");
+    std::fs::write(&keyed, format!("{key}\n")).unwrap();
+    let add = format!("channel open --add --key-file {} --token-file {}", keyed.display(), token.display());
+    let (ended, out, err) = shop.run(&add, "").await;
+    assert!(ended == FAILED && err.contains("the package to add to ends later"), "{out}{err}");
+    let open = |hours: u64| format!("channel open --hours {hours} --token-file {}", token.display());
+    let (ended, out, err) = shop.run(&open(2), "").await;
+    assert!(ended == FAILED && err.contains("less than 130 minutes: --hours 3 or more"), "{out}{err}");
+    // At the most: this exit takes none that lasts so long.
+    let (ended, out, err) = shop.run(&open(100), "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+    assert!(out.contains("a channel that can pay 39 sat"), "{out}");
+    let id = shop.kept_channel()["channel"].as_str().unwrap().to_string();
+    let expiry = shop.site.store.channel(&id).unwrap().unwrap().expiry;
+    assert!(expiry <= room.until && expiry > unix_now() + 4 * 3600, "{expiry}");
+    let (ended, out, err) = shop.run("channel pay 10", "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+
+    // Another buyer is granted 10 of the 15 MB that were left.
+    shop.site.store.grant(9_999_999, 1, &["fd99::9".parse().unwrap()], "another", unix_now()).unwrap();
+    let (ended, out, err) = shop.run("channel pay 20", "").await;
+    assert!(ended == FAILED && err.contains("can be paid up to 20 sat now"), "{out}{err}");
+    assert!(err.contains("could still close the channel at 30 sat"), "{err}");
+    let (_, out, _) = shop.run("channel", "").await;
+    assert!(out.contains("paid: 10 of 39 sat (30 signed over here)"), "{out}");
+    assert_eq!(shop.kept_channel()["balance"], 10, "it goes on from what the exit has");
+    let (ended, out, err) = shop.run("channel pay 10", "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+    assert_eq!(shop.site.store.channel(&id).unwrap().unwrap().balance, 20);
+
+    assert_eq!(crate::channels::close_all(&shop.site, Duration::from_secs(20)).await, Ok(0));
+    assert_eq!(shop.channel_in(&id, crate::store::COLLECTED).await.arrived, 20);
+    let (ended, out, err) = shop.run("channel close", "").await;
+    assert_eq!(ended, DONE, "{out}{err}");
+    assert_eq!(shop.home().0, 180, "20 of the 39 that were locked, and the change of 161");
 }

@@ -42,9 +42,10 @@
 //! is the client's: the mint's signatures on it are kept here for it to
 //! fetch, and the mint has them too.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::Ipv6Addr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -57,6 +58,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::carrier::SALE_MARGIN;
 use crate::http::{Answer, Site, answer};
 use crate::orders::{self, Desk};
 use crate::store::{self, ChannelBatch, NewChannel, Refused};
@@ -73,6 +75,10 @@ pub mod test;
 /// longer than anyone should wait for an exit that is gone.
 pub const LEAST_LIFE: u64 = 7200;
 pub const MOST_LIFE: u64 = 7 * 86_400;
+/// Channels are offered under a [`Room`](crate::carrier::Room) while the
+/// longest life is this much above the least, in seconds: a payer keeps ten
+/// minutes away from both.
+const CHOICE: u64 = 1200;
 /// A channel is taken to the mint this long after it was opened, at the
 /// latest, in seconds, and at half its life if that is sooner; and never
 /// later than this long before its expiry.
@@ -88,6 +94,13 @@ const FOR_ONE: usize = 2;
 const IN_ALL: usize = 256;
 /// How often the channels are looked at.
 const LOOK: Duration = Duration::from_secs(5);
+/// And while they are all closed ([`close_all`]).
+const CLOSING_LOOK: Duration = Duration::from_millis(300);
+/// What is on its way into a wallet has this much longer than the rest.
+const TAKING: Duration = Duration::from_secs(5);
+/// How long a mint is left alone then after a round that brought nothing
+/// further: at first, and at the most.
+const CLOSING_WAIT: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(8));
 /// One channel is paid into this often at the most: an update costs a few
 /// milliseconds of this machine, whoever sends it.
 const APART: Duration = Duration::from_millis(100);
@@ -114,6 +127,10 @@ pub struct Terms {
     pub life_most: u64,
     /// The most a channel may be for, in sat.
     pub capacity_most: u64,
+    /// When the exit stops serving, where that is known: a package that
+    /// ends later, or never, is not paid into by channel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
 }
 
 /// A channel as it is worked with: what both ends compute of it, and the
@@ -137,12 +154,33 @@ pub struct Channels {
     testing: Mutex<Vec<String>>,
     swept: Mutex<HashMap<String, Instant>>,
     notes: Mutex<HashMap<String, String>>,
+    /// Set once the service is to stop ([`close_all`]): no channel is taken
+    /// any more.
+    ending: AtomicBool,
+    /// How many times something is being taken into a wallet: not cut off
+    /// for [`close_all`], as the wallet would begin it again while the mint
+    /// may still be at the first. And whether no more is to be begun.
+    taking: Mutex<(usize, bool)>,
+    /// Held while the channels at a mint are taken to it, by its name, one
+    /// look at them at a time; and while a channel is opened, by its payer
+    /// and parameters: a request sent again waits for the one before it.
+    turns: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// Told when a channel is to be looked at now.
     pub wake: Notify,
     /// How long the two channels of a mint's test have to their expiry,
     /// in seconds: the one that is closed, and the one that is left to
     /// expire. A test of this service shortens them.
     pub test_lives: (u64, u64),
+}
+
+/// See [`Channels::takes`].
+struct Taking<'a>(&'a Channels);
+
+impl Drop for Taking<'_> {
+    fn drop(&mut self) {
+        let mut taking = self.0.taking();
+        taking.0 -= 1;
+    }
 }
 
 impl Default for Channels {
@@ -153,6 +191,9 @@ impl Default for Channels {
             testing: Mutex::default(),
             swept: Mutex::default(),
             notes: Mutex::default(),
+            ending: AtomicBool::new(false),
+            taking: Mutex::default(),
+            turns: Mutex::default(),
             wake: Notify::new(),
             test_lives: test::LIVES,
         }
@@ -162,6 +203,51 @@ impl Default for Channels {
 impl Channels {
     fn known(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Known>>> {
         self.known.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether the service is to stop: no channel is taken any more, and no
+    /// payment on one.
+    fn ends(&self) -> bool {
+        self.ending.load(Ordering::SeqCst)
+    }
+
+    fn taking(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
+        self.taking.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A wallet is at work with the mint, till this is dropped; none, where
+    /// that is not to be begun any more.
+    fn takes(&self) -> Option<Taking<'_>> {
+        let mut taking = self.taking();
+        if taking.1 {
+            return None;
+        }
+        taking.0 += 1;
+        Some(Taking(self))
+    }
+
+    fn is_taking(&self) -> bool {
+        self.taking().0 > 0
+    }
+
+    /// Waits for the time the service is to stop, and no wallet is at work:
+    /// what else is under way is cut off then.
+    async fn stops(&self) {
+        while !self.ends() || self.is_taking() {
+            tokio::time::sleep(CLOSING_LOOK).await;
+        }
+    }
+
+    fn turn(&self, of: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Kept while somebody holds it or waits for it.
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(of).and_then(Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::default();
+        turns.insert(of.to_string(), Arc::downgrade(&turn));
+        turn
     }
 
     /// Mint `name` was found to do what a channel rests on, at `version`.
@@ -210,13 +296,25 @@ impl Channels {
     }
 }
 
-/// The mints a channel is taken at now: named for channels, reached, with
-/// a wallet that may hold more, and found to do what a channel rests on.
+/// The longest life a channel opened at `now` may have, in seconds, and the
+/// most it may be for, in sat: a week, and [`most_capacity`]; under the
+/// carrier's [`Room`](crate::carrier::Room), up to its end, less what an
+/// opening takes, and what the bytes that are not owed yet cost, so that
+/// no payer locks what it could never pay with. None where that leaves
+/// nothing to choose.
+pub fn most_now(site: &Site, now: u64) -> Option<(u64, u64)> {
+    let Some(room) = site.room() else { return Some((MOST_LIFE, most_capacity(site))) };
+    let life = room.until.saturating_sub(now.saturating_add(SALE_MARGIN)).min(MOST_LIFE);
+    let left = room.bytes.saturating_sub(site.store.owed(now).ok()?);
+    let capacity = store::sat_for(left, site.config.price_msat_per_gb).min(most_capacity(site));
+    (capacity > 0 && life >= LEAST_LIFE + CHOICE).then_some((life, capacity))
+}
+
+/// The mints a channel is taken at: named for channels, reached, with a
+/// wallet that may hold more, and found to do what a channel rests on.
 fn mints(site: &Site) -> Vec<&Arc<Mint>> {
     let Some(desk) = &site.desk else { return Vec::new() };
-    // A channel lives two hours at the least: none where the carrier
-    // serves for a while only.
-    if site.room().is_some() {
+    if desk.channels.ends() {
         return Vec::new();
     }
     let named = |mint: &&Arc<Mint>| site.config.channel_mints.contains(&mint.name);
@@ -225,6 +323,7 @@ fn mints(site: &Site) -> Vec<&Arc<Mint>> {
 
 /// What the terms say of channels, while one is taken anywhere.
 pub fn terms(site: &Site) -> Option<Terms> {
+    let (life_most, capacity_most) = most_now(site, unix_now())?;
     let mints = mints(site);
     let first = mints.first()?;
     Some(Terms {
@@ -233,8 +332,9 @@ pub fn terms(site: &Site) -> Option<Terms> {
         unit: "sat",
         mints: mints.iter().map(|mint| mint.name.clone()).collect(),
         life_least: LEAST_LIFE,
-        life_most: MOST_LIFE,
-        capacity_most: most_capacity(site),
+        life_most,
+        capacity_most,
+        until: site.room().map(|room| room.until),
     })
 }
 
@@ -260,6 +360,12 @@ pub enum Fault {
     NoChannel,
     /// The channel is open no more.
     Closed,
+    /// What it would buy is more than the exit still carries: it has the
+    /// channel at `balance`, and would take it up to `most`.
+    NoRoom {
+        balance: u64,
+        most: u64,
+    },
     NoKey,
     TooMany,
     Busy,
@@ -276,7 +382,7 @@ impl Fault {
         match self {
             Fault::NotOffered | Fault::Again => StatusCode::SERVICE_UNAVAILABLE,
             Fault::Bad(_) => StatusCode::BAD_REQUEST,
-            Fault::NotTaken(_) | Fault::Wrong(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Fault::NotTaken(_) | Fault::Wrong(_) | Fault::NoRoom { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Fault::NoChannel => StatusCode::NOT_FOUND,
             Fault::Closed => StatusCode::CONFLICT,
             Fault::NoKey => StatusCode::FORBIDDEN,
@@ -294,6 +400,7 @@ impl Fault {
             Fault::Wrong(_) => "wrong",
             Fault::NoChannel => "no-such-channel",
             Fault::Closed => "closed",
+            Fault::NoRoom { .. } => "no-room",
             Fault::NoKey => "no-key",
             Fault::TooMany => "too-many",
             Fault::Busy => "busy",
@@ -311,6 +418,10 @@ impl Fault {
             Fault::Wrong(why) => format!("{why}. Nothing was taken."),
             Fault::NoChannel => "No such channel here.".into(),
             Fault::Closed => "That channel is open no more.".into(),
+            Fault::NoRoom { balance, most } => format!(
+                "That is more than this exit still carries: the channel is paid {balance} sat, and can be paid up to \
+                 {most} sat now. Nothing was taken."
+            ),
             Fault::NoKey => "No package has that key. Nothing was opened.".into(),
             Fault::TooMany => "Too many channels are open here: close one, or try again later.".into(),
             Fault::Busy => "Too much is being asked here just now: try again in a moment.".into(),
@@ -366,6 +477,12 @@ async fn known(desk: &Desk, mint: &Mint, kept: &store::Channel) -> Result<Arc<Kn
     Ok(known)
 }
 
+/// The balance `kept` can be paid up to now, under a room.
+fn most_of(site: &Site, kept: &store::Channel) -> Option<u64> {
+    let room = site.room()?;
+    site.store.channel_most(kept, room, site.config.price_msat_per_gb, unix_now()).ok()
+}
+
 /// What a channel is now, for its payer.
 fn view(site: &Site, kept: &store::Channel, key: Option<String>) -> Value {
     let package = kept.package.as_ref().and_then(|package| site.store.package(package).ok().flatten());
@@ -382,6 +499,13 @@ fn view(site: &Site, kept: &store::Channel, key: Option<String>) -> Value {
     if let Some(package) = package {
         view["left"] = json!(package.left());
         view["standing"] = json!(package.standing(unix_now()).word());
+    }
+    // Under a room: how far it can be paid now, so that no payer signs
+    // over more.
+    if kept.state == store::OPEN
+        && let Some(most) = most_of(site, kept)
+    {
+        view["balance_most"] = json!(most);
     }
     // The exit is paused: no payment is taken till it goes on.
     if site.store.paused().ok().flatten().is_some() {
@@ -449,6 +573,10 @@ async fn channel_taken(site: &Site, params: Params) -> Result<(Arc<Mint>, Channe
             "it must expire between {LEAST_LIFE} and {MOST_LIFE} seconds from now, by this exit's clock"
         ));
     }
+    // What it buys lasts until it expires, and is carried until then.
+    if site.room().is_some_and(|room| params.expiry > room.until) {
+        return not_taken("it expires after this exit stops serving".into());
+    }
     if params.capacity > most_capacity(site) {
         return not_taken(format!("it is for more than {} sat", most_capacity(site)));
     }
@@ -472,6 +600,17 @@ fn key_named(asked: &Value) -> Result<Option<String>, Fault> {
     }
 }
 
+/// The package with `key`, which a channel is to pay into: one that ends
+/// by the room's end, where the exit has a room.
+fn target_of(site: &Site, key: Option<String>) -> Result<Option<String>, Fault> {
+    let Some(key) = key else { return Ok(None) };
+    let package = site.store.package_with_key(&key)?.filter(|package| !package.revoked).ok_or(Fault::NoKey)?;
+    if site.room().is_some_and(|room| package.until == 0 || package.until > room.until) {
+        return Err(Fault::NotTaken("the package it is to pay into ends after this exit stops serving".into()));
+    }
+    Ok(Some(package.id))
+}
+
 /// Open a channel for `caller`, with its first balance; or, with `fund`,
 /// fund one from a token (`fund`).
 async fn open(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value, Fault> {
@@ -481,6 +620,11 @@ async fn open(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
     if !asked["tokens"].is_null() {
         return Err(Fault::Bad("tokens: asked with a payment or the close, not when a channel is opened".into()));
     }
+    // One request for a channel at a time: one sent again, as the first was
+    // cut off, is answered by what became of that, and is not refused for
+    // what has changed since while the first goes on.
+    let turn = desk.channels.turn(&format!("{caller} {}", params.to_json()));
+    let _turn = turn.lock().await;
     if !asked["fund"].is_null() {
         return fund(site, caller, asked, params, target).await;
     }
@@ -489,22 +633,23 @@ async fn open(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
     if balance > params.capacity {
         return Err(Fault::Wrong("The balance is more than the channel's capacity".into()));
     }
+    // One that is here already: its payer's, sent again because an answer
+    // was lost. Found before it is asked what is taken now, which may be
+    // no channel any more.
+    if let Some(kept) = site.store.channel_with(caller, &params.to_json().to_string())? {
+        let mut paid = pay(site, caller, &kept.id, balance, signature, None).await?;
+        if let Some(key) = site.store.channel_new_key(&kept.id)? {
+            paid["key"] = json!(key);
+        }
+        return Ok(paid);
+    }
     let (mint, channel) = channel_taken(site, params).await?;
     let again = |_| Fault::Again;
     let now = unix_now();
     let id = channel.id().to_string();
-
-    // One that is here already: its payer's, sent again because an answer
-    // was lost; anyone else is told nothing.
-    if let Some(kept) = site.store.channel(&id)? {
-        if kept.buyer != caller {
-            return Err(Fault::NoChannel);
-        }
-        let mut paid = pay(site, caller, &id, balance, signature, None).await?;
-        if let Some(key) = site.store.channel_new_key(&id)? {
-            paid["key"] = json!(key);
-        }
-        return Ok(paid);
+    // Another's: told nothing.
+    if site.store.channel(&id)?.is_some() {
+        return Err(Fault::NoChannel);
     }
 
     let Value::Array(sent) = &asked["funding"] else {
@@ -528,13 +673,7 @@ async fn open(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
     if mine >= FOR_ONE || all >= IN_ALL {
         return Err(Fault::TooMany);
     }
-    let target = match target {
-        Some(key) => match site.store.package_with_key(&key)? {
-            Some(package) if !package.revoked => Some(package.id),
-            _ => return Err(Fault::NoKey),
-        },
-        None => None,
-    };
+    let target = target_of(site, target)?;
     if site.store.paused()?.is_some() {
         return Err(Fault::Order(orders::Fault::Paused));
     }
@@ -561,6 +700,9 @@ async fn open(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
         state: store::OPEN,
         fund: None,
     };
+    if desk.channels.ends() {
+        return Err(Fault::NotOffered);
+    }
     // Counted again as it is kept: requests at once do not each find room.
     if !site.store.channel_open(&new, FOR_ONE, IN_ALL, now)? {
         return Err(Fault::TooMany);
@@ -574,7 +716,12 @@ async fn open(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
     );
     let known = Arc::new(Known { channel, funding, last: Mutex::new(Instant::now() - APART) });
     desk.channels.known().insert(id.clone(), known);
-    pay(site, caller, &id, balance, signature, None).await
+    let paid = pay(site, caller, &id, balance, signature, None).await;
+    if paid.is_err() {
+        // A first balance that is refused opens nothing.
+        site.store.channel_not_opened(&id)?;
+    }
+    paid
 }
 
 /// Fund the channel `params` names from a token of the payer's, for
@@ -595,20 +742,33 @@ async fn fund(
     target: Option<String>,
 ) -> Result<Value, Fault> {
     let desk = site.desk.as_ref().ok_or(Fault::NotOffered)?;
+    // One that is here already: its payer's, sent again because an answer
+    // was lost. Its token may be spent for it: found before it is asked
+    // what is taken now, which may be no channel any more.
+    if let Some(kept) = site.store.channel_with(caller, &params.to_json().to_string())? {
+        if kept.state == store::FUNDING {
+            let mint = desk.wallets.named(&kept.mint).ok_or(Fault::Order(orders::Fault::NotYet))?;
+            let _turn = mint.turn.lock().await;
+            funding_settled(site, desk, mint, &kept).await?;
+        }
+        let kept = site.store.channel(&kept.id)?.ok_or(Fault::NoChannel)?;
+        return Ok(view(site, &kept, site.store.channel_new_key(&kept.id)?));
+    }
+    // Nothing is locked yet: no more than could be paid with now.
+    match most_now(site, unix_now()) {
+        None => return Err(Fault::NotOffered),
+        // The room goes down as others are carried, a little ahead of what
+        // is owed: one planned by the terms of a moment ago is taken.
+        Some((_, most)) if params.capacity > most.saturating_add((most / 4).max(64)) => {
+            return Err(Fault::NotTaken(format!("it is for more than {most} sat")));
+        }
+        Some(_) => {}
+    }
     let (mint, channel) = channel_taken(site, params).await?;
     let id = channel.id().to_string();
-    // One that is here already: its payer's, sent again because an answer
-    // was lost; anyone else is told nothing.
-    if let Some(kept) = site.store.channel(&id)? {
-        if kept.buyer != caller {
-            return Err(Fault::NoChannel);
-        }
-        if kept.state == store::FUNDING {
-            let _turn = mint.turn.lock().await;
-            funding_settled(site, desk, &mint, &kept).await?;
-        }
-        let kept = site.store.channel(&id)?.ok_or(Fault::NoChannel)?;
-        return Ok(view(site, &kept, site.store.channel_new_key(&id)?));
+    // Another's: told nothing.
+    if site.store.channel(&id)?.is_some() {
+        return Err(Fault::NoChannel);
     }
     let order = |fault: orders::Fault| Fault::Order(fault);
     let text = asked["fund"]["token"].as_str().ok_or_else(|| Fault::Bad("fund: {\"token\", \"change\"}".into()))?;
@@ -651,13 +811,7 @@ async fn fund(
     if mine >= FOR_ONE || all >= IN_ALL {
         return Err(Fault::TooMany);
     }
-    let target = match target {
-        Some(key) => match site.store.package_with_key(&key)? {
-            Some(package) if !package.revoked => Some(package.id),
-            _ => return Err(Fault::NoKey),
-        },
-        None => None,
-    };
+    let target = target_of(site, target)?;
     if site.store.paused()?.is_some() {
         return Err(Fault::Order(orders::Fault::Paused));
     }
@@ -678,6 +832,9 @@ async fn fund(
         state: store::FUNDING,
         fund: Some(&fund),
     };
+    if desk.channels.ends() {
+        return Err(Fault::NotOffered);
+    }
     // Written down before the swap is sent: whatever becomes of it, it is
     // known what was under way. Another request for the same channel that
     // got here first is the one whose token is sent: this one is answered
@@ -697,6 +854,11 @@ async fn fund(
         }
     }
     let turn = mint.turn.lock().await;
+    // About to stop, since it was written down: nothing went to the mint.
+    if desk.channels.ends() {
+        site.store.channel_unfunded(&id)?;
+        return Err(Fault::NotOffered);
+    }
     let inputs = match mint.proofs_of(&text).await {
         Ok(proofs) => proofs.into_iter().map(|proof| Proof { witness: None, dleq: None, p2pk_e: None, ..proof }),
         // Nothing went to the mint.
@@ -984,8 +1146,20 @@ async fn paid(
         .channel
         .verify(&known.funding, balance, signature)
         .map_err(|e| Fault::Wrong(format!("The balance is not signed: {e}")))?;
+    // About to stop: what would be paid now might never be collected, nor
+    // carried.
+    if desk.channels.ends() {
+        return Err(Fault::Order(orders::Fault::Paused));
+    }
     let price = site.config.price_msat_per_gb;
-    let Some(paid) = site.store.channel_pay(id, balance, signature, price, batch, unix_now())? else {
+    let taken = match site.store.channel_pay(id, balance, signature, price, batch, site.room(), unix_now()) {
+        Err(Refused::NoRoom) => {
+            let kept = site.store.channel(id)?.ok_or(Fault::NoChannel)?;
+            return Err(Fault::NoRoom { balance: kept.balance, most: most_of(site, &kept).unwrap_or(kept.balance) });
+        }
+        taken => taken?,
+    };
+    let Some(paid) = taken else {
         let kept = site.store.channel(id)?.ok_or(Fault::NoChannel)?;
         return Ok((view(site, &kept, None), false));
     };
@@ -1051,7 +1225,12 @@ async fn post(site: &Arc<Site>, caller: Ipv6Addr, asked: &Value) -> Result<Value
 }
 
 fn refuse(fault: &Fault) -> Response<Full<Bytes>> {
-    orders::json(fault.status(), &json!({ "error": fault.words(), "code": fault.code() }))
+    let mut said = json!({ "error": fault.words(), "code": fault.code() });
+    if let Fault::NoRoom { balance, most } = fault {
+        said["balance"] = json!(balance);
+        said["balance_most"] = json!(most);
+    }
+    orders::json(fault.status(), &said)
 }
 
 /// A request under `/v1/channel`: answered now, or handed on with what it
@@ -1221,6 +1400,7 @@ async fn collect(site: &Site, desk: &Desk, mint: &Mint, kept: &store::Channel, n
         return Ok(true);
     }
     let _turn = mint.turn.lock().await;
+    let Some(_taking) = desk.channels.takes() else { return Ok(false) };
     let arrived = match mint.taken_in(&kept.id).await? {
         Some(arrived) => arrived,
         None => match mint.spent(&share).await? {
@@ -1267,9 +1447,65 @@ pub async fn round(site: &Site) -> usize {
             return 0;
         }
     };
+    let mut under_way = 0;
+    for name in mints_of(&live) {
+        under_way += round_at(site, &name).await;
+    }
+    // What is worked with is kept for the channels that are not ended, and
+    // for no other: one that ended is not computed with again.
+    // (One opened since `live` was read is found again from its row.)
+    desk.channels.known().retain(|id, _| live.iter().any(|kept| kept.id == *id));
+    let now = unix_now();
+    if let Err(e) = site.store.channels_forget_change(now.saturating_sub(orders::CHANGE_KEPT)) {
+        eprintln!("fips-exit-payd: the change of old channels could not be forgotten: {e}");
+    }
+    if let Ok(forgotten) = site.store.channels_forget(now.saturating_sub(KEPT))
+        && forgotten > 0
+    {
+        eprintln!("fips-exit-payd: {forgotten} channel(s) that ended long ago are forgotten");
+    }
+    under_way
+}
+
+/// The mints `live` are at, each once.
+fn mints_of(live: &[store::Channel]) -> BTreeSet<String> {
+    live.iter().map(|kept| kept.mint.clone()).collect()
+}
+
+/// The same, of the channels at mint `name` alone, in their turn.
+async fn round_at(site: &Site, name: &str) -> usize {
+    let Some(desk) = &site.desk else { return 0 };
+    let turn = desk.channels.turn(name);
+    let _turn = turn.lock().await;
+    let mut live: Vec<store::Channel> = match site.store.channels_live() {
+        Ok(live) => live.into_iter().filter(|kept| kept.mint == name).collect(),
+        Err(e) => {
+            eprintln!("fips-exit-payd: the channels could not be read: {e}");
+            return 0;
+        }
+    };
+    // Those that paid first, as the service stops, and the others once those
+    // are in the wallet: the time there is may be short.
+    if desk.channels.ends() && live.iter().any(|kept| kept.balance > 0) {
+        live.retain(|kept| kept.balance > 0);
+    }
     let now = unix_now();
     let mut under_way = 0;
     for kept in &live {
+        if desk.channels.ends() && !closes_at_the_end(kept) {
+            continue;
+        }
+        // At a mint that is named no more, and its payer could long take
+        // everything back: given up. One the mint has signed for, or was
+        // asked to, is this exit's still if the mint is named again.
+        if desk.wallets.named(&kept.mint).is_none() && kept.state == store::OPEN && now > kept.expiry + LATE {
+            let end = if kept.balance == 0 { store::EMPTY } else { store::LOST };
+            match site.store.channel_end(&kept.id, end, now) {
+                Ok(()) => said(&kept.id, &format!("NOT CLOSED ({} sat): its mint is named no more", kept.balance)),
+                Err(e) => said(&kept.id, &format!("could not be given up: {e}")),
+            }
+            continue;
+        }
         // A channel at a mint that is named no more, or not reached, waits.
         let Some(mint) = desk.wallets.named(&kept.mint).filter(|mint| mint.ready()) else {
             under_way += usize::from(kept.state != store::OPEN);
@@ -1322,19 +1558,119 @@ pub async fn round(site: &Site) -> usize {
             }
         }
     }
-    // What is worked with is kept for the channels that are not ended, and
-    // for no other: one that ended is not computed with again.
-    // (One opened since `live` was read is found again from its row.)
-    desk.channels.known().retain(|id, _| live.iter().any(|kept| kept.id == *id));
-    if let Err(e) = site.store.channels_forget_change(now.saturating_sub(orders::CHANGE_KEPT)) {
-        eprintln!("fips-exit-payd: the change of old channels could not be forgotten: {e}");
-    }
-    if let Ok(forgotten) = site.store.channels_forget(now.saturating_sub(KEPT))
-        && forgotten > 0
-    {
-        eprintln!("fips-exit-payd: {forgotten} channel(s) that ended long ago are forgotten");
-    }
     under_way
+}
+
+/// Whether `kept` is taken to the mint before the exit stops: it paid
+/// something, or its payer asked for it to be closed, or its closing is
+/// under way.
+fn closes_at_the_end(kept: &store::Channel) -> bool {
+    kept.balance > 0
+        || (kept.asked && kept.state != store::FUNDING)
+        || [store::CLOSING, store::CLOSED].contains(&kept.state.as_str())
+}
+
+/// The rounds at one mint while the channels are closed.
+struct Closing {
+    round: tokio::task::AbortHandle,
+    /// What the paid channels there were as it began.
+    before: Vec<(String, String)>,
+    /// How long the mint is left alone if the round brings nothing further,
+    /// and since when it is.
+    wait: Duration,
+    idle: Option<Instant>,
+}
+
+/// Take every channel that paid something to its mint, for an exit about to
+/// stop: none is opened any more and no payment taken, and they are closed
+/// here, each mint's beside the others', so that one that hangs keeps
+/// nobody waiting; tried again until `within` has passed. How many are not
+/// in the wallet by then: they are kept, and closed by the next run while
+/// they have not expired. One that paid nothing is left to its payer, unless
+/// it was asked to be closed: that is seen to in the same time, after them.
+pub async fn close_all(site: &Arc<Site>, within: Duration) -> Result<usize, String> {
+    let Some(desk) = &site.desk else { return Ok(0) };
+    desk.channels.ending.store(true, Ordering::SeqCst);
+    // Cut off with this, as by the service's end: what each did is written
+    // down. None goes on once this has answered.
+    // Asked a second time, it begins again.
+    desk.channels.taking().1 = false;
+    let mut rounds = tokio::task::JoinSet::new();
+    let mut paid = BTreeSet::new();
+    let until = Instant::now() + within;
+    let looked = closing(site, desk, until, &mut rounds, &mut paid).await;
+    // But for what is on its way into a wallet: that is given a moment, and
+    // nothing more is begun. A mint's test stops by itself.
+    desk.channels.taking().1 = true;
+    while (desk.channels.is_taking() || !desk.channels.at_test().is_empty()) && Instant::now() < until + TAKING {
+        tokio::time::sleep(CLOSING_LOOK).await;
+    }
+    rounds.shutdown().await;
+    looked?;
+    // Counted by what became of each: one that was lost is not there either.
+    let mut left = 0;
+    for id in &paid {
+        let kept = site.store.channel(id).map_err(|e| e.to_string())?;
+        left += usize::from(kept.is_none_or(|kept| kept.state != store::COLLECTED));
+    }
+    Ok(left)
+}
+
+async fn closing(
+    site: &Arc<Site>,
+    desk: &Arc<Desk>,
+    until: Instant,
+    rounds: &mut tokio::task::JoinSet<()>,
+    paid: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let mut at: HashMap<String, Closing> = HashMap::new();
+    let mut none_before = false;
+    loop {
+        // Asked each time: one paid into as this began is found too, and
+        // none is said to be left before two looks found none.
+        site.store.channels_ask().map_err(|e| e.to_string())?;
+        let mut live = site.store.channels_live().map_err(|e| e.to_string())?;
+        live.retain(closes_at_the_end);
+        paid.extend(live.iter().filter(|kept| kept.balance > 0).map(|kept| kept.id.clone()));
+        // Nothing is waited for at a mint that is named no more.
+        live.retain(|kept| desk.wallets.named(&kept.mint).is_some());
+        if (live.is_empty() && none_before) || Instant::now() >= until {
+            return Ok(());
+        }
+        none_before = live.is_empty();
+        for name in mints_of(&live) {
+            let here = live.iter().filter(|kept| kept.mint == name);
+            let now: Vec<(String, String)> = here.map(|kept| (kept.id.clone(), kept.state.clone())).collect();
+            let mut wait = CLOSING_WAIT.0;
+            if let Some(last) = at.get_mut(&name) {
+                if !last.round.is_finished() {
+                    continue;
+                }
+                // A mint that refuses, or is away, is not asked over and
+                // over: it may be that it is asked too often.
+                if last.before == now {
+                    if last.idle.get_or_insert_with(Instant::now).elapsed() < last.wait {
+                        continue;
+                    }
+                    wait = (last.wait * 2).min(CLOSING_WAIT.1);
+                }
+            }
+            let (site, desk, there) = (site.clone(), desk.clone(), name.clone());
+            let round = rounds.spawn(async move {
+                // One that was away is looked for now, and not when the
+                // wallets are next looked at.
+                if let Some(mint) = desk.wallets.named(&there).filter(|mint| !mint.ready())
+                    && mint.reach().await.is_err()
+                {
+                    return;
+                }
+                round_at(&site, &there).await;
+            });
+            at.insert(name, Closing { round, before: now, wait, idle: None });
+        }
+        while rounds.try_join_next().is_some() {}
+        tokio::time::sleep(CLOSING_LOOK).await;
+    }
 }
 
 /// Keep the channels: test the mints named for them, and take each
@@ -1348,8 +1684,20 @@ pub async fn keep(site: Arc<Site>) {
         return;
     }
     loop {
-        test::due(&site).await;
-        let under_way = round(&site).await;
+        // About to stop: [`close_all`] sees to them, and no test is begun.
+        // What is under way here is cut off, so as not to be waited for.
+        if desk.channels.ends() {
+            return;
+        }
+        let look = async {
+            test::due(&site).await;
+            round(&site).await
+        };
+        let under_way = tokio::select! {
+            biased;
+            () = desk.channels.stops() => return,
+            under_way = look => under_way,
+        };
         // Seldom while nothing is on its way: a channel that falls due is
         // found within the minute, and one that is asked for at once.
         let wait = if under_way > 0 { LOOK } else { LOOK * 6 };

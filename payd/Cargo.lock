@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "fips-exit-pay"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "cashu",
  "fips-exit-channel",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "fips-exit-proto"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "base64 0.22.1",
  "blind-rsa-signatures",

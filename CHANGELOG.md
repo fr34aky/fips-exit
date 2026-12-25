@@ -7,8 +7,42 @@ its version, and that section becomes the release's notes
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-25
+
+Paying with no internet, and what a phone needs to sell its own. An exit
+that takes tokens now gives change: a buyer whose wallet cannot reach its
+mint hands over a token worth more than the price, and the exit has the
+mint swap it and gives the rest back, for a package or for a channel the
+exit locks ([Paying with no
+internet](https://github.com/fr34aky/fips-exit/blob/v0.19.0/docs/paying-offline.md)).
+Packages may last hours or minutes as well as days, and `fips-exit pause`
+stops an exit selling and carrying for a while without costing its buyers
+the time. The payment service is a library as well as a daemon, with a
+carrier's *room* for an exit that sells for a session only: fips2go's
+selling runs it, from fips2go's next release. And the payment service's
+wallet no longer counts as its own what it gave away when a mint's answer
+was lost, and finds again from its seed all it made.
+
+`fips-exit-pay` (0.14.0), `fips-exit-proto` (0.12.0), the payment service
+(`fips-exit-payd`), the client's daemon (`fips-exit-client`, which counts
+an exit's pauses apart) and the `fips-exit` script changed; the exit's
+daemon (`fips-exitd`) and `relay/` did not, and the daemons' versions move
+with the release. On an exit that sells access: install 0.19.0, or update
+it from fips-ui (an exit whose payment service takes channels runs
+`./install.sh channels` from a checkout of `v0.19.0` instead, as an
+archive's is built without them), then `sudo systemctl restart
+fips-exit-payd`: until it runs again, the payment service that ran before
+gives no change and knows no pause. Nothing needs setting: change is given
+wherever tokens are taken, a package in hours is offered once `PACKAGES`
+names one, and `FORGET_BUYERS` is off unless it is set. An exit that sells
+nothing need not be updated. On a Linux machine that buys: install 0.19.0
+and `sudo systemctl restart fips-exit-client` to buy packages in hours and
+to count an exit's pauses apart; change is asked for only by a
+`fips-exit-pay` built with channels (`./install.sh channels`). A client from
+before passes packages in hours over, and pays as it did.
+
 Paying with no internet, phase 1, part one: orders that give change
-([Paying with no internet](docs/paying-offline.md)). The payment service
+([Paying with no internet](https://github.com/fr34aky/fips-exit/blob/v0.19.0/docs/paying-offline.md)). The payment service
 takes a token worth more than a package's price, up to 10 times it, with
 blinded messages for the rest (`"change": {"outputs"}` in `POST
 /v1/orders`), sends the mint one swap of its own outputs for the price and
@@ -60,7 +94,7 @@ term in seconds beside the days it reaches into, which a payment service
 from before reads. `fips-exit-pay` lists and buys them, and shows terms as
 `1 day`, `3 h`, `1 h 30 min`.
 
-Then pauses ([Selling access](docs/selling-access.md), *Pauses*). `fips-exit
+Then pauses ([Selling access](https://github.com/fr34aky/fips-exit/blob/v0.19.0/docs/selling-access.md), *Pauses*). `fips-exit
 pause` stops the exit selling and carrying for a while, and `fips-exit
 resume` goes on: each package that was live ends later by the time the
 pause lasted, and one that came to life in it by the time since. Paused, `/v1/terms` says `"paused": true` and names no way of
@@ -71,11 +105,11 @@ that the exit says is paused apart (`pauses`, `paused_seconds` in the
 history), neither served nor unserved, and the package not over for it;
 a package is judged by its time in use less that, and a session that
 did not reach the exit while it was paused does not make it one to avoid
-([Reputation](docs/reputation.md), *By package*); `fips-exit-pay find`
+([Reputation](https://github.com/fr34aky/fips-exit/blob/v0.19.0/docs/reputation.md), *By package*); `fips-exit-pay find`
 shows how often an exit paused. `fips-exit-pay channel keep` pays
 nothing while the exit is paused, and its `terms` say so.
 
-The payment service as a library ([Paid exits](docs/paid-exit.md), *As a
+The payment service as a library ([Paid exits](https://github.com/fr34aky/fips-exit/blob/v0.19.0/docs/paid-exit.md), *As a
 library*), for a phone that sells its internet: `fips-exit-payd` is now
 the daemon on top of `fips_exit_payd`, which keeps its accounts through a
 `Carrier` (the daemon's control socket, or an app's own forwarding),
@@ -83,13 +117,13 @@ answers a connection over any stream, and takes the operator's commands
 as lines. The daemon behaves as before, but for a connection to the
 control socket for each command, and `pause` and `resume` telling the
 daemon at once. Paying a BIP-353 name is a feature, `bip353`, on by
-default. And `FORGET_BUYERS=on` ([Selling access](docs/selling-access.md),
+default. And `FORGET_BUYERS=on` ([Selling access](https://github.com/fr34aky/fips-exit/blob/v0.19.0/docs/selling-access.md),
 *What is kept of a buyer*): a week after a package was last live its
 buyers' addresses are taken off it, off the orders it was paid with and
 off channels that ended as long ago, and npubs named nowhere else are
 forgotten; the sums are kept. Off by default.
 
-A carrier's room ([Paid exits](docs/paid-exit.md), *As a library*), for a
+A carrier's room ([Paid exits](https://github.com/fr34aky/fips-exit/blob/v0.19.0/docs/paid-exit.md), *As a library*), for a
 phone that sells for a session: `Carrier::room` says until when it carries
 and how many bytes it may still carry. Under one, only packages that end
 by then and fit with what is owed (what live packages may still use, and
@@ -132,7 +166,7 @@ Payment channels at an exit that serves for a while (a phone's session,
 its two hours before the end, ending by it, and paid into up to the bytes
 the exit may still carry. `Service::close_channels` takes them all to the
 mint before such an exit stops
-([Paid exits](docs/paid-exit.md), *As a library*).
+([Paid exits](https://github.com/fr34aky/fips-exit/blob/v0.19.0/docs/paid-exit.md), *As a library*).
 
 ## [0.18.0] - 2026-12-21
 
@@ -1240,7 +1274,8 @@ releasing it.
 - `fips-exitd --version`, so that what is installed can be told from what a
   release has.
 
-[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/fr34aky/fips-exit/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.19.0
 [0.18.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.18.0
 [0.17.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.17.0
 [0.16.0]: https://github.com/fr34aky/fips-exit/releases/tag/v0.16.0

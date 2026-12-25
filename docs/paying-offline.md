@@ -7,8 +7,10 @@ coins at the mint. Both need the internet, which is what it is trying to
 buy. This design lets the exit do that swap for the buyer, with the
 buyer's change going back to it.
 
-It is a design, not built yet. The decisions in it were made with the user
-on 2026-12-21 (*Decided with the user*, at the end).
+Phase 1, this repository's part, is built and in fips-exit 0.19.0; phases
+2 and 3 are fips2go's, and built there for its next release (*Phases*). The
+decisions in it were made with the user on 2026-12-21 (*Decided with the
+user*, at the end).
 
 ## What it is for
 

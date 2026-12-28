@@ -49,18 +49,28 @@ It does not hide:
 One session is one key, one exit and one purchase, and all three end
 together.
 
-1. Make a key. It is kept in memory only.
+1. Make a key. It is kept sealed until the session is over, as an order is
+   answered only to the address that made it: with the key lost while the
+   mint is slow, the money and the package would be too.
 2. Join the mesh with it, through a peer that is not the exit.
-3. Read the exit's terms. If they say this address is carried for IPv6 alone
-   (`ipv4` false: another client derives the same inner IPv4 address), make
-   another key. Nothing is paid yet.
-4. Buy a small package with ecash, from this address.
+3. Read the exit's terms.
+4. Buy a small package with ecash, from this address. Where another client
+   derives the same inner IPv4 address, the purchase is refused (`no-ipv4`)
+   and nothing is paid: swap the coins at the mint, as the exit has seen
+   them, and begin again with another key. The terms do not say so before.
 5. Use it. Buy another when it runs low, or end the session.
-6. End: the package's key and the session's are forgotten.
+6. End: the package's key and the session's are forgotten, once no order is
+   undecided. Until then the session is ending, and not over.
 
 **The key changes between sessions, never during one.** A change drops every
 connection, and an app that reconnects at once under the new npub to the
 same places shows the exit that the two are one.
+
+**Nor does the lasting key use the session's exit around it.** The same apps
+reconnecting to the same places, first under one npub and then under the
+other, give the user away at the start and at the end. So the lasting
+identity is not carried by that exit for some hours before and after, and
+the app does not pick for a session the exit it uses otherwise.
 
 **The exit changes with it,** picked at random from exits the user has
 chosen, not from all there are. Anyone can run an exit, and more of them
@@ -89,6 +99,11 @@ The exit cannot tell from the coins that two purchases are one buyer's,
   that was change was matched to the purchase it came from (tried
   2026-12-28 on 0.22.0). From 0.22.1 on it takes them off every token it
   sends to an exit, a pasted one too.
+- **Coins an exit has seen are not shown again under another key.** It
+  refuses many orders with the token untouched (busy, paused, the mint
+  away), and has read the coins by then. They are swapped at the mint before
+  they pay for anything in another session. Where the mint cannot be
+  reached, they wait.
 - **The exact price, with no change,** where the coins allow it. Coins are
   split at the mint beforehand, not in the minute before the purchase.
 - **No payment channel.** A channel is one buyer over its whole life.
@@ -132,12 +147,18 @@ a nonce                 32 bytes, random
   with tokens, so a purchase is up to 5 GB.
 - **A key for each period of 30 days,** from the wallet's seed under an info
   string of its own. A ticket is good in its period and the two after it. It
-  shows in which period it was bought, and no more.
+  shows in which period it was bought, and no more. That is 60 to 90 days,
+  which can be less than the package's own term: the client shows the day
+  the tickets end before it pays.
 - **The keys are published,** in a certificate of their own on the relays
   (`d` = `fips-exit-tickets:<period>:<key id>`), and the client checks its
   tickets against that one, not against what the service says. Otherwise an
   exit could sign one buyer's tickets with a key only that buyer gets, and
   know them again. This is the reports' rule, for the same reason.
+- **Two certificates in one period: no tickets are bought there** until the
+  next one. The exit could name one key to one buyer and the other to
+  everybody else. An honest exit that had to change its keys sells none
+  until then either.
 
 ### Buying
 
@@ -146,8 +167,10 @@ POST /v1/orders  {"package": "5gb", "token": "cashuB…", "tickets": {"key": "<i
 ```
 
 - No package is made and nobody is put in one. The answer has the signatures.
-- Any way of paying will do, Lightning and the chain too: the exit may know
-  the buyer, as it cannot know the tickets again.
+- Ecash and Lightning will do: the exit may know the buyer, as it cannot
+  know the tickets again. Not the chain: what arrives there may be a part of
+  the price, which buys a part of a package today, and there would be no
+  package to put it in.
 - The blinded messages are kept with the order and signed once it is paid,
   as tokens are. The same request again gets the same signatures.
 - Tokens for a report are given beside them, for the same price.
@@ -161,16 +184,25 @@ POST /v1/tickets  {"tickets": [{"key": "<id>", "nonce": "…", "signature": "…
 ```
 
 - Without `key`, a package is made for the address that asks, over after 24
-  hours. With it, the bytes are added to that package. A session brings one
+  hours. With it, the bytes are added to that package, and its end moves to
+  24 hours from then, also where it was over already. A session brings one
   ticket at a time, as it needs them: ten brought at once say that they had
   one buyer.
+- **It is looked at as a purchase is,** before the nonce is written down:
+  that the exit runs and is not paused, that it can carry this address, over
+  IPv4 too, and that the package can take more. Refused for one of these,
+  the ticket is still good. The exit has seen it, though: it is used in this
+  session or not at all, but for `no-ipv4`, after which it is brought once
+  more under the next key.
 - **A ticket is good once.** Its nonce's hash is written down in the same
   transaction that gives the bytes. Brought again by the same address, it is
   answered with the same package, as its first answer may have been lost.
   Brought by another, it is refused.
 - The mint is not asked, so it works while the mint is away.
-- Wrong signatures cost a check each. They are limited for the service as a
-  whole, since limits for one address stop nobody who can make new ones.
+- Wrong signatures cost a check each, which is cheap beside signing: to be
+  measured. An address that sends them is slowed down. There is no limit for
+  the service as a whole on them: one node could use it up, and shut out
+  everybody who has paid.
 
 ### Traps
 
@@ -180,10 +212,23 @@ POST /v1/tickets  {"tickets": [{"key": "<id>", "nonce": "…", "signature": "…
   keys: it moves to the next generation, and the tickets not yet used are
   lost to their buyers unless the operator makes good. That is worse than
   what a restore costs today, and the operator must be told when setting up.
+- **The generation is lost with the same file.** A second restore would
+  count from the start again and make keys that were used before. So the
+  certificate says its generation, and a service without `payd.db` takes and
+  sells no tickets until it has read its own certificates from the relays,
+  or the operator has said the generation (noted beside the seed, as for the
+  report keys).
+- **An old copy of `payd.db` put back has an old list,** and nothing shows
+  it. The operator moves the generation on after every restore of it, and
+  the guide says so at the place where it says what to back up. *Open:*
+  whether the service can notice by itself.
 - **Tickets are the buyer's money, kept by the client.** fips2go keeps them
-  sealed, as its wallet's seed. The nonces can be made from that seed, so
-  that a new phone can ask for the signatures again, while the exit still
-  has them.
+  sealed, as its wallet's seed. For a new phone to have them again, the
+  nonces and the blinding secrets are both made from that seed
+  (`tokens::blind` draws the second at random today, and needs a variant).
+  It then makes the same blinded messages, and the service answers whoever
+  sends them with the signatures it kept, from whatever address: without the
+  secrets they are worth nothing.
 - **They are paid ahead.** An exit that disappears takes the unused ones
   with it. Small packages risk one session's worth.
 
@@ -255,14 +300,20 @@ a node of the user's own.
 
 ## The exit's uplink
 
-With the exit's own traffic leaving through Mullvad (`WAN=mullvad`), websites
-see Mullvad's address, and Mullvad sees the exit's, not the user's:
+With its clients' traffic leaving through Mullvad, websites see Mullvad's
+address, and Mullvad sees the exit's, not the user's:
 
 ```text
 phone ── peer ── mesh ── exit ── Mullvad ── website
 ```
 
 - It is the operator's configuration, and works with any session.
+- **`WAN=<the Mullvad interface>` alone is not enough.** It says by which
+  interface clients may leave, and drops what goes out by another; it adds
+  no route. The host also needs a rule that sends the tunnel's traffic there,
+  while fips's own links stay on the normal uplink. Where the clients' names
+  are looked up needs the same thought. *To be tried* before a guide says
+  how.
 - The exit's operator still sees where the traffic goes.
 - **It is for free exits.** Mullvad's terms forbid offering a similar
   service through it. An exit that sells needs a provider that allows it. *To
@@ -296,10 +347,15 @@ the exit cannot link, it need not be trusted to forget.
   address nor one of the user's own nodes.
 - While a session runs, the relays and the local network are told of neither
   npub.
+- A purchase cut off by a kill of the app is found again under the
+  session's key. A token refused untouched is swapped before another session
+  pays with its coins.
 - Tickets: one brought twice, by the same address and by another; two at the
-  same moment; a stop between writing the nonce down and answering; one of
-  another exit, of a period gone by, signed with a report token's key; a
-  restore from the seed alone.
+  same moment; one refused for `no-ipv4` and brought again; one added to a
+  package that is over; a stop between writing the nonce down and answering;
+  one of another exit, of a period gone by, signed with a report token's key;
+  a restore from the seed alone, twice; an old copy of `payd.db`, with the
+  generation moved on; the tickets found again on a new phone.
 
 ## Questions for fips
 

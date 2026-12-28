@@ -87,9 +87,8 @@ The exit cannot tell from the coins that two purchases are one buyer's,
   very coins when they come back in a later session. `fips-exit-pay` drops
   them when it makes a token of change. fips2go's wallet did not: a coin
   that was change was matched to the purchase it came from (tried
-  2026-12-28 on 0.22.0). It takes them off every token it gives out from
-  the release after that. A token pasted from another wallet is sent as it
-  is, so a private session is paid from the app's own wallet alone.
+  2026-12-28 on 0.22.0). From 0.22.1 on it takes them off every token it
+  sends to an exit, a pasted one too.
 - **The exact price, with no change,** where the coins allow it. Coins are
   split at the mint beforehand, not in the minute before the purchase.
 - **No payment channel.** A channel is one buyer over its whole life.
@@ -284,8 +283,8 @@ the exit cannot link, it need not be trusted to forget.
 1. **Private sessions in fips2go, paid with ecash.** One node with another
    key; the rules for tokens, peers and publishing. fips-exit is unchanged,
    but for a small package named in the operator's guide.
-2. **Tickets,** if phase 1 shows the need: `fips-exit-proto`, the payment service, the certificate, then
-   `fips-exit-pay` and fips2go.
+2. **Tickets,** if phase 1 shows the need: `fips-exit-proto`, the payment
+   service, the certificate, then `fips-exit-pay` and fips2go.
 3. **Both identities at once,** with what fips v2 brings, or two nodes.
 
 ## Tests

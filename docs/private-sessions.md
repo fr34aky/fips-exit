@@ -85,8 +85,11 @@ The exit cannot tell from the coins that two purchases are one buyer's,
   factor (NUT-12). An exit that passed the mint's signatures on as change
   ([Paying with no internet](paying-offline.md)) could then recognise those
   very coins when they come back in a later session. `fips-exit-pay` drops
-  them when it makes a token of change. *To be checked:* every token
-  fips2go's wallet hands out.
+  them when it makes a token of change. fips2go's wallet did not: a coin
+  that was change was matched to the purchase it came from (tried
+  2026-12-28 on 0.22.0). It takes them off every token it gives out from
+  the release after that. A token pasted from another wallet is sent as it
+  is, so a private session is paid from the app's own wallet alone.
 - **The exact price, with no change,** where the coins allow it. Coins are
   split at the mint beforehand, not in the minute before the purchase.
 - **No payment channel.** A channel is one buyer over its whole life.
@@ -194,9 +197,17 @@ session starts it with the lasting one again. While it lasts:
 
 - **The user is not there under their lasting npub.** Contacts do not reach
   the phone, and it cannot sell. The app says so before it starts.
-- **Nothing publishes the session's npub:** no advert on Nostr, no mDNS, no
-  name. *To be checked:* what a node behind a NAT needs of Nostr to find a
-  peer without an advert.
+- **Nothing publishes the session's npub.** The node runs with Nostr off
+  altogether, and mDNS and Bluetooth too. Its advert off alone is not
+  enough: fips still publishes the list of its inbox relays (kind 10050)
+  under the npub at start, and asks relays for messages to it. fips2go
+  turns Nostr on always today, so a session needs a setting of its own.
+- **It joins by a static peer alone.** A node with a new key, Nostr off and
+  one peer that did not know it linked to it and took its place in the
+  tree (tried 2026-12-28, two nodes on one machine). It dials out, so a NAT
+  should not matter: *to be tried* on a phone, on mobile data. Without
+  Nostr, a peer that moved to another address is not found again, nor is
+  one behind a NAT.
 - **Peers that know the user by npub are not used.** An allow-list would
   refuse the new one. The user's own box at home would let the exit know
   them (next section).
@@ -295,8 +306,8 @@ the exit cannot link, it need not be trusted to forget.
 
 1. Will v2 let one process be on the mesh under two identities that share
    links, without the coordinates showing that they do?
-2. Can a node without an advert, behind a NAT, find peers without its npub
-   being tied to its IP address at a relay?
+2. Can a node use relays to find peers without its npub being published
+   there? With `advertise: false` its inbox relay list still is.
 3. Must a session's setup show the exit the whole path to the root?
 
 ## Decided with the user (2026-12-28)

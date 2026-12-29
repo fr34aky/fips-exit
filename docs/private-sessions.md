@@ -279,41 +279,63 @@ is then no limit any more, and phase 3 goes as far as that allows:
   and `.fips` stay with it, and the user is reached under it, while others
   carry the internet.
 - **Several exits at the same time,** each under npubs of its own.
-- **An npub and a payment of its own to each DNS and each web request.**
-  Neither the npub nor the payment then says that two requests are one
-  user's, at one exit or at several.
+- **An npub and a payment of its own to each site.** Neither the npub nor
+  the payment then says that two sites were opened by one user, at one exit
+  or at several.
+- **One exit to a site.** The DNS request for its name and the connections
+  to it take the same route: the same npub, the same exit. With the name
+  asked at one exit and the page fetched through another, two would know the
+  site; so only one does. A site is all the names under one registered
+  domain: `www.example.com` and `static.example.com` go together.
 
 ```text
-        ┌─ npub 1, its payment ── exit 1 ── DNS request
-phone ──┼─ npub 2, its payment ── exit 2 ── web request
-        └─ npub 3, its payment ── exit 3 ── web request
+        ┌─ npub 1, its payment ── exit 1 ── site A: DNS, then web
+phone ──┼─ npub 2, its payment ── exit 2 ── site B: DNS, then web
+        └─ npub 3, its payment ── exit 3 ── site C: DNS, then web
 ```
 
-A web request here is a connection. The app carries an app's connections
-and does not see into them: all that a browser asks over one of them goes
-under one npub, through one exit.
+**The unit is then the site, and no longer the session.** A key still never
+changes in use. It begins with the first DNS request for the site and ends
+when the site has been quiet for some time, whether it was connected to or
+only looked up. It does not end with the last connection: browsers close
+those while a page is being read, and a new npub at the next click would
+hide nothing.
 
-**The unit is then the connection, and no longer the session.** A key still
-never changes in use, but it ends with its connection, and there is no
-session to begin or end. The lasting npub is not carried by an exit that the
-others use, then as now.
+**A site opened again later gets a new npub, at the same exit as before.**
+With another exit each time, all of them would come to know it. This takes
+the place of *The exit changes with it* above, and has its price: the one
+exit can match the visits. The lasting npub is not carried by an exit that
+the others use, then as now.
 
 What it takes, and is still to be worked out:
 
 - **Payments without a wait.** A purchase today is a trip to the exit, and
-  one from there to the mint, for far more bytes than a connection carries.
+  one from there to the mint, for far more bytes than most sites need.
   Exact coins save only the split beforehand. Tickets (above) save the trip
   to the mint, but are of 100 MB, for 24 hours: this needs much smaller
   ones, and with that an answer to why there was to be one size.
 - **What an exit takes.** Its service takes 10 tokens in a burst and then one
-  every six seconds, for all buyers together, and one page can open more
-  connections than that. Its daemon holds 16384 accounts, each till its
-  package is over: here they have to end with the connection.
-- **What still links two connections.** An app that asks the same place
-  every minute shows itself to an exit that carries it twice, whatever its
-  npub, and the user's exits are few. Connections opened at one moment for
-  one page belong together to exits of one operator. The website sees one
-  visitor come from several addresses, and some refuse that, or end a login.
+  every six seconds, for all buyers together, and one page can bring in more
+  sites than that. Its daemon holds 16384 accounts, each till its package is
+  over: here they have to end with the npub. Names a browser looks up in
+  advance, and never opens, must not cost a purchase each.
+- **Which site a connection is for.** The app sees an address, not a name. It
+  has to remember which name an address was the answer to. An app can keep an
+  answer for longer than the npub lasts that asked: its connection then gets
+  a new one, at the site's exit. Two sites can be at one address. And a
+  browser that asks a DNS server of its own, encrypted, shows fips2go no name
+  at all: that server is then a site as any other, and its exit is not the
+  one the page comes through.
+- **Which exit a site has.** A list of sites and exits on the phone would be
+  a history of all that was opened. The choice could come from a secret and
+  the site's name instead, with nothing written down. When the secret
+  changes, and what happens when a site's exit is away or taken off the
+  list, is open: a second exit then learns of the site, or it does not open.
+- **What still links.** The exit of a site can match the visits to it by
+  time and habit, whatever the npub. A page brings in others, for pictures,
+  scripts and counting: they are sites of their own, opened at one moment,
+  and belong together to exits of one operator. A login that goes over two
+  sites comes from two addresses, and some refuse that.
 - **Links.** The peers see the user's IP address, and all the npubs behind
   it. Links of its own for each npub are too many and take too long; links
   they share must not show in the coordinates (next). How v2's keys do that
@@ -336,7 +358,7 @@ node address is a hash of the npub: anyone who has the npub can check it.
 
 Two nodes with links of their own avoid that, at the cost of a second set of
 links and their battery. That will do for one npub beside the lasting one,
-and not for one to each connection.
+and not for one to each site.
 
 ### The peer above
 
@@ -390,7 +412,7 @@ the exit cannot link, it need not be trusted to forget.
 2. **Tickets,** if phase 1 shows the need: `fips-exit-proto`, the payment
    service, the certificate, then `fips-exit-pay` and fips2go.
 3. **Many npubs at once, with fips v2:** the lasting one beside others,
-   several exits, and an npub and a payment to each DNS and web request
+   several exits, and an npub, a payment and one exit to each site
    (*With fips v2*). It needs tickets smaller than those of phase 2.
 
 ## Tests
@@ -430,8 +452,9 @@ the exit cannot link, it need not be trusted to forget.
    honour.
 3. **A session ends when the user ends it, or when its package is over and
    they do not buy again.** Never by a timer in the middle of use.
-4. **With fips v2, an npub and a payment to each request** (2026-12-29):
-   several npubs at the same time, to several exits.
+4. **With fips v2, an npub and a payment to each site** (2026-12-29):
+   several npubs at the same time, to several exits. A site's DNS and web
+   requests take the same route, so that only one exit knows it.
 
 ## Sources
 

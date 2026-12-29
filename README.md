@@ -99,7 +99,7 @@ has the rest.
 | [Selling access](docs/selling-access.md) | the payment service: packages for tokens, Lightning and bitcoin, the wallet, packages given away |
 | [Paying as it goes](docs/channels.md) | payment channels, on the exit's side |
 | [Paying with no internet](docs/paying-offline.md) | design, not built yet: the exit swaps a buyer's ecash and gives the change back, for exits on a local network with no internet |
-| [Private sessions](docs/private-sessions.md) | design, not built yet: the internet through an exit under a key made for one session, paid for so that the exit cannot tell which buyer it is |
+| [Private sessions](docs/private-sessions.md) | built in fips2go 0.23.0, tickets and many npubs at once (fips v2) still a design: the internet through an exit under a key made for one session, paid for so that the exit cannot tell which buyer it is |
 | [Using an exit from Linux](docs/using-an-exit.md) | `fips-exit-client`: programs, the whole machine, or a network behind a router through an exit; their names, what gets in |
 | [Buying from a Linux node](docs/buying-from-linux.md) | `fips-exit-pay`, by package and by channel |
 | [Accounts and paid mode](docs/accounts.md) | the daemon's accounts and control socket, and what paid mode changes on the machine |

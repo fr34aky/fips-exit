@@ -1,6 +1,10 @@
 # Private sessions
 
-**Status: a design. Nothing here is built.** Written 2026-12-28.
+**Status: phase 1 is built,** in fips2go 0.23.0 (2026-12-29), but for two
+things: the operator's guide names no small package yet, and the app does
+not keep a session off the exit the last one used (*The exit changes with
+it*). The rest is a design, and its last phase builds on fips v2 (*With fips
+v2*). Written 2026-12-28.
 
 Today an exit knows its buyer by one lasting npub: the one that bought, the
 one that is carried, and the one its contacts know. This design takes these
@@ -69,12 +73,15 @@ same places shows the exit that the two are one.
 **Nor does the lasting key use the session's exit around it.** The same apps
 reconnecting to the same places, first under one npub and then under the
 other, give the user away at the start and at the end. So the lasting
-identity is not carried by that exit for some hours before and after, and
+identity is not carried by that exit for six hours before and after, and
 the app does not pick for a session the exit it uses otherwise.
 
 **The exit changes with it,** picked at random from exits the user has
 chosen, not from all there are. Anyone can run an exit, and more of them
-means a greater chance of a bad one.
+means a greater chance of a bad one. fips2go 0.23.0 picks at random, or lets
+the user pick, and does not look at which exit the last session had: whoever
+has one free exit gets it again, and it can match the two by the places
+their apps go back to.
 
 ## Paying: ecash first
 
@@ -244,12 +251,14 @@ session starts it with the lasting one again. While it lasts:
 - **Nothing publishes the session's npub.** The node runs with Nostr off
   altogether, and mDNS and Bluetooth too. Its advert off alone is not
   enough: fips still publishes the list of its inbox relays (kind 10050)
-  under the npub at start, and asks relays for messages to it. fips2go
-  turns Nostr on always today, so a session needs a setting of its own.
+  under the npub at start, and asks relays for messages to it. So fips2go
+  has a setting of its own for a session (`private_session`).
 - **It joins by a static peer alone.** A node with a new key, Nostr off and
   one peer that did not know it linked to it and took its place in the
   tree (tried 2026-12-28, two nodes on one machine). It dials out, so a NAT
-  should not matter: *to be tried* on a phone, on mobile data. Without
+  does not matter: on a phone, on mobile data alone, it was linked within
+  seconds and stayed so over a change to Wi-Fi and back (the same day; an
+  exit was tried over Wi-Fi only). fips2go joins by two public servers. Without
   Nostr, a peer that moved to another address is not found again, nor is
   one behind a NAT.
 - **Peers that know the user by npub are not used.** An allow-list would
@@ -260,12 +269,55 @@ session starts it with the lasting one again. While it lasts:
   kept as before, but what it asks an exit about is this session's package
   alone.
 
-### Both at once (later)
+### With fips v2: many npubs at once
 
-A lasting npub for contacts and `.fips`, and beside it a session's for the
-internet. fips has one identity to a node, and nothing about more than one
-was found in its documents (branch `next` at 9fdd9e4b, 2026-10-23). It is
-the question for fips v2.
+fips v2 brings ephemeral keys: a node makes a new one at any time, without
+relying on one it has, as fips's developer has confirmed. One npub at a time
+is then no limit any more, and phase 3 goes as far as that allows:
+
+- **Several npubs at the same time,** the lasting one among them. Contacts
+  and `.fips` stay with it, and the user is reached under it, while others
+  carry the internet.
+- **Several exits at the same time,** each under npubs of its own.
+- **An npub and a payment of its own to each DNS and each web request.**
+  Neither the npub nor the payment then says that two requests are one
+  user's, at one exit or at several.
+
+```text
+        ┌─ npub 1, its payment ── exit 1 ── DNS request
+phone ──┼─ npub 2, its payment ── exit 2 ── web request
+        └─ npub 3, its payment ── exit 3 ── web request
+```
+
+A web request here is a connection. The app carries an app's connections
+and does not see into them: all that a browser asks over one of them goes
+under one npub, through one exit.
+
+**The unit is then the connection, and no longer the session.** A key still
+never changes in use, but it ends with its connection, and there is no
+session to begin or end. The lasting npub is not carried by an exit that the
+others use, then as now.
+
+What it takes, and is still to be worked out:
+
+- **Payments without a wait.** A purchase today is a trip to the exit, and
+  one from there to the mint, for far more bytes than a connection carries.
+  Exact coins save only the split beforehand. Tickets (above) save the trip
+  to the mint, but are of 100 MB, for 24 hours: this needs much smaller
+  ones, and with that an answer to why there was to be one size.
+- **What an exit takes.** Its service takes 10 tokens in a burst and then one
+  every six seconds, for all buyers together, and one page can open more
+  connections than that. Its daemon holds 16384 accounts, each till its
+  package is over: here they have to end with the connection.
+- **What still links two connections.** An app that asks the same place
+  every minute shows itself to an exit that carries it twice, whatever its
+  npub, and the user's exits are few. Connections opened at one moment for
+  one page belong together to exits of one operator. The website sees one
+  visitor come from several addresses, and some refuse that, or end a login.
+- **Links.** The peers see the user's IP address, and all the npubs behind
+  it. Links of its own for each npub are too many and take too long; links
+  they share must not show in the coordinates (next). How v2's keys do that
+  is the first question for fips.
 
 **Trap: the session's node must not sit behind the lasting one.** A node's
 place in fips is its *coordinates*, the list of node addresses from itself
@@ -283,7 +335,8 @@ separate, and hand the exit the lasting node's address with each session. A
 node address is a hash of the npub: anyone who has the npub can check it.
 
 Two nodes with links of their own avoid that, at the cost of a second set of
-links and their battery.
+links and their battery. That will do for one npub beside the lasting one,
+and not for one to each connection.
 
 ### The peer above
 
@@ -336,7 +389,9 @@ the exit cannot link, it need not be trusted to forget.
    but for a small package named in the operator's guide.
 2. **Tickets,** if phase 1 shows the need: `fips-exit-proto`, the payment
    service, the certificate, then `fips-exit-pay` and fips2go.
-3. **Both identities at once,** with what fips v2 brings, or two nodes.
+3. **Many npubs at once, with fips v2:** the lasting one beside others,
+   several exits, and an npub and a payment to each DNS and web request
+   (*With fips v2*). It needs tickets smaller than those of phase 2.
 
 ## Tests
 
@@ -359,8 +414,8 @@ the exit cannot link, it need not be trusted to forget.
 
 ## Questions for fips
 
-1. Will v2 let one process be on the mesh under two identities that share
-   links, without the coordinates showing that they do?
+1. v2's ephemeral keys, several at once in one process: do they share
+   links, and what do the coordinates of each show of the others?
 2. Can a node use relays to find peers without its npub being published
    there? With `advertise: false` its inbox relay list still is.
 3. Must a session's setup show the exit the whole path to the root?
@@ -375,6 +430,8 @@ the exit cannot link, it need not be trusted to forget.
    honour.
 3. **A session ends when the user ends it, or when its package is over and
    they do not buy again.** Never by a timer in the middle of use.
+4. **With fips v2, an npub and a payment to each request** (2026-12-29):
+   several npubs at the same time, to several exits.
 
 ## Sources
 
